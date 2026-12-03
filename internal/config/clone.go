@@ -33,6 +33,12 @@ func (c *Config) Clone() *Config {
 			if p.Dialects != nil {
 				pc.Dialects = append([]string(nil), p.Dialects...)
 			}
+			if p.DialectAuth != nil {
+				pc.DialectAuth = make(map[string]string, len(p.DialectAuth))
+				for dk, dv := range p.DialectAuth {
+					pc.DialectAuth[dk] = dv
+				}
+			}
 			if p.DialectBaseURLs != nil {
 				pc.DialectBaseURLs = make(map[string]string, len(p.DialectBaseURLs))
 				for dk, dv := range p.DialectBaseURLs {

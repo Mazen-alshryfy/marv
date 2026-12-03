@@ -136,6 +136,12 @@ type ProviderConfig struct {
 	// DialectBaseURLs optionally overrides base_url for a natively served dialect, for
 	// providers that expose their second dialect under a different URL prefix.
 	DialectBaseURLs     map[string]string            `yaml:"dialect_base_urls"`
+	// DialectBaseURLsAllowRemote lets a local provider's dialect_base_urls point at a
+	// different host than base_url. Off by default so `local: true` keeps meaning one host.
+	DialectBaseURLsAllowRemote bool `yaml:"dialect_base_urls_allow_remote"`
+	// DialectAuth overrides the upstream auth header style per dialect
+	// ("bearer", "x-api-key" or "both"); unset dialects use the inferred default.
+	DialectAuth map[string]string `yaml:"dialect_auth"`
 	Local               bool                         `yaml:"local"`
 	BaseURL             string                       `yaml:"base_url"`
 	Keys                []string                     `yaml:"keys"`
@@ -448,7 +454,9 @@ func (c *Config) ReferencedRealModels() []ModelRef {
 	return out
 }
 
-// Speaks reports whether the provider natively serves the given wire dialect.
+// Speaks reports whether the provider natively serves the given wire dialect. The
+// declared dialects list is the only source of truth (Validate guarantees it is
+// non-empty and starts with the primary dialect), so an unlisted dialect is refused.
 func (p *ProviderConfig) Speaks(dialect string) bool {
 	if p == nil {
 		return false
@@ -458,7 +466,33 @@ func (p *ProviderConfig) Speaks(dialect string) bool {
 			return true
 		}
 	}
-	return p.Dialect == dialect
+	return false
+}
+
+// Upstream auth header styles accepted in dialect_auth.
+const (
+	AuthStyleBearer  = "bearer"
+	AuthStyleXAPIKey = "x-api-key"
+	AuthStyleBoth    = "both"
+)
+
+// AuthStyleFor returns how the provider key is presented when speaking the given
+// dialect: an explicit dialect_auth entry, otherwise the inferred default (OpenAI
+// wire: bearer; Anthropic wire: x-api-key, plus a bearer token when the provider's
+// primary dialect is not Anthropic).
+func (p *ProviderConfig) AuthStyleFor(dialect string) string {
+	if p != nil {
+		if style, ok := p.DialectAuth[dialect]; ok && style != "" {
+			return style
+		}
+	}
+	if dialect != "anthropic" {
+		return AuthStyleBearer
+	}
+	if p != nil && p.Dialect != "anthropic" {
+		return AuthStyleBoth
+	}
+	return AuthStyleXAPIKey
 }
 
 // BaseURLFor returns the base URL to use when speaking the given dialect to the provider.

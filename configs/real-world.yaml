@@ -7,9 +7,11 @@ providers:
   openrouter:
     type: openrouter
     dialect: openai
-    # OpenRouter serves Anthropic Messages natively at /api/v1/messages, under the same base
-    # URL as its OpenAI API (the default https://openrouter.ai/api), with bearer auth.
-    dialects: [openai, anthropic]
+    # OpenRouter documents an Anthropic Messages endpoint at /api/v1/messages, under the same
+    # base URL as its OpenAI API (the default https://openrouter.ai/api), with bearer auth.
+    # Left disabled: it has not been tested against the live endpoint, and its docs do not say
+    # whether non-Anthropic models (all the routes below) work through it. See PR #5.
+    # dialects: [openai, anthropic]
     local: false
     keys:
       - ${env.OPENROUTER_API_KEY}

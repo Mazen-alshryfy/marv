@@ -445,3 +445,90 @@ func TestProviderNativeDialects(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
+	load := func(providerYAML string) (*Config, error) {
+		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    base_url: http://yoshi.lab:8000\n"+providerYAML), LoadOptions{})
+	}
+	const both = "    dialects: [openai, anthropic]\n"
+
+	// Per-dialect URLs get the same normalisation as base_url, so appending "/v1/..." can
+	// never yield "//v1/" or "/v1/v1/"; dialect names are trimmed and lower-cased.
+	for raw, want := range map[string]string{
+		"http://yoshi.lab:9000/anth/":     "http://yoshi.lab:9000/anth",
+		"http://yoshi.lab:9000/anth/v1":   "http://yoshi.lab:9000/anth",
+		"http://yoshi.lab:9000/anth/v1/":  "http://yoshi.lab:9000/anth",
+		"'  http://yoshi.lab:9000/anth '": "http://yoshi.lab:9000/anth",
+	} {
+		cfg, err := load("    dialects: [OpenAI, 'anthropic ']\n    dialect_base_urls:\n      Anthropic: " + raw + "\n")
+		if err != nil {
+			t.Fatalf("%s: load: %v", raw, err)
+		}
+		p := cfg.Providers["p"]
+		if got := p.BaseURLFor("anthropic"); got != want {
+			t.Errorf("%s: BaseURLFor(anthropic) = %q, want %q", raw, got, want)
+		}
+		if !reflect.DeepEqual(p.Dialects, []string{"openai", "anthropic"}) || p.Dialect != "openai" {
+			t.Errorf("%s: dialects not canonicalised: dialect=%q dialects=%v", raw, p.Dialect, p.Dialects)
+		}
+	}
+
+	accept := map[string]string{
+		"local, other port on the same host":      both + "    local: true\n    dialect_base_urls:\n      anthropic: http://yoshi.lab:8095\n",
+		"local, same host in a different case":    both + "    local: true\n    dialect_base_urls:\n      anthropic: http://YOSHI.Lab:8095\n",
+		"local, other host with explicit opt-out": both + "    local: true\n    dialect_base_urls_allow_remote: true\n    dialect_base_urls:\n      anthropic: https://gateway.example.com\n",
+		"non-local, other host":                   both + "    dialect_base_urls:\n      anthropic: https://gateway.example.com\n",
+		"explicit auth style":                     both + "    dialect_auth:\n      Anthropic: Bearer\n",
+	}
+	for name, y := range accept {
+		if _, err := load(y); err != nil {
+			t.Errorf("%s: unexpected error: %v", name, err)
+		}
+	}
+
+	reject := map[string]string{
+		"override of the primary dialect":  both + "    dialect_base_urls:\n      openai: http://yoshi.lab:9000\n",
+		"local, other host":                both + "    local: true\n    dialect_base_urls:\n      anthropic: https://gateway.example.com\n",
+		"local, other scheme on same host": both + "    local: true\n    dialect_base_urls:\n      anthropic: https://yoshi.lab:8000\n",
+		"empty dialect base url":           both + "    dialect_base_urls:\n      anthropic: ''\n",
+		"unknown auth style":               both + "    dialect_auth:\n      anthropic: basic\n",
+		"auth style for unlisted dialect":  "    dialects: [openai]\n    dialect_auth:\n      anthropic: both\n",
+	}
+	for name, y := range reject {
+		if _, err := load(y); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+
+	// Inferred auth styles, and an explicit override.
+	for _, tc := range []struct{ yaml, dialect, want string }{
+		{both, "openai", AuthStyleBearer},
+		{both, "anthropic", AuthStyleBoth},
+		{"    dialects: [anthropic, openai]\n", "anthropic", AuthStyleXAPIKey},
+		{"    dialects: [anthropic, openai]\n", "openai", AuthStyleBearer},
+		{both + "    dialect_auth:\n      anthropic: x-api-key\n", "anthropic", AuthStyleXAPIKey},
+	} {
+		cfg, err := load(tc.yaml)
+		if err != nil {
+			t.Fatalf("load %q: %v", tc.yaml, err)
+		}
+		if got := cfg.Providers["p"].AuthStyleFor(tc.dialect); got != tc.want {
+			t.Errorf("AuthStyleFor(%s) with %q = %q, want %q", tc.dialect, tc.yaml, got, tc.want)
+		}
+	}
+
+	// The declared list is the only source of truth: a provider built without one speaks
+	// nothing, and Validate refuses it.
+	bare := &ProviderConfig{Type: "openai", Dialect: "openai", BaseURL: "http://yoshi.lab:8000"}
+	if bare.Speaks("openai") {
+		t.Errorf("a provider with an empty dialects list must not speak any dialect")
+	}
+	cfg, err := load(both)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	cfg.Providers["p"].Dialects = nil
+	if err := Validate(cfg); err == nil || !strings.Contains(err.Error(), "dialects must not be empty") {
+		t.Errorf("expected Validate to reject an empty dialects list, got %v", err)
+	}
+}
