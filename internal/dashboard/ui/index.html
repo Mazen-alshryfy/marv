@@ -464,9 +464,22 @@ function setStatus(text, isError) {
   sb.classList.toggle("error", !!isError);
 }
 
+// reRenderPaused returns why a refresh must not touch the DOM right now, or ""
+// to go ahead. Rebuilding a table destroys expanded rows, filter focus and any
+// text the operator is selecting, so each of those holds the current render
+// back; the data keeps polling, so the status bar stays honest and the next
+// tick applies once the reader is done.
+function reRenderPaused() {
+  if (expanded.size) return "row expanded";
+  const sel = document.getSelection();
+  if (sel && !sel.isCollapsed && String(sel)) return "text selected";
+  return "";
+}
+
 function statusText() {
   const base = "v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
-  return expanded.size ? base + " · re-render paused (row expanded)" : base;
+  const paused = reRenderPaused();
+  return paused ? base + " · re-render paused (" + paused + ")" : base;
 }
 
 // renderActive re-renders only the visible tab, and only when its data changed.
@@ -508,7 +521,7 @@ async function refresh() {
     markAllDirty();
     // While a virtual-model row is open, keep polling (the status bar stays
     // honest) but leave the DOM alone so the reader keeps their place.
-    if (!expanded.size) renderActive();
+    if (!reRenderPaused()) renderActive();
     else setStatus(statusText(), false);
   } catch (e) {
     setStatus("refresh failed: " + e.message, true);
