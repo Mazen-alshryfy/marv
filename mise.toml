@@ -1,2 +1,3 @@
 [tools]
 go = "latest"
+shellcheck = "0.11.0"  # CI installs the same pin (ci.yaml lint job); `scripts/lint.sh` requires it

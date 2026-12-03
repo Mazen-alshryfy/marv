@@ -1,0 +1,61 @@
+# Reusable: report dependency vulnerabilities that are reachable from marv's
+# code, via govulncheck.
+#
+# The command is `scripts/audit.sh`. That script is the single definition:
+# both tool versions (x/vuln and the x/tools bump it needs on the current Go
+# toolchain) are pinned there, so CI and a local audit run the same tool, and
+# `go get` verifies them against the Go module checksum database (see the
+# script's header for why the scratch build exists and why the checksum DB
+# beats checksum-pinning a release tarball anyway).
+name: "[util] Dependency audit"
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Vulnerable packages
+    # Literal, not a workflow input: Renovate's github-actions manager extracts
+    # runners from jobs.<id>.runs-on only, and never reads workflow_call input
+    # defaults, so a label hidden in a default would silently never be bumped.
+    runs-on: shire
+    # govulncheck builds the program to walk its call graph, so it needs the
+    # same toolchain the tests use -- same digest pin as _build-test.yaml.
+    container:
+      image: golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # govulncheck exits non-zero when it finds a reachable vulnerability,
+      # so this job can actually go red. That property is the point: a check
+      # that cannot fail is worse than no check, because it reads as coverage.
+      - name: Audit dependencies
+        id: audit
+        run: scripts/audit.sh
+
+      - name: Summary
+        if: always()
+        # Explicit bash: the default shell inside a container job is dash,
+        # which has no `pipefail` -- see _build-test.yaml.
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.audit.outcome }}
+        run: |
+          set -euo pipefail
+          if [ "${OUTCOME}" = "success" ]; then
+            echo "### Dependency audit: no reachable vulnerabilities" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Dependency audit: vulnerable packages found"
+              echo
+              echo "See the \`Audit dependencies\` step for the advisory list."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

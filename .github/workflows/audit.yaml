@@ -1,0 +1,29 @@
+# Scheduled dependency audit.
+#
+# Advisories are published against code that has not changed, so this cannot
+# only run on pull requests. ci.yaml also audits when a PR touches go.mod /
+# go.sum -- that catches a newly-introduced vulnerable package at review time,
+# while this catches a newly-disclosed advisory against what is already
+# merged.
+name: Audit
+
+on:
+  schedule:
+    # Mondays 06:17 UTC. Off the hour on purpose: scheduled workflows queue
+    # behind everyone else's :00 cron.
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Dependencies
+    uses: ./.github/workflows/_audit.yaml
+    permissions:
+      contents: read

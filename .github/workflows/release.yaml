@@ -1,0 +1,163 @@
+# Release pipeline. Re-runs the same reusable workflows as CI, then publishes
+# the image to GHCR with semver tags, and the chart at the same version.
+#
+# Scope note: this workflow *builds and publishes release artifacts*. It does
+# not deploy them anywhere -- deployment is Flux on the homelab cluster.
+#
+# A release is ONE NUMBER: the tag's semver becomes both the image's
+# `{{version}}`/`{{major}}.{{minor}}` tags (docker/metadata-action) and the
+# chart version (_chart.yaml strips the `v` the same way metadata-action
+# does), so the GitOps overlay pins once.
+#
+# DISPATCH IS FOR DRY RUNS. `push` defaults to false, and the publishing that
+# dispatch may grant is confined to `main`: a dispatched run from anywhere
+# else has its push downgraded to a dry run by `preflight` (with a loud
+# notice), because its chart would carry a continuous stamp for an off-main
+# commit whose commit time outranks main's tip -- a Flux `>=0.0.0-0 <0.0.1`
+# constraint would then select a branch chart as the newest deployable.
+# Exercising the release path without publishing is the default; publishing
+# by hand is a double decision (dispatch `push: true` FROM main).
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push image and chart to GHCR (only honoured on main)
+        type: boolean
+        default: false
+      chart-version:
+        description: >-
+          Chart version for a dispatched dry run (e.g. v0.1.0) to exercise the
+          release channel's stamping. Combining it with push: true is
+          refused: without a tag there is no matching image set. On a real
+          release the tag supplies this; leaving it empty falls back to the
+          script's continuous stamp.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# Never cancel a release mid-flight.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ------------------------------------------------------------------------
+  # Decides and validates everything the publishing legs need, BEFORE
+  # anything is built or pushed:
+  #
+  #   * tag validity. On `release: published`, a malformed tag (say `0.3`
+  #     without a patch) would otherwise only be caught inside _chart.yaml's
+  #     version resolution -- after the image had already been pushed,
+  #     leaving a published image that no chart names.
+  #   * the impossible dispatch combination: `push: true` with an explicit
+  #     `chart-version` cannot produce a matching image, because semver image
+  #     tags only come from a tag ref. Refused here, not half-run.
+  #   * the effective push/allow-offmain pair, computed once so the two
+  #     publishing jobs cannot disagree about which run is live.
+  # ------------------------------------------------------------------------
+  preflight:
+    name: Preflight
+    runs-on: shire
+    timeout-minutes: 5
+    outputs:
+      push: ${{ steps.decide.outputs.push }}
+      allow-offmain: ${{ steps.decide.outputs.allow-offmain }}
+    steps:
+      - name: Validate the run and decide what it may publish
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+          REF: ${{ github.ref }}
+          REQUESTED_PUSH: ${{ inputs.push }}
+          CHART_VERSION: ${{ inputs.chart-version }}
+        run: |
+          set -euo pipefail
+          semver='^(v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?)$'
+          if [ "$EVENT" = "release" ]; then
+            if ! grep -Eq "$semver" <<<"$TAG"; then
+              echo "::error::Release tag '$TAG' is not vMAJOR.MINOR.PATCH (a leading v is optional). Fix the tag; nothing has been published."
+              exit 1
+            fi
+            echo "push=true"          >> "$GITHUB_OUTPUT"
+            # The tag's commit is chosen deliberately by a human cutting a
+            # release and may legitimately sit on a maintenance branch, off
+            # main. The trigger already guarantees what the script's gate
+            # checks, so the gate is overridden here -- and only here.
+            echo "allow-offmain=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # workflow_dispatch
+          if [ "$REQUESTED_PUSH" = "true" ] && [ -n "$CHART_VERSION" ]; then
+            echo "::error::push with an explicit chart-version is refused: there is no tag, so no image set matches that chart. Dry-run it (push: false), or cut a release."
+            exit 1
+          fi
+          push="$REQUESTED_PUSH"
+          if [ "$push" = "true" ] && [ "$REF" != "refs/heads/main" ]; then
+            echo "::notice::push requested from ${REF}: downgraded to a dry run. Off-main publishing is disabled by design -- dispatch from main to publish by hand."
+            push=false
+          fi
+          echo "push=$push" >> "$GITHUB_OUTPUT"
+          # Off-main is packageable only when nothing pushes: a run that
+          # publishes nothing cannot put a chart naming an unimagined commit
+          # anywhere, so the script's gate guards an accident it cannot
+          # cause -- and the release path stays exercisable from any branch.
+          offmain=false
+          [ "$push" = "true" ] || offmain=true
+          echo "allow-offmain=$offmain" >> "$GITHUB_OUTPUT"
+
+  build-test:
+    name: Build & test
+    needs: preflight
+    uses: ./.github/workflows/_build-test.yaml
+    permissions:
+      contents: read
+
+  # The single definition of what a release contains: the same _container.yaml
+  # CI builds on every PR, called with the push decision preflight computed.
+  containers:
+    name: Container
+    needs: [preflight, build-test]
+    uses: ./.github/workflows/_container.yaml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      image-name: marv
+      dockerfile: Dockerfile
+      push: ${{ needs.preflight.outputs.push == 'true' }}
+
+  # ------------------------------------------------------------------------
+  # The Helm chart, release channel -- the version passed is the tag's own
+  # semver, which is exactly what docker/metadata-action stamps on the images
+  # as `{{version}}`, so chart and images agree.
+  #
+  # allow-offmain comes from preflight: true on the release trigger (whose
+  # commit a human chose deliberately, maintenance branches included) and on
+  # dry runs (which package nothing anywhere); false for a dispatched push,
+  # where the script's gate must refuse an off-main commit -- see the header.
+  # ------------------------------------------------------------------------
+  chart:
+    name: Helm chart
+    needs: [preflight, build-test, containers]
+    uses: ./.github/workflows/_chart.yaml
+    # No id-token/attestations: the chart is not attested. See _chart.yaml.
+    permissions:
+      contents: read
+      packages: write
+    with:
+      # Written release-first rather than dispatch-first so the real path is
+      # the short-circuit: on a dispatch there is no tag, and
+      # `inputs.chart-version` is a declared input with an empty default, so
+      # this is always a string.
+      version: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.chart-version }}
+      push: ${{ needs.preflight.outputs.push == 'true' }}
+      allow-offmain: ${{ needs.preflight.outputs.allow-offmain == 'true' }}

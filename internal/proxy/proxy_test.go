@@ -200,7 +200,9 @@ virtual_providers:
 	reqRestr.Header.Set("Authorization", "Bearer vk-restricted")
 	respRestr, _ := http.DefaultClient.Do(reqRestr)
 	var restrModels struct {
-		Data []struct{ ID string `json:"id"` } `json:"data"`
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
 	}
 	_ = json.NewDecoder(respRestr.Body).Decode(&restrModels)
 	respRestr.Body.Close()
@@ -225,7 +227,9 @@ virtual_providers:
 	if got := resp.Header.Get("X-Request-Id"); got != "up-req-456" {
 		t.Fatalf("expected upstream X-Request-Id preserved, got %q", got)
 	}
-	var chatResp struct{ Model string `json:"model"` }
+	var chatResp struct {
+		Model string `json:"model"`
+	}
 	_ = json.NewDecoder(resp.Body).Decode(&chatResp)
 	resp.Body.Close()
 	if chatResp.Model != "virtual/cloud-first" {

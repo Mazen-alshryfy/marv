@@ -12,17 +12,17 @@ import (
 
 // Config is the root marv configuration loaded from YAML at startup.
 type Config struct {
-	Version           int                        `yaml:"version"`
-	Server            ServerConfig               `yaml:"server"`
-	Telemetry         TelemetryConfig            `yaml:"telemetry"`
-	ControlPlane      ControlPlaneConfig         `yaml:"control_plane"`
-	Sessions          SessionsConfig             `yaml:"sessions"`
-	CircuitBreakers   CircuitBreakersConfig      `yaml:"circuit_breakers"`
-	Providers         map[string]*ProviderConfig `yaml:"providers"`
-	VirtualKeys       map[string]*VirtualKey     `yaml:"virtual_keys"`
-	Routing           RoutingConfig              `yaml:"routing"`
+	Version           int                         `yaml:"version"`
+	Server            ServerConfig                `yaml:"server"`
+	Telemetry         TelemetryConfig             `yaml:"telemetry"`
+	ControlPlane      ControlPlaneConfig          `yaml:"control_plane"`
+	Sessions          SessionsConfig              `yaml:"sessions"`
+	CircuitBreakers   CircuitBreakersConfig       `yaml:"circuit_breakers"`
+	Providers         map[string]*ProviderConfig  `yaml:"providers"`
+	VirtualKeys       map[string]*VirtualKey      `yaml:"virtual_keys"`
+	Routing           RoutingConfig               `yaml:"routing"`
 	VirtualProviders  map[string]*VirtualProvider `yaml:"virtual_providers"`
-	HasPlaceholderEnv bool                       `yaml:"-"`
+	HasPlaceholderEnv bool                        `yaml:"-"`
 }
 
 type ServerConfig struct {
@@ -135,13 +135,13 @@ type ProviderConfig struct {
 	Dialects []string `yaml:"dialects"`
 	// DialectBaseURLs optionally overrides base_url for a natively served dialect, for
 	// providers that expose their second dialect under a different URL prefix.
-	DialectBaseURLs     map[string]string            `yaml:"dialect_base_urls"`
+	DialectBaseURLs map[string]string `yaml:"dialect_base_urls"`
 	// DialectBaseURLsAllowRemote lets a local provider's dialect_base_urls point at a
 	// different host than base_url. Off by default so `local: true` keeps meaning one host.
 	DialectBaseURLsAllowRemote bool `yaml:"dialect_base_urls_allow_remote"`
 	// DialectAuth overrides the upstream auth header style per dialect
 	// ("bearer", "x-api-key" or "both"); unset dialects use the inferred default.
-	DialectAuth map[string]string `yaml:"dialect_auth"`
+	DialectAuth         map[string]string            `yaml:"dialect_auth"`
 	Local               bool                         `yaml:"local"`
 	BaseURL             string                       `yaml:"base_url"`
 	Keys                []string                     `yaml:"keys"`

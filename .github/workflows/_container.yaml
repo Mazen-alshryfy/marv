@@ -1,0 +1,255 @@
+# Reusable: build the marv container image with Buildx against the cluster's
+# shared buildkitd and (optionally) push it to GHCR with OCI metadata,
+# provenance and an artifact attestation.
+#
+# On pull_request the caller passes push: false, so the image is built but
+# nothing is published and no registry credentials are needed.
+#
+# One image means no matrix here and no `_images.yaml` beside it. Hoisting
+# an image list into its own job pays off once several images make the copies
+# in two workflows a maintenance hazard. If marv ever ships a second image,
+# that is the trigger to hoist -- until then a matrix job would cost a runner
+# slot per run to emit a one-element list.
+#
+# amd64 only, everywhere: the build is pinned to linux/amd64 rather than
+# inheriting a platform list. The cluster's buildkitd builder is amd64-only
+# and nothing arm64 is shipped (repo policy, 2026-12).
+#
+# PERMISSIONS ARE SUPPLIED BY THE CALLER, ON PURPOSE.
+# This workflow declares no `permissions:` of its own. Per GitHub's reusable
+# workflow rules, "the GITHUB_TOKEN permissions passed from the caller
+# workflow can be only downgraded (not elevated) by the called workflow" -- so
+# any `permissions:` block here would be a *ceiling*, not a request.
+# Declaring `contents: read` at the workflow level would silently strip
+# `packages: write` from a publishing caller and 403 the push. Callers
+# therefore grant exactly what their variant needs:
+#   * validate-only (pull_request): contents: read
+#   * publishing (push to main / release): contents: read, packages: write,
+#     id-token: write, attestations: write
+name: "[util] Container image"
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Image name under ghcr.io/<owner>/ (lower-cased automatically).
+        type: string
+        required: true
+      dockerfile:
+        type: string
+        required: true
+      context:
+        description: Build context. Defaults to the repo root so the Dockerfile can COPY the module.
+        type: string
+        required: false
+        default: .
+      target:
+        description: Optional Dockerfile stage to build.
+        type: string
+        required: false
+        default: ''
+      push:
+        description: Push to GHCR. Keep false for pull_request builds.
+        type: boolean
+        required: false
+        default: false
+      attest:
+        description: >-
+          Signed GitHub artifact attestation. Three states:
+            auto  (default) attest only when the repository is public;
+            true  force it on -- private/internal repos need GitHub Enterprise
+                  Cloud, and the step hard-fails without it;
+            false never attest.
+          `auto` mirrors actions/attest's own visibility check, so CI is green
+          out of the box on this private repo and starts attesting by itself if
+          the repo is ever made public. In-image BuildKit provenance and SBOM
+          are unaffected by this input.
+        type: string
+        required: false
+        default: auto
+      description:
+        type: string
+        required: false
+        default: 'marv — privacy-aware, local-first LLM model router'
+    outputs:
+      image:
+        description: Fully qualified image reference (without tag).
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        description: Digest of the image that was built.
+        value: ${{ jobs.build.outputs.digest }}
+
+jobs:
+  build:
+    name: ${{ inputs.image-name }}
+    # Literal, not a workflow input: Renovate's github-actions manager extracts
+    # runners from jobs.<id>.runs-on only, and never reads workflow_call input
+    # defaults. A label hidden in an input default would silently never be
+    # bumped. Same reasoning as every other job in this suite.
+    runs-on: shire
+    timeout-minutes: 30
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # GHCR rejects uppercase path segments, and github.repository_owner
+      # preserves the account's casing.
+      - name: Resolve image reference
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ inputs.image-name }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(echo "${OWNER}/${NAME}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "Image: ${image}"
+
+      # ------------------------------------------------------------------
+      # The build runs on the cluster's persistent buildkitd
+      # (mwpastore/homelab, k8s/gitops/buildkit), not on a builder container
+      # beside this job. Its store is the layer cache: nothing is imported or
+      # exported.
+      #
+      # The listener is mTLS only. The ci-marv scale set mounts the client
+      # certificate into the runner container at /etc/buildkit-client
+      # (cert-manager rotates it; see homelab k8s/gitops/ci-marv/runners.yaml).
+      # The remote buildx driver takes the PEMs as FILE PATHS (driver options
+      # cacert/cert/key), so they never leave the mount: no copy into
+      # GITHUB_ENV, no log-masking loop, and cert-manager rotations are
+      # picked up by the next build without any workflow involvement.
+      # ------------------------------------------------------------------
+      - name: Check the builder client certificate
+        env:
+          CLIENT_DIR: /etc/buildkit-client
+        run: |
+          set -euo pipefail
+          for f in ca.crt tls.crt tls.key; do
+            if [ ! -r "${CLIENT_DIR}/${f}" ]; then
+              echo "::error::${CLIENT_DIR}/${f} is missing or unreadable. The shire scale set mounts the builder's client credential into the runner container (mwpastore/homelab, k8s/gitops/ci-marv/runners.yaml)."
+              exit 1
+            fi
+          done
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: remote
+          endpoint: tcp://buildkitd.buildkit.svc:1234
+          driver-opts: |
+            cacert=/etc/buildkit-client/ca.crt
+            cert=/etc/buildkit-client/tls.crt
+            key=/etc/buildkit-client/tls.key
+
+      - name: Log in to GHCR
+        if: inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive tags and OCI labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.image.outputs.image }}
+          tags: |
+            type=sha,format=long,prefix=sha-
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.title=${{ inputs.image-name }}
+            org.opencontainers.image.description=${{ inputs.description }}
+
+      # No cache-from/cache-to: the cluster builder's own store is the cache
+      # (see "Set up Buildx" above). A GitHub Actions layer cache has been
+      # measured to cost more than it returns on these runners.
+      #
+      # platform is explicit rather than defaulted so a future arm64 node in
+      # the cluster cannot quietly make this a multi-platform build that the
+      # amd64-only builder cannot serve.
+      - name: Build${{ inputs.push && ' and push' || '' }}
+        id: build
+        env:
+          # The action uploads a build record (.dockerbuild) artifact per
+          # build, kept at the repository default of 90 days, and they pile
+          # up by the hundred. The build summary in the job log is unaffected.
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          platforms: linux/amd64
+          push: ${{ inputs.push }}
+          load: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # In-image SLSA provenance and SBOM only make sense once there is a
+          # registry to write them to. These need no GitHub plan entitlement
+          # and are independent of the `attest` input below.
+          provenance: ${{ inputs.push && 'mode=max' || 'false' }}
+          sbom: ${{ inputs.push }}
+
+      # Separate from the in-image provenance above: this records a Sigstore-
+      # signed attestation with GitHub so `gh attestation verify` works.
+      #
+      # actions/attest picks the public-good Sigstore instance only when
+      # `github.event.repository.visibility == 'public'`, otherwise GitHub's
+      # private instance -- which requires GitHub Enterprise Cloud. Without
+      # that entitlement the action ends in core.setFailed and takes the job
+      # with it, so the default `auto` gates on the same signal the action
+      # itself reads. A missing/unknown visibility therefore fails safe (skip),
+      # never red, and the summary below always says which happened.
+      - name: Attest build provenance
+        id: attest
+        if: >-
+          inputs.push
+          && (inputs.attest == 'true'
+              || (inputs.attest == 'auto' && github.event.repository.visibility == 'public'))
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        if: always()
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          PUSHED: ${{ inputs.push }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          ATTEST_INPUT: ${{ inputs.attest }}
+          ATTEST_OUTCOME: ${{ steps.attest.outcome }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          set -euo pipefail
+          case "${ATTEST_OUTCOME:-skipped}" in
+            success) attest="signed attestation recorded with GitHub" ;;
+            skipped) attest="skipped (attest=${ATTEST_INPUT}, repository is ${VISIBILITY:-unknown}); in-image BuildKit provenance is unaffected" ;;
+            *)       attest="${ATTEST_OUTCOME}" ;;
+          esac
+          {
+            echo "### ${IMAGE_NAME}"
+            echo
+            echo "- pushed: \`${PUSHED}\`"
+            echo "- digest: \`${DIGEST:-n/a}\`"
+            echo "- attestation: ${attest}"
+            echo
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

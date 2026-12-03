@@ -43,12 +43,12 @@ const (
 
 // ModelEntry represents the live discovered/configured state of a real or virtual model.
 type ModelEntry struct {
-	ID           string               `json:"id"`            // Canonical `<provider>/<model>`
-	Provider     string               `json:"provider"`      // Real or virtual provider ID
-	UpstreamID   string               `json:"upstream_id"`   // Raw upstream model ID (may differ when aliased)
+	ID           string               `json:"id"`          // Canonical `<provider>/<model>`
+	Provider     string               `json:"provider"`    // Real or virtual provider ID
+	UpstreamID   string               `json:"upstream_id"` // Raw upstream model ID (may differ when aliased)
 	Local        bool                 `json:"local"`
 	Virtual      bool                 `json:"virtual"`
-	Exposed      bool                 `json:"exposed"`       // Visible in downstream /v1/models
+	Exposed      bool                 `json:"exposed"` // Visible in downstream /v1/models
 	Status       HealthStatus         `json:"status"`
 	StatusReason string               `json:"status_reason,omitempty"`
 	Capabilities *config.Capabilities `json:"capabilities,omitempty"`
