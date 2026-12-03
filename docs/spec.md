@@ -1,156 +1,167 @@
-# marv — Specification (Draft)
+# marv — Specification (v0.2)
 
-> **Status:** v0.1 — Initial spec complete; ready for adversarial review, market/implementation research, and config DSL drafting.
+> **Status:** v0.2 — Incorporates initial real-world config ([configs/real-world.yaml](../configs/real-world.yaml)), market/implementation research ([docs/research/](research/)), and first round of adversarial hardening.
 
 ## 1. Overview & Vision
 
-**marv** is a model router built first and foremost to satisfy the author's real-world routing needs, with an expressive configuration DSL. It takes significant inspiration and direction from **Bifrost**, **LiteLLM**, and other AI gateways.
+**marv** is a privacy-aware, local-first LLM model router built first and foremost to satisfy the author's real-world routing needs, with an expressive YAML configuration DSL. It takes inspiration from **Bifrost**, **LiteLLM**, **vLLM Semantic Router**, **OpenRouter**, and **llm-d**, while filling a gap none of them cover cohesively (see [market-survey.md](research/market-survey.md)).
 
 ### Killer Feature
-- **Composable Virtual Models**: Define "virtual" models that carry their own routing rules and classifiers, and can route to both **real models** and **other virtual models**.
+- **Composable Virtual Models**: Define "virtual" models that carry their own routing rules, fallbacks, and LLM classifiers, with pre-classification capability/health pruning, fail-closed `:local-only` tree rewriting, and the ability to route to both **real models** and **other virtual models**.
+
+---
 
 ## 2. Requirements & Features
 
-### 2.1 Upstream Providers & Real Models
-- Define upstream model providers (e.g., Anthropic, OpenAI, vLLM, llama.cpp, etc.).
-- Configure **zero or more** upstream API keys per provider (must support **keyless providers**, e.g., unauthenticated local vLLM / llama.cpp instances).
-- Curate the list of real models each provider exposes.
-- **Data-locality flag (`local`)**: Flag each provider as `local` (boolean) to indicate that data sent to it does not leave the premises or VPC. *(Likely usable as a routing/privacy constraint — e.g., restricting sensitive requests to local providers.)*
+### 2.1 Upstream Providers, Addressing & Real Models
+- **Providers**: Define upstream model providers (e.g., `anthropic`, `openrouter`, `typesafe`, `strata[yoshi]`, `vllm[yoshi]`, `llamacpp[iapetus]`, etc.).
+- **Canonical `<provider>/<upstream_id>` Addressing (Mandatory)**:
+  - Every exposed model — local, non-local passthrough, aliased, or virtual — uses a mandatory `<provider>/` prefix (e.g., `openrouter/qwen/qwen3.8-27b`, `anthropic/claude-opus-5-5`, `llamacpp[iapetus]/ternary-bonsai-2.5-27b`, `virtual/coder`).
+  - Provider IDs are parsed on the **first `/`** only, preserving multi-slash upstream model IDs (such as OpenRouter's `qwen/qwen3.8-27b` or HuggingFace-style vLLM IDs).
+  - Legal provider ID characters include alphanumerics, `-`, `_`, `.`, `[`, `]`.
+- **Keys & Keyless Providers**:
+  - Configure **zero or more** upstream API keys per provider (supporting `${env.VAR}` interpolation).
+  - Must support **keyless providers** (e.g., unauthenticated local `llama.cpp` / `vLLM` instances); downstream virtual-key headers are stripped before forwarding.
+  - Multi-key providers support per-key `429` cooldown and `401`/`402` quarantine.
+- **Data-Locality Flag (`local`)**:
+  - Flag each provider as `local: true|false` to indicate whether data stays strictly on-prem / within the VPC.
 - **Model Discovery, Capabilities & Caching**:
-  - Periodically/actively discover models served by each `local` provider.
-  - Maintain a cache of discovered models queryable by downstream consumers (e.g., via model-listing endpoints, mirroring how clients query vLLM directly).
-  - **Capability & Limit Discovery**: Lean heavily into discoverability — automatically learn each model's capabilities and limits (e.g., vision / multimodal support, max input tokens / context window, max output tokens, tool calling, etc.) from upstream metadata endpoints and/or model registries.
-  - **Manual Metadata Overrides**: Where a provider or model cannot automatically expose capabilities or limits (or when explicit overrides are desired), allow manually declaring/overriding them in the configuration at the provider or model level.
-  - **Capability-Aware Routing Guardrails**: Automatically filter out incompatible targets during routing:
-    - Never route a request with an image attachment to a model without vision support (no vision tower).
-    - Never route a large prompt to a model whose `max_input_tokens` / context window cannot accommodate it (e.g., never route a huge prompt to a 16k max-input-token model; implies input token estimation/counting prior to target selection).
+  - Actively discover models served by each `local` provider (`discover: true`) and maintain a queryable cache for downstream consumers.
+  - **Native Capability & Limit Discovery**: Poll zero-cost upstream metadata endpoints where available (`llama.cpp` `/v1/models`, `/props` for runtime `n_ctx` + vision modalities + `total_slots`, `/slots` for live occupancy; `vLLM` `/v1/models` for `max_model_len` + `/metrics` for queue depth) combined with an **offline/embedded capability table** (never querying external APIs with private local model names).
+  - **Manual Metadata Overrides**: Allow declaring/overriding capabilities and limits (`vision`, `tools`, `structured_outputs`, `reasoning`, `max_input_tokens`, `max_output_tokens`, `context_window`) in config at the provider or model level. Unknown capabilities default **fail-closed** (`vision: false`, conservative limits).
+  - **Capability-Aware Routing Guardrails**:
+    - Never route a request with an image attachment to a model without vision support.
+    - Never route a prompt whose `estimated_input_tokens + effective_max_output_tokens` exceeds a model's active context window (accounting for system prompts, tool schemas, image tile budgets, and a safety margin).
+    - Use a fast 2-tier estimator (O(1) heuristic when clearly inside/outside bounds + offline BPE `tiktoken-go` near boundaries).
 - **Non-Local Passthrough**:
-  - Optionally expose/pass through non-local provider models so downstream consumers can both query and invoke them directly.
-  - Support glob/wildcard patterns, e.g.:
+  - Optionally pass through non-local provider models with glob/wildcard patterns so downstream consumers can query and invoke them directly under `<provider>/<upstream_id>`:
     ```yaml
     anthropic:
-      passthrough: ['claude-opus-5*']
+      passthrough: ['claude-*-5-5']
     ```
 - **Model Aliasing**:
-  - Alias upstream model identifiers to canonical/friendly names, with wildcard support.
-  - Example: mapping `qwen3.8-flash-next-iq3_xs-v31` from a llama.cpp host:
+  - Ordered, first-match-wins glob aliases per provider (avoiding unordered-map nondeterminism):
     ```yaml
-    llamacpp_yoshi:
-      alias:
-        'qwen3.8-flash-next*': 'qwen3.8-flash-next'
+    "strata[yoshi]":
+      aliases:
+        - match: "qwen3.8-flash-next*"
+          as: "qwen3.8-flash-next"
     ```
+  - If multiple live upstream models on the same provider collide onto one alias, surface an explicit warning / ambiguity status rather than silently flipping targets.
 
 ### 2.2 Health Checks & Model Availability
-- Perform health checks across **all** providers and models:
+- **Coverage**: Health-check all:
   - Local providers and their discovered/aliased models.
   - Non-local providers and their curated, passed-through, and/or aliased models.
-  - Any models or model aliases referenced in routing rules (even if not already covered by discovery/passthrough).
-- Health check signals:
-  - Provider reachability / liveness on the configured endpoint.
-  - Model presence and availability in `/v1/models` (or provider-equivalent model listing endpoint).
-- Downstream visibility:
-  - Models with failing health checks **still appear** in the list of models served to downstream consumers, annotated with their appropriate health/availability status (rather than vanishing silently).
-- Operational constraints:
-  - Handle HTTP `429` rate-limiting gracefully (e.g., backoff / `Retry-After` handling without hammering the upstream or falsely marking healthy providers down).
-  - **Zero-cost guarantee**: Health checks must **not** incur API credit or token usage (no synthetic completion/inference probes).
+  - Any models or aliases referenced anywhere in routing rules or virtual models (targets, fallbacks, classifiers, catch-alls) even if **not** passed through downstream (e.g., `openrouter/moonshotai/kimi-k3.1-pro` used only as a fallback).
+- **Zero-Cost Active + Passive Signals**:
+  - **Active (zero-cost guarantee)**: Endpoint reachability + `/v1/models` presence + provider-native zero-cost probes (`llama.cpp` `/health`/`/slots`, `vLLM` `/health`/`/metrics`). Health checks must **never** incur API credits or token usage (no synthetic completions).
+  - **Passive (from live traffic)**: Feed `401`/`402`/`403` (key quarantine), `429` (respect `Retry-After` / `retry-after-ms`), and `5xx`/`529` into health & cooldown state.
+  - Handle HTTP `429` gracefully during probes without hammering upstreams or falsely flapping healthy models.
+- **Downstream Visibility**:
+  - Models with failing health checks **remain listed** in downstream model-listing endpoints with their appropriate health/availability status annotated (with an optional config/query toggle for strict clients that ignore custom status fields).
 
 ### 2.3 API Dialects & Protocol Translation
-- Speak **OpenAI-compatible** and **Anthropic-compatible** API dialects both **downstream** (client-facing) and **upstream** (provider-facing).
-- Ideally **translate between OpenAI and Anthropic dialects** transparently as necessary (e.g., OpenAI client -> Anthropic upstream, or Anthropic client -> OpenAI/vLLM upstream).
+- Speak **OpenAI-compatible** (`/v1/chat/completions`, `/v1/models`, and evolving `/v1/responses`) and **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`) dialects both downstream and upstream.
+- **Lossless Same-Dialect Passthrough**: When downstream and upstream share a dialect, pass the payload through with minimal rewriting (`model` and auth headers only) so vendor/beta fields (`cache_control`, extended thinking signatures, `reasoning_effort`, custom sampling params) survive intact.
+- **Cross-Dialect Translation**: Invoke bidirectional OpenAI <-> Anthropic translation (request, non-streaming response, and streaming SSE state machine including tool calls, vision, and reasoning) only when crossing dialects.
+- **Pre-First-Byte Fallback Boundary**: Runtime retries/fallbacks (`429`, `5xx`, connect/TTFT timeout, context-overflow `400`) are permitted only **before** the first response byte/SSE chunk is flushed to the client.
+- **Client Cancellation Propagation**: Immediately cancel upstream HTTP contexts when the downstream client disconnects so local `llama.cpp`/`vLLM` GPU slots are freed immediately.
 
 ### 2.4 Virtual Keys (Downstream Access)
-- Define virtual keys for downstream users/clients of the gateway.
+- Define named virtual keys for downstream consumers (accepting keys via either `Authorization: Bearer` or `x-api-key` depending on client SDK).
+- Support optional per-key policies (e.g., model allowlist, forced `local_only`, debug-logging opt-in).
 
-### 2.5 Top-Level Routing Rules
-- Define top-level routing rules that apply either globally (to all virtual keys) or scoped to a subset of virtual keys.
+### 2.5 Top-Level Routing Rules & Catch-All
+- **CEL Routing Rules**: Ordered list of top-level routing rules (first match wins) evaluated via CEL (`github.com/google/cel-go`), scoped globally (`all`) or to a subset of virtual keys.
+  - Example: `model.matches("\\bs(?:ystem)?-?(?:1|one)$")` -> `virtual/system-1`.
+- **Top-Level `catch_all`**: Optional default target (e.g., `virtual/coder`) that applies **only** when no routing rule matched **and** the requested model is **not** an explicitly known model (discovered, passed-through, aliased, or virtual). This ensures direct requests to known models like `anthropic/claude-opus-5-5` or `virtual/large` are never hijacked by the default catch-all.
 
 ### 2.6 Virtual Models & Virtual Model Providers
-- **Virtual Model Providers**:
-  - Define one or more virtual model providers (namespaces), each containing one or more virtual models — e.g., `virtual/moe`.
-  - Uses consistent `<provider>/<model>` addressing across both real and virtual models (e.g., `llamacpp_yoshi/qwen3.8-flash-next`, `anthropic/claude-sonnet-5-5`, `virtual/moe`).
+- **Virtual Model Providers**: Define one or more virtual model namespaces, each exposing virtual models under `<virtual_provider>/<model>` (e.g., `virtual/coder`, `virtual/small`).
 - **Two Virtual Model Types**:
   1. **Simple Virtual Model**:
-     - Routes to a primary target (e.g., `llamacpp_yoshi/qwen3.8-flash-next`) with zero or more fallbacks (e.g., `anthropic/claude-sonnet-5-5`).
-     - Supports **weighted** fallbacks/targets with weights summing to `100`.
-     - **Fallback triggers** include:
-       - Upstream provider is unavailable / unhealthy.
-       - Target model is not listed / not available on the provider.
-       - Target model does not support the capabilities/limits required by the incoming request (e.g., missing vision support, insufficient context window).
+     - Wraps a `route:` block containing a primary `target`, optional weighted `fallbacks` (weights summing to `100`), and an optional **`local_fallback`** (used when `:local-only` prunes non-local targets/fallbacks without complicating normal weights).
+     - Fallback triggers: provider unavailable/unhealthy, model unlisted, capability/context mismatch, circuit breaker open, or pre-first-byte runtime errors (`429`, `5xx`, connect/TTFT timeout, context-overflow `400`).
   2. **Complex Virtual Model**:
-     - **Classifier model target**: Specifies the model that performs classification (e.g., `typesafe/jev-latest`).
-     - **Classes (`n > 1`)**: A list of at least two classes, each defining:
-       1. A list of **signals** (routing cues/criteria for the classifier).
-       2. A list of **examples** (few-shot examples illustrating the class).
-       3. A **target model** with optional **fallbacks**.
-     - **Catch-all target model (required)**: Every complex virtual model must define a clear catch-all target model, used when:
-       - The classifier selects it directly, or selects a phantom, always-present **"bail out"** class.
-       - The classifier fails (unhealthy, timeout, unparseable response, etc.).
-       - Pre-classification class pruning leaves `0` or `1` eligible classes (see below).
+     - **`classifier`**: Classifier route (target + optional `local_fallback`, e.g., `typesafe/jev-latest` with `local_fallback: llamacpp[iapetus]/ternary-bonsai-2.5-27b`). Invoked with bounded input projection (text summary/truncation + modality/tool markers so oversized/image prompts don't break a small classifier) and constrained enum output + strict timeout.
+     - **`classes` (`n > 1`)**: Each class defines `name`, `signals`, `examples`, and a `route` (target + optional fallbacks + optional `local_fallback`).
+     - **`catch_all` (required)**: Route (supporting fallbacks & `local_fallback`) used when the classifier selects it or a phantom `"bail out"` class, when the classifier fails/times out, or when pre-classification pruning short-circuits.
      - **Pre-Classification Candidate Pruning (Key Feature)**:
-       - Before calling the classifier, prune the candidate classes according to two distinct criteria:
-         - **Capabilities (primary target only)**: Filter by the capabilities/limits of the class's **primary target** provider/model only (e.g., `max_input_tokens`, vision support) — do **not** factor in the capabilities of fallback provider/models during pre-classifier pruning.
-         - **Health (primary or any fallback)**: A class whose primary target is failing its health check **remains eligible** for classification as long as **at least one** of its fallback provider/models is passing its health check. (If neither primary nor any fallback is healthy, prune the class.)
-       - **Short-circuit**: If pruning reduces the eligible class list to **0 or 1** classes, skip calling the classifier entirely and route to the **catch-all** target model.
-- **Nesting & Cycle / Loop Detection**:
-  - **Simple virtual models as targets (tentative leaning: no)**: Author leans against allowing a simple virtual model to be referenced directly as a target inside another virtual model, suggesting config-level reuse (e.g., YAML anchors/splatting) could cover that pattern instead.
-  - **Loop detection (required)**: Enforce cycle detection (at config load time and/or runtime) to prevent routing loops (e.g., complex virtual model -> simple/complex virtual model -> back to the same complex virtual model).
+       - Filter candidate classes before invoking the classifier:
+         - **Capabilities**: Checked against the class's **primary target** only (do not factor in fallback capabilities during pruning), *plus* ensure that if the primary is unhealthy, at least one fallback that keeps the class alive is **both healthy AND capability-compatible** (preventing post-classification dead-end classes).
+         - **Health**: A class whose primary target is failing health checks remains eligible if at least one capable fallback is passing its health check.
+       - **Short-circuit**: If pruning reduces the eligible class list to `0` or `1` classes, skip the classifier and route to `catch_all` *(see Open Questions for the sole-specialist edge case)*.
+- **Nesting, YAML Reuse & Cycle Detection**:
+  - **YAML anchor/alias splatting**: Anchoring a simple virtual model's `route:` block (`&route_small`) lets complex classes, classifiers, and catch-alls reuse it cleanly (`route: *route_small`, `classifier: *route_system_1`, `catch_all: *route_medium`) without needing simple virtual models as direct references.
+  - **Complex -> Complex nesting**: Supported up to a configurable `max_nesting_depth` (default `3`), using request-scoped bottom-up DAG reachability for eligibility.
+  - **Mandatory Cycle Detection**: Enforced both statically on config load / every dynamic control-plane mutation (DFS over the routing graph) AND defensively via a per-request visited-set / hop counter at runtime.
 
 ### 2.7 Privacy & Data-Locality Enforcement
-- **Privacy as a core focus**: Requests must be able to guarantee data stays on-prem / within the VPC (`local: true` providers only).
-- **Model-name privacy modifier (`:local-only`)**:
-  - Downstream callers can append a modifier such as `:local-only` to a virtual model name — e.g., `virtual/larry:local-only` (where `virtual/larry` normally routes to local models with cloud fallbacks like Anthropic).
-  - Before applying normal routing logic, `marv` **prunes all non-local providers/models from the entire routing tree** (primary targets, fallbacks, catch-alls, classifiers, and any nested virtual models).
-  - Fail-closed guarantee: if pruning leaves no eligible local target (or removes a non-local classifier/catch-all), the request must never fall through to a non-local provider.
+- **Privacy as a core invariant**: Guarantee requests marked local-only never transmit data off-prem / outside the VPC (`local: true` providers only).
+- **Model-Name Modifier (`:local-only`)**:
+  - Downstream callers can append `:local-only` to a model name (e.g., `virtual/coder:local-only`, `virtual/system-1:local-only`).
+  - Parsed strictly from the right against an explicit modifier allowlist (preventing collisions with model tags like `ollama/llama3:8b` and rejecting unrecognized modifier typos rather than letting passthrough globs match them).
+  - **Tree Pruning & `local_fallback` Activation**: Before normal routing runs, prune all non-local providers/models from the entire routing tree (primaries, fallbacks, catch-alls, classifiers, nested virtual models). Where a pruned route/classifier defines a `local_fallback` (which must itself be `local: true`), promote it.
+  - **Fail-Closed Guarantee**: If no eligible local target or local classifier remains after pruning (and `local_fallback` substitution), fail closed with an explicit HTTP error (`403`/`503`).
+  - **Defense-in-Depth**:
+    - Include `local_only` in sticky-session keys.
+    - Enforce a hard **pre-egress transport assertion** (`if req.LocalOnly && !provider.Local { abort }`) right before dialing upstream.
+    - Disable upstream HTTP redirects, never auto-fetch remote `image_url`s on `:local-only` (and guard against SSRF), and redact request/response bodies from external telemetry exports on `:local-only` requests even in debug mode.
 
 ### 2.8 Sticky Sessions & Graceful Escalation
-- Sessions should be **sticky** to the chosen model (preserving KV-cache locality / conversational consistency and avoiding needless re-classification), **while supporting graceful escalation**.
-- Example lifecycle: a session may initially route to a small, fast non-thinking model, and later grow out of that model (e.g., increasing complexity, context size, or new modalities).
-- Design tension to balance: avoid re-running the classifier on *every* turn of a session, while also not locking into the first-turn classification forever.
+- Sessions are **sticky** to the chosen target (preserving KV-cache locality and avoiding per-turn classification), while supporting **graceful escalation** as a session outgrows its initial model.
+- **Session Identification**: Deterministic hierarchy — explicit header / `prompt_cache_key` / metadata session ID -> fallback stable prefix hash, always scoped by `(virtual_key, requested_model, local_only)`.
+- **Escalation**: Hard triggers (context budget exceeded, new modality/vision, unhealthy/drained/circuit-broken pin) escalate immediately; optional monotonic/high-water-mark policy prevents ping-pong oscillation back down to smaller models.
 
 ### 2.9 Circuit Breaking & Load-Aware Spillover
-- Support a **circuit-breaker** mechanism driven by live performance and saturation signals:
-  - Rising **TTFT (Time to First Token)** and overall latency.
-  - Request queuing / in-flight concurrency / waiting for available inference slots on a target (especially relevant for local servers with fixed slot counts like llama.cpp / vLLM).
-- When a target trips its circuit breaker, **spill over to its fallback model** or optionally **trigger re-classification** (treating the saturated target as temporarily unavailable/degraded).
+- **"Sticky Until Saturated" spillover**: Track live saturation and latency signals:
+  - Local server slot occupancy / queue depth (`llama.cpp` `/slots`, `vLLM` `/metrics` `num_requests_waiting`, and `marv`'s own in-flight concurrency).
+  - Token-normalized TTFT / inter-token latency (avoiding false trips on legitimate long-context prefills) + upstream `Retry-After` / error rates.
+  - Support both per-model and shared host/provider circuit-breaker scopes (preventing spillover onto the same saturated GPU) with hysteresis and single-canary Half-Open recovery.
+- When tripped, spill over to fallback (or trigger a bounded re-classification excluding the saturated target).
 
 ### 2.10 Observability, Logging & Metrics
-- **No Web UI (for now)**: Configuration is loaded from a config file at startup; telemetry serves as the primary "output" surface.
-- **Request/response & routing decision logging**:
-  - Record structured request/response logs including routing decisions (virtual model path, candidate pruning, classifier choice/latency, fallback/circuit-breaker triggers, final upstream target).
-  - Support capturing full **request and response bodies in debug mode** (disabled by default).
-- **Bounded local retention**:
-  - Keep recent logs/events in a finite store (e.g., a **ring buffer**) so local state remains bounded.
-- **External telemetry export**:
-  - Emit metrics and structured logs/traces in standard formats consumable by collectors such as **Grafana Alloy** (e.g., Prometheus `/metrics`, OTLP, structured JSON logs).
+- **No Web UI (for now)**: Config file at startup + telemetry as primary output.
+- **Structured Logging & Routing Decisions**: Record structured JSON logs (`log/slog`) covering every routing decision (rule match, virtual model traversal, pruning reasons, classifier outcome/latency, fallback/circuit-breaker triggers, final upstream target).
+- **Debug Body Logging (Memory-Safe & Redacted)**: Optional capture of request/response bodies in debug mode, strictly scrubbing auth headers (`Authorization`, `x-api-key`), stripping/truncating base64 image blobs, and excluding `:local-only` bodies from external export.
+- **Bounded Local Retention**: Fixed **byte-capped** in-memory ring buffer so RAM remains strictly bounded even under multimodal traffic.
+- **Grafana Alloy Export**: Native Prometheus `/metrics` (TTFT, token counts, circuit breakers, pruning/fallbacks, slot utilization), JSON stdout logs (Loki), and optional OTLP traces (Tempo).
 
 ### 2.11 Dynamic Control Plane (API / MCP)
-- Expose an **admin API and/or MCP layer** to inspect and tweak the **in-memory routing table** at runtime without editing the config file or triggering a full reload/restart.
-- Primary motivating use case: an external agent monitoring live telemetry and making real-time routing adjustments (e.g., shifting weights, draining a struggling target, tuning thresholds, overriding targets).
+- Expose an **Admin REST API** and **MCP server** (`github.com/modelcontextprotocol/go-sdk`) on a **network-isolated admin listener/port** with dedicated admin credentials (separate from inference Virtual Keys).
+- Allows agents monitoring live telemetry to inspect state/ring-buffer logs and tweak the **in-memory routing table** atomically (`atomic.Pointer[RoutingSnapshot]`) without editing config files or restarting.
+- **Safety Guardrails**:
+  - **Immutable security/privacy boundaries**: Provider URLs, upstream API keys, `local` flags, and `:local-only` enforcement are **config-immutable** (cannot be altered via API/MCP).
+  - **CAS + Dry-Run + Rollback**: Support ETag/version optimistic concurrency, `plan` (dry-run validation including full cycle detection and weight checks), optional TTL-bounded overrides (e.g., "drain `vllm[yoshi]` for 15m"), and 1-call rollback.
+  - **Audit Log**: Record all runtime mutations in a structured audit stream.
 
 ### 2.12 Packaging & Deployment
-- If implemented from scratch or by embedding an existing reverse proxy, the build system should produce **Docker/OCI images** and **Helm charts**.
+- Produce multi-arch **Docker/OCI images** (`CGO_ENABLED=0` static Go binary on `distroless/static:nonroot`) and **Helm charts** (stateless `Deployment` in v1 with `ConfigMap` + `Secret` env vars + `/healthz`/`/readyz`/`/metrics` + Alloy annotations).
+
+---
 
 ## 3. Configuration DSL
 
-*(To be populated as details arrive; emerging conventions: YAML-friendly with anchor/splat reuse, `<provider>/<model>` IDs with optional `:modifier` suffixes like `:local-only`, glob wildcards in `passthrough` and `alias`, weighted targets summing to 100.)*
+See the living reference config at [configs/real-world.yaml](../configs/real-world.yaml). Key DSL conventions:
+- **YAML 1.2** parsed via `go.yaml.in/yaml/v3` (actively maintained successor to archived `gopkg.in/yaml.v3`).
+- **`${env.VAR}`** interpolation for upstream keys and virtual keys.
+- **Standard YAML anchors/aliases** (`route: &route_small` -> `route: *route_small`, `classifier: *route_system_1`, `catch_all: *route_medium`) for zero-duplication reuse across simple and complex virtual models.
+- **CEL expressions** (`github.com/google/cel-go`) for top-level `routing.rules`.
+- **Mandatory `<provider>/<upstream_id>`** model IDs + strict right-hand `:local-only` modifier.
+
+---
 
 ## 4. Architectural Decisions & Open Questions
 
-### Open Questions (To Clarify / Review Later)
-- **Simple virtual model weights**: Clarify how weights summing to 100 interact with primary vs. fallback ordering (e.g., weighted load-balancing within the fallback pool, weighted primary pool + ordered fallback tiers, or strict priority when weights are omitted).
-- **Virtual model nesting rules**: Finalize whether simple virtual models are disallowed as targets (favoring YAML splatting/anchors) while complex-to-complex nesting is permitted.
-- **Pruning to 1 class**: Confirm whether the "0 or 1 eligible classes -> route to catch-all" rule assumes the catch-all is one of the classes or intentionally prefers catch-all over a single surviving specialized class (since the classifier didn't confirm the prompt actually matches that specialized class!).
-- **`:local-only` edge cases**: Confirm exact behavior when `:local-only` prunes a complex model's classifier or catch-all (fail closed with a clear HTTP error vs. local fallback classifier), whether `:local-only` variants should also be advertised in `/v1/models`, and whether `local-only` can also be enforced via virtual keys or top-level rules.
+### Decisions Locked In (v0.2)
+- **Implementation Path — Option A (Go from scratch, pure in-memory v1 + hybrid Apache-2.0 dialect reference)**: See [implementation-options.md](research/implementation-options.md). Single static Go binary, `net/http`, `atomic.Pointer` snapshots, pure in-memory store behind an `internal/store` interface (skipping embedded KV store in v1 so Helm stays a stateless `Deployment`; `bbolt` pluggable later if persistence is needed), lossless same-dialect passthrough + cross-dialect translator informed by Apache-2.0 Bifrost & Agent Router.
+- **Mandatory `<provider>/` prefix** across all providers (including OpenRouter: `openrouter/qwen/qwen3.8-27b`).
+- **Top-level `routing.catch_all`** fires only when no rule matched AND the requested model is not an explicitly known model.
+- **`local_fallback` + fail-closed**: Supported on both simple routes and complex classifiers; when `:local-only` leaves no healthy local target/classifier, fail closed.
 
-### Initial Implementation Leanings (To Be Evaluated)
-- **Option A — From scratch**: Single binary (leaning Go) with an embedded KV store for the initial implementation.
-- **Option B — Extend/embed a reverse proxy**: e.g., HAProxy or Envoy.
-- **Option C — Extend an existing AI gateway**: e.g., LiteLLM or Bifrost.
-
-### Planned Next Steps (Once Spec Is Complete)
-1. Launch three parallel research/review tracks:
-   - Adversarial spec review (poke holes, find edge cases, ambiguities, failure modes).
-   - Market / open-source survey (do any existing products/projects cover most of this spec?).
-   - Implementation option analysis (Options A, B, and C above).
-2. In parallel, draft a concrete config for the author's real-world use case.
-3. Iterate additional mock configs exercising the full configuration DSL to drive a test suite.
+### Remaining Open Questions (To Resolve Before Implementation)
+1. **Pruning to 1 surviving class (sole-specialist edge case)**: If a complex model has 3 classes and e.g. an image request prunes 2 text-only classes leaving 1 vision class, routing straight to `catch_all` makes that sole vision class unreachable if `catch_all` is expensive or text-only. Should `1 surviving class` run a 2-way check (`surviving_class` vs `bail_out`), route to the sole class when `catch_all` is incapable, or always prefer `catch_all`?
+2. **Simple virtual model weights vs. priority tiers**: Confirm whether flat weighted fallbacks (all fallbacks in one weighted tier summing to 100) are sufficient for v1, or whether multi-tier fallbacks (ordered tiers, each with optional weights) should be supported in the DSL.
+3. **Response `model` field**: When a client calls `virtual/coder` and `marv` routes to `vllm[yoshi]/qwen3.8-27b`, should the JSON response's `model` field echo `virtual/coder` or report `vllm[yoshi]/qwen3.8-27b` (plus `X-Marv-Model` / `X-Marv-Route` headers)?
+4. **Deployment topology**: Confirm v1 targets single-replica stateless Helm `Deployment` (where in-memory MCP overrides and sticky sessions live per-pod and reset on restart), with shared-state HA deferred to a later phase if ever needed.

@@ -1,0 +1,203 @@
+# marv — Real-World Configuration (v0.2)
+# Grounded in the author's actual providers, consumers, and routing flows.
+
+version: 1
+
+providers:
+  openrouter:
+    type: openrouter
+    dialect: openai
+    local: false
+    keys:
+      - ${env.OPENROUTER_API_KEY}
+    # All passed-through models are exposed downstream with the mandatory `<provider>/`
+    # prefix, e.g. `openrouter/qwen/qwen3.8-27b`.
+    passthrough:
+      - prism-ml/ternary-bonsai-2-27b
+      - qwen/qwen3.8-27b
+      - qwen/qwen4-max
+    # Note: `openrouter/moonshotai/kimi-k3.1-pro` is NOT passed through,
+    # but IS referenced by `virtual/reviewer` -> auto-enrolled in health checks (§2.2).
+
+  anthropic:
+    type: anthropic
+    dialect: anthropic
+    local: false
+    keys:
+      - ${env.ANTHROPIC_API_KEY}
+    passthrough:
+      - claude-*-5-5
+
+  typesafe:
+    type: openai-compatible
+    dialect: openai
+    local: false
+    keys:
+      - ${env.TYPESAFE_API_KEY}
+    passthrough:
+      - jev-latest
+
+  "strata[yoshi]":
+    type: strata
+    dialect: openai
+    local: true
+    base_url: http://yoshi.lab.home.arpa:8095
+    keys:
+      - ${env.STRATA_API_KEY}
+    discover: true
+    aliases:
+      # Ordered first-match-wins glob aliases:
+      # qwen3.8-flash-next-unsloth-ud-iq4_xs-v31 -> strata[yoshi]/qwen3.8-flash-next
+      - match: "qwen3.8-flash-next*"
+        as: "qwen3.8-flash-next"
+
+  "vllm[yoshi]":
+    type: vllm
+    dialect: openai
+    local: true
+    base_url: http://yoshi.lab.home.arpa:8000
+    keys:
+      - ${env.VLLM_API_KEY}
+    discover: true
+    # Expected discovered model: vllm[yoshi]/qwen3.8-27b
+
+  "llamacpp[iapetus]":
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://iapetus.lab.home.arpa:8095
+    # Keyless provider (no keys block)
+    discover: true
+    # Expected discovered model: llamacpp[iapetus]/ternary-bonsai-2.5-27b
+
+virtual_keys:
+  github-aw:
+    name: GitHub Agentic Workflows
+    key: ${env.GITHUB_AW_VIRTUAL_KEY}
+  atuin-ai:
+    name: Atuin AI
+    key: ${env.ATUIN_AI_VIRTUAL_KEY}
+  mike:
+    name: Mike's Agentic Harnesses
+    key: ${env.MIKE_VIRTUAL_KEY}
+  cluster-agent:
+    name: Cluster Agent
+    key: ${env.CLUSTER_AGENT_VIRTUAL_KEY}
+  hermes-agent:
+    name: Hermes Agent
+    key: ${env.HERMES_AGENT_VIRTUAL_KEY}
+
+# Top-level routing:
+# - `rules` are evaluated in order (first match wins) using CEL expressions.
+# - `catch_all` applies ONLY when no rule matched AND the requested model is NOT
+#   an explicitly known model (discovered, passed-through, aliased, or virtual).
+routing:
+  rules:
+    - name: route-system-1
+      scope: all
+      when: 'model.matches("\\bs(?:ystem)?-?(?:1|one)$")'
+      target: virtual/system-1
+
+    - name: route-reviewer
+      scope: all
+      when: 'model.matches("\\breview$")'
+      target: virtual/reviewer
+
+    - name: route-small
+      scope: all
+      when: 'model.matches("\\bsm(?:al|o)l$")'
+      target: virtual/small
+
+  catch_all: virtual/coder
+
+virtual_providers:
+  virtual:
+    models:
+      system-1:
+        type: simple
+        route: &route_system_1
+          target: typesafe/jev-latest
+          # Activates under `:local-only` when the primary (non-local) is pruned;
+          # without a local_fallback (or if unhealthy), `:local-only` fails closed.
+          local_fallback: llamacpp[iapetus]/ternary-bonsai-2.5-27b
+
+      reviewer:
+        type: simple
+        route: &route_reviewer
+          target: anthropic/claude-opus-5-5
+          fallbacks:
+            - target: openrouter/moonshotai/kimi-k3.1-pro
+              weight: 100
+
+      small:
+        type: simple
+        route: &route_small
+          target: llamacpp[iapetus]/ternary-bonsai-2.5-27b
+          fallbacks:
+            - target: openrouter/prism-ml/ternary-bonsai-2-27b
+              weight: 100
+
+      medium:
+        type: simple
+        route: &route_medium
+          target: vllm[yoshi]/qwen3.8-27b
+          fallbacks:
+            - target: openrouter/qwen/qwen3.8-27b
+              weight: 100
+
+      large:
+        type: simple
+        route: &route_large
+          target: strata[yoshi]/qwen3.8-flash-next
+          fallbacks:
+            - target: openrouter/qwen/qwen4-max
+              weight: 100
+
+      coder:
+        type: complex
+        # Splatting `&route_system_1` gives `virtual/coder` the same classifier
+        # (`typesafe/jev-latest`) AND its `:local-only` fallback (`llamacpp[iapetus]/...`).
+        classifier: *route_system_1
+        catch_all: *route_medium
+        classes:
+          - name: small
+            signals:
+              - Single-line shell commands, git invocations, or CLI flag lookups
+              - Quick syntax/API lookups or brief conceptual explanations
+              - Trivial single-file edits (renames, typos, formatting, docstrings)
+              - Generating short commit messages, PR titles, or boilerplate snippets
+              - Fast Q&A requiring minimal reasoning or context
+            examples:
+              - "What's the jq filter to strip null values from an object?"
+              - "Write a concise git commit message for this diff fixing a nil pointer check."
+              - "Rename the variable `cfg` to `routerConfig` in parse.go."
+              - "How do I pass a build arg in a multi-stage Dockerfile?"
+            route: *route_small
+
+          - name: medium
+            signals:
+              - Implementing a self-contained feature, handler, or helper across 1-3 files
+              - Writing or updating unit/integration tests for an existing module
+              - Investigating and fixing a localized bug with clear symptoms or stack trace
+              - Straightforward refactoring within a single package or service
+              - Summarizing or reviewing a moderate PR diff
+            examples:
+              - "Add a Prometheus histogram tracking upstream TTFT by provider and model, with unit tests."
+              - "This Go HTTP middleware is buffering SSE responses; find why and fix it."
+              - "Write table-driven tests covering wildcard glob matching and alias collisions."
+              - "Refactor the YAML loader to expand `${env.VAR}` references and return line numbers on missing vars."
+            route: *route_medium
+
+          - name: large
+            signals:
+              - Multi-file architectural design, protocol translation, or greenfield subsystem design
+              - Deep debugging of subtle concurrency, distributed systems, networking, or race conditions
+              - Complex cross-cutting refactors touching many packages or schemas
+              - Security audits, adversarial spec reviews, or subtle edge-case analysis
+              - Long-context synthesis over large codebases, logs, or multi-step agentic plans
+            examples:
+              - "Design and implement bidirectional streaming SSE translation between OpenAI Chat Completions and Anthropic Messages, including interleaved thinking and parallel tool calls."
+              - "Debug why Cilium egress network policies return HTTP 403 intermittently from Envoy Gateway under pod rollover."
+              - "Audit the dynamic MCP control plane for indirect prompt injection, cycle injection, and `:local-only` privacy bypasses."
+              - "Plan a zero-downtime migration from embedded KV state to multi-replica Redis-backed session affinity."
+            route: *route_large
