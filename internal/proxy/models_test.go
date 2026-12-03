@@ -1,0 +1,432 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/mwpastore/marv/internal/catalog"
+	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/telemetry"
+)
+
+// newModelsTestServer starts a data-plane server over one local provider with
+// three discovered models, one cloud provider with a healthy and an unhealthy
+// passthrough model plus a route-only (unexposed) model, and two virtual
+// models. Keys: vk-open (no allow-list), vk-virtual (virtual/* only) and
+// vk-none (an allow-list that matches nothing).
+func newModelsTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"alpha"},{"id":"bravo"},{"id":"charlie"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(localSrv.Close)
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"qwen/qwen4-max"},{"id":"qwen/route-only"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(cloudSrv.Close)
+
+	rawYAML := `
+version: 1
+providers:
+  "llamacpp[yoshi]":
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: ` + localSrv.URL + `
+    discover: true
+  openrouter:
+    type: openrouter
+    dialect: openai
+    local: false
+    base_url: ` + cloudSrv.URL + `
+    keys: ["or-secret"]
+    passthrough:
+      - "qwen/qwen4-max"
+      - "qwen/not-listed-model"
+virtual_keys:
+  open:
+    name: Open
+    key: vk-open
+  virtual-only:
+    name: Virtual only
+    key: vk-virtual
+    allowed_models: ["virtual/*"]
+  none:
+    name: None
+    key: vk-none
+    allowed_models: ["nothing/*"]
+virtual_providers:
+  virtual:
+    models:
+      medium:
+        type: simple
+        route:
+          target: llamacpp[yoshi]/alpha
+          fallbacks:
+            - target: openrouter/qwen/route-only
+              weight: 100
+      large:
+        type: simple
+        route:
+          target: openrouter/qwen/qwen4-max
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	srv := New(rt, cat, telemetry.New(cfg.Telemetry, nil))
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	t.Cleanup(dataSrv.Close)
+	return dataSrv
+}
+
+// The full, unfiltered list vk-open must see, in order.
+var allModelIDs = []string{
+	"llamacpp[yoshi]/alpha",
+	"llamacpp[yoshi]/bravo",
+	"llamacpp[yoshi]/charlie",
+	"openrouter/qwen/not-listed-model",
+	"openrouter/qwen/qwen4-max",
+	"virtual/large",
+	"virtual/medium",
+}
+
+type modelsPage struct {
+	Object  string            `json:"object"`
+	Data    []json.RawMessage `json:"data"`
+	HasMore *bool             `json:"has_more"`
+	FirstID *string           `json:"first_id"`
+	LastID  *string           `json:"last_id"`
+	raw     map[string]json.RawMessage
+}
+
+func (p modelsPage) ids(t *testing.T) []string {
+	t.Helper()
+	out := []string{}
+	for _, d := range p.Data {
+		var m struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(d, &m); err != nil {
+			t.Fatalf("decode model: %v", err)
+		}
+		out = append(out, m.ID)
+	}
+	return out
+}
+
+func getJSON(t *testing.T, rawURL string, header http.Header) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("new request %q: %v", rawURL, err)
+	}
+	req.Header = header
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %q: %v", rawURL, err)
+	}
+	defer resp.Body.Close()
+	var buf json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&buf); err != nil {
+		t.Fatalf("decode %q: %v", rawURL, err)
+	}
+	return resp.StatusCode, buf
+}
+
+func bearer(key string) http.Header {
+	return http.Header{"Authorization": []string{"Bearer " + key}}
+}
+
+func listModels(t *testing.T, base, key, query string) modelsPage {
+	t.Helper()
+	u := base + "/v1/models"
+	if query != "" {
+		u += "?" + query
+	}
+	code, body := getJSON(t, u, bearer(key))
+	if code != http.StatusOK {
+		t.Fatalf("GET %s: status %d body %s", u, code, body)
+	}
+	var p modelsPage
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatalf("decode page: %v", err)
+	}
+	if err := json.Unmarshal(body, &p.raw); err != nil {
+		t.Fatalf("decode page keys: %v", err)
+	}
+	return p
+}
+
+func assertPage(t *testing.T, label string, p modelsPage, wantIDs []string, wantHasMore bool) {
+	t.Helper()
+	if got := p.ids(t); !(len(got) == 0 && len(wantIDs) == 0) && !reflect.DeepEqual(got, wantIDs) {
+		t.Errorf("%s: ids = %v, want %v", label, got, wantIDs)
+	}
+	if p.HasMore == nil || *p.HasMore != wantHasMore {
+		t.Errorf("%s: has_more = %s, want %v", label, p.raw["has_more"], wantHasMore)
+	}
+	for _, k := range []string{"first_id", "last_id", "has_more"} {
+		if _, ok := p.raw[k]; !ok {
+			t.Errorf("%s: top-level %q missing", label, k)
+		}
+	}
+	if len(wantIDs) == 0 {
+		if string(p.raw["data"]) != "[]" {
+			t.Errorf("%s: data = %s, want []", label, p.raw["data"])
+		}
+		if string(p.raw["first_id"]) != "null" || string(p.raw["last_id"]) != "null" {
+			t.Errorf("%s: first_id/last_id = %s/%s, want null/null", label, p.raw["first_id"], p.raw["last_id"])
+		}
+		return
+	}
+	if p.FirstID == nil || *p.FirstID != wantIDs[0] {
+		t.Errorf("%s: first_id = %s, want %q", label, p.raw["first_id"], wantIDs[0])
+	}
+	if p.LastID == nil || *p.LastID != wantIDs[len(wantIDs)-1] {
+		t.Errorf("%s: last_id = %s, want %q", label, p.raw["last_id"], wantIDs[len(wantIDs)-1])
+	}
+}
+
+func TestListModelsSupersetEnvelope(t *testing.T) {
+	base := newModelsTestServer(t).URL
+
+	p := listModels(t, base, "vk-open", "")
+	if p.Object != "list" {
+		t.Errorf("object = %q, want list", p.Object)
+	}
+	// The unexposed route-only target must never be listed.
+	assertPage(t, "full list", p, allModelIDs, false)
+
+	byID := map[string]map[string]any{}
+	for _, d := range p.Data {
+		var m map[string]any
+		if err := json.Unmarshal(d, &m); err != nil {
+			t.Fatalf("decode model: %v", err)
+		}
+		byID[m["id"].(string)] = m
+	}
+	wantOwner := map[string]string{
+		"llamacpp[yoshi]/alpha":            "llamacpp[yoshi]",
+		"openrouter/qwen/not-listed-model": "openrouter",
+		"virtual/medium":                   "virtual",
+	}
+	for id, owner := range wantOwner {
+		m := byID[id]
+		// OpenAI fields, unchanged apart from the new created.
+		if m["object"] != "model" || m["owned_by"] != owner {
+			t.Errorf("%s: object/owned_by = %v/%v, want model/%s", id, m["object"], m["owned_by"], owner)
+		}
+		if c, ok := m["created"].(float64); !ok || c != 0 {
+			t.Errorf("%s: created = %#v, want number 0", id, m["created"])
+		}
+		// Anthropic fields.
+		if m["type"] != "model" || m["display_name"] != id || m["lifecycle"] != "active" {
+			t.Errorf("%s: type/display_name/lifecycle = %v/%v/%v", id, m["type"], m["display_name"], m["lifecycle"])
+		}
+		ca, ok := m["created_at"].(string)
+		if !ok {
+			t.Fatalf("%s: created_at = %#v, want string", id, m["created_at"])
+		}
+		if ts, err := time.Parse(time.RFC3339, ca); err != nil || !ts.Equal(time.Unix(0, 0)) {
+			t.Errorf("%s: created_at = %q (err %v), want RFC 3339 Unix epoch", id, ca, err)
+		}
+		// marv annotations.
+		if _, ok := m["marv_status"].(string); !ok {
+			t.Errorf("%s: marv_status = %#v, want string", id, m["marv_status"])
+		}
+		if _, ok := m["marv_local"].(bool); !ok {
+			t.Errorf("%s: marv_local = %#v, want bool", id, m["marv_local"])
+		}
+	}
+	if m := byID["llamacpp[yoshi]/alpha"]; m["marv_local"] != true || m["marv_virtual"] != false {
+		t.Errorf("alpha: marv_local/marv_virtual = %v/%v", m["marv_local"], m["marv_virtual"])
+	}
+	if m := byID["virtual/medium"]; m["marv_virtual"] != true {
+		t.Errorf("virtual/medium: marv_virtual = %v", m["marv_virtual"])
+	}
+	if m := byID["openrouter/qwen/not-listed-model"]; m["marv_status"] != "unhealthy" {
+		t.Errorf("not-listed-model: marv_status = %v, want unhealthy", m["marv_status"])
+	}
+
+	// An Anthropic-style request (x-api-key + anthropic-version) gets the same body.
+	_, openAIBody := getJSON(t, base+"/v1/models", bearer("vk-open"))
+	_, anthropicBody := getJSON(t, base+"/v1/models", http.Header{
+		"X-Api-Key":         []string{"vk-open"},
+		"Anthropic-Version": []string{"2023-06-01"},
+	})
+	if string(openAIBody) != string(anthropicBody) {
+		t.Errorf("bodies differ by dialect:\n%s\n%s", openAIBody, anthropicBody)
+	}
+}
+
+func TestListModelsFiltersApplyBeforePagination(t *testing.T) {
+	base := newModelsTestServer(t).URL
+
+	assertPage(t, "allow-list matches nothing", listModels(t, base, "vk-none", ""), nil, false)
+	assertPage(t, "allow-list virtual/*", listModels(t, base, "vk-virtual", ""),
+		[]string{"virtual/large", "virtual/medium"}, false)
+	assertPage(t, "allow-list virtual/* limit=1", listModels(t, base, "vk-virtual", "limit=1"),
+		[]string{"virtual/large"}, true)
+	assertPage(t, "allow-list virtual/* after_id", listModels(t, base, "vk-virtual", "limit=1&after_id=virtual/large"),
+		[]string{"virtual/medium"}, false)
+
+	healthy := []string{
+		"llamacpp[yoshi]/alpha",
+		"llamacpp[yoshi]/bravo",
+		"llamacpp[yoshi]/charlie",
+		"openrouter/qwen/qwen4-max",
+		"virtual/large",
+		"virtual/medium",
+	}
+	assertPage(t, "healthy_only", listModels(t, base, "vk-open", "healthy_only=true"), healthy, false)
+	// Filtering after pagination would return the unhealthy model's slot short
+	// and report has_more=true.
+	assertPage(t, "healthy_only limit=4", listModels(t, base, "vk-open", "healthy_only=true&limit=4"),
+		healthy[:4], true)
+	assertPage(t, "healthy_only limit=6", listModels(t, base, "vk-open", "healthy_only=true&limit=6"),
+		healthy, false)
+}
+
+func TestListModelsPagination(t *testing.T) {
+	base := newModelsTestServer(t).URL
+	all := allModelIDs
+	q := func(kv ...string) string {
+		v := url.Values{}
+		for i := 0; i < len(kv); i += 2 {
+			v.Set(kv[i], kv[i+1])
+		}
+		return v.Encode()
+	}
+
+	assertPage(t, "limit=2", listModels(t, base, "vk-open", q("limit", "2")), all[:2], true)
+	assertPage(t, "limit=7", listModels(t, base, "vk-open", q("limit", "7")), all, false)
+	assertPage(t, "limit=1000", listModels(t, base, "vk-open", q("limit", "1000")), all, false)
+
+	// Walk forward the way the Anthropic SDK does: after_id = last_id until has_more is false.
+	var walked []string
+	query := q("limit", "3")
+	for i := 0; ; i++ {
+		if i > len(all) {
+			t.Fatalf("forward walk did not terminate")
+		}
+		p := listModels(t, base, "vk-open", query)
+		walked = append(walked, p.ids(t)...)
+		if !*p.HasMore {
+			break
+		}
+		query = q("limit", "3", "after_id", *p.LastID)
+	}
+	if !reflect.DeepEqual(walked, all) {
+		t.Errorf("forward walk = %v, want %v", walked, all)
+	}
+
+	// Walk backward: before_id = first_id until has_more is false.
+	var back []string
+	query = q("limit", "3", "before_id", "zzz")
+	for i := 0; ; i++ {
+		if i > len(all) {
+			t.Fatalf("backward walk did not terminate")
+		}
+		p := listModels(t, base, "vk-open", query)
+		back = append(p.ids(t), back...)
+		if !*p.HasMore {
+			break
+		}
+		query = q("limit", "3", "before_id", *p.FirstID)
+	}
+	if !reflect.DeepEqual(back, all) {
+		t.Errorf("backward walk = %v, want %v", back, all)
+	}
+
+	assertPage(t, "after_id mid", listModels(t, base, "vk-open", q("after_id", all[2])), all[3:], false)
+	assertPage(t, "after_id mid limit", listModels(t, base, "vk-open", q("after_id", all[2], "limit", "2")), all[3:5], true)
+	assertPage(t, "before_id mid", listModels(t, base, "vk-open", q("before_id", all[4])), all[:4], false)
+	assertPage(t, "before_id mid limit", listModels(t, base, "vk-open", q("before_id", all[4], "limit", "2")), all[2:4], true)
+	assertPage(t, "after_id last", listModels(t, base, "vk-open", q("after_id", all[len(all)-1])), nil, false)
+	assertPage(t, "before_id first", listModels(t, base, "vk-open", q("before_id", all[0])), nil, false)
+
+	// Unknown cursors resume at the position the ID would occupy.
+	between := "llamacpp[yoshi]/bravo-gone" // sorts between bravo and charlie
+	if !sort.StringsAreSorted([]string{all[1], between, all[2]}) {
+		t.Fatalf("test cursor %q does not sort between %q and %q", between, all[1], all[2])
+	}
+	assertPage(t, "unknown after_id", listModels(t, base, "vk-open", q("after_id", between, "limit", "2")), all[2:4], true)
+	assertPage(t, "unknown before_id", listModels(t, base, "vk-open", q("before_id", between)), all[:2], false)
+	assertPage(t, "after_id past end", listModels(t, base, "vk-open", q("after_id", "zzz")), nil, false)
+
+	for _, bad := range []string{
+		q("limit", "0"),
+		q("limit", "1001"),
+		q("limit", "-1"),
+		q("limit", "two"),
+		q("after_id", all[0], "before_id", all[3]),
+	} {
+		code, body := getJSON(t, base+"/v1/models?"+bad, bearer("vk-open"))
+		if code != http.StatusBadRequest {
+			t.Errorf("?%s: status %d body %s, want 400", bad, code, body)
+		}
+	}
+}
+
+func TestGetModel(t *testing.T) {
+	base := newModelsTestServer(t).URL
+
+	for _, tc := range []struct {
+		path, key string
+		wantCode  int
+		wantID    string
+	}{
+		{"/v1/models/llamacpp[yoshi]/alpha", "vk-open", http.StatusOK, "llamacpp[yoshi]/alpha"},
+		{"/v1/models/" + url.PathEscape("llamacpp[yoshi]/alpha"), "vk-open", http.StatusOK, "llamacpp[yoshi]/alpha"},
+		{"/v1/models/openrouter/qwen/not-listed-model", "vk-open", http.StatusOK, "openrouter/qwen/not-listed-model"},
+		{"/v1/models/virtual/medium", "vk-virtual", http.StatusOK, "virtual/medium"},
+		// Not on the key's allow-list: same 404 as a model that does not exist.
+		{"/v1/models/llamacpp[yoshi]/alpha", "vk-virtual", http.StatusNotFound, ""},
+		// Tracked as a route target but not exposed.
+		{"/v1/models/openrouter/qwen/route-only", "vk-open", http.StatusNotFound, ""},
+		{"/v1/models/no/such-model", "vk-open", http.StatusNotFound, ""},
+		{"/v1/models/llamacpp[yoshi]/alpha", "vk-wrong", http.StatusUnauthorized, ""},
+	} {
+		code, body := getJSON(t, base+tc.path, bearer(tc.key))
+		if code != tc.wantCode {
+			t.Errorf("%s as %s: status %d body %s, want %d", tc.path, tc.key, code, body, tc.wantCode)
+			continue
+		}
+		if tc.wantID == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if m["id"] != tc.wantID || m["object"] != "model" || m["type"] != "model" || m["display_name"] != tc.wantID {
+			t.Errorf("%s: body %s", tc.path, body)
+		}
+	}
+}

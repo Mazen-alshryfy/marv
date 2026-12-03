@@ -157,6 +157,7 @@ func (s *Server) DataHandler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /v1/models", s.handleListModels)
+	mux.HandleFunc("GET /v1/models/{id...}", s.handleGetModel)
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, "openai", "/v1/chat/completions")
 	})
@@ -229,55 +230,6 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
-}
-
-func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
-	secret := extractAPIKey(r)
-	auth, err := s.router.AuthenticateWithSnapshot(secret)
-	if err != nil {
-		writeJSONError(w, http.StatusUnauthorized, err.Error())
-		return
-	}
-
-	healthyOnly := r.URL.Query().Get("healthy_only") == "true"
-	entries := s.catalog.ListExposed()
-
-	type modelObj struct {
-		ID               string               `json:"id"`
-		Object           string               `json:"object"`
-		OwnedBy          string               `json:"owned_by"`
-		MarvStatus       catalog.HealthStatus `json:"marv_status"`
-		MarvStatusReason string               `json:"marv_status_reason,omitempty"`
-		MarvLocal        bool                 `json:"marv_local"`
-		MarvVirtual      bool                 `json:"marv_virtual"`
-		MarvCapabilities *config.Capabilities `json:"marv_capabilities,omitempty"`
-	}
-
-	data := make([]modelObj, 0, len(entries))
-	for _, e := range entries {
-		if !auth.AllowsModel(e.ID) {
-			continue
-		}
-		if healthyOnly && e.Status != catalog.StatusHealthy {
-			continue
-		}
-		data = append(data, modelObj{
-			ID:               e.ID,
-			Object:           "model",
-			OwnedBy:          e.Provider,
-			MarvStatus:       e.Status,
-			MarvStatusReason: e.StatusReason,
-			MarvLocal:        e.Local,
-			MarvVirtual:      e.Virtual,
-			MarvCapabilities: e.Capabilities,
-		})
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"object": "list",
-		"data":   data,
-	})
 }
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientDialect, endpointPath string) {
