@@ -63,6 +63,11 @@ type Request struct {
 	Headers       map[string]string
 	Capabilities  catalog.RequestCapabilities
 	PromptExcerpt string
+	// SkipClassifier resolves every complex virtual model straight to its catch_all
+	// instead of invoking the LLM classifier (used for token counting, which must not
+	// spend a classifier call). It does not affect sticky sessions: a caller that must
+	// not read or write pins leaves SessionID empty.
+	SkipClassifier bool
 }
 
 // ResolvedTarget is a concrete upstream real model to attempt during dispatch.
@@ -667,6 +672,15 @@ func (r *Router) resolveComplex(
 	hop := RouteHop{
 		VirtualModel:      vmID,
 		ResponseModelMode: vm.ResponseModelMode,
+	}
+
+	// Classification disabled for this request: take the catch_all, the documented route
+	// when no classification is available (still :local-only pruned, never capability-checked).
+	if req.SkipClassifier {
+		hop.UsedCatchAll = true
+		dec.Hops = append(dec.Hops, hop)
+		dec.UsedCatchAll = true
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil)
 	}
 
 	// 0. Sticky preference fast-path for complex virtual models:
