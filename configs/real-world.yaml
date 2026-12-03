@@ -60,7 +60,8 @@ providers:
   "vllm[yoshi]":
     type: vllm
     dialect: openai
-    # vLLM serves POST /v1/messages on the OpenAI server port (v0.11.1 and later).
+    # vLLM serves POST /v1/messages on the OpenAI server port (v0.11.1 and later; confirmed on
+    # this host at v0.34.0). Its auth middleware accepts only `Authorization: Bearer`.
     dialects: [openai, anthropic]
     local: true
     base_url: http://yoshi.lab.home.arpa:8000
