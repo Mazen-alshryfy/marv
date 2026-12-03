@@ -231,6 +231,15 @@ jobs:
   # seconds, and a chart that cannot package must not merge. On push to main
   # the publishing path below runs the same lint as its first step, so this
   # job is pull_request-only and never duplicates work.
+  #
+  # ALLOW_OFFMAIN is true here on purpose. The recipe's gate refuses to
+  # package a chart whose version names a commit that is not on origin/main,
+  # because a hand-push from a branch once produced a chart naming a commit no
+  # image set existed for. A PR head is exactly that shape of commit -- and
+  # this job packages nothing anywhere (`push` is a hard `false`, not an
+  # input), so the gate guards an accident this call site cannot cause.
+  # Without the override every chart-touching PR fails the gate (learned
+  # live: PR #15's first run, refusal: "HEAD is not on origin/main").
   chart-validate:
     name: Helm chart (validate)
     needs: changes
@@ -240,6 +249,7 @@ jobs:
       contents: read
     with:
       push: false
+      allow-offmain: true
 
   # ------------------------------------------------------------------------
   # Container builds are split into two mutually exclusive caller jobs so that
