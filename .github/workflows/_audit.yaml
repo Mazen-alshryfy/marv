@@ -48,6 +48,9 @@ jobs:
 
       - name: Summary
         if: always()
+        # Explicit bash: the default shell inside a container job is dash,
+        # which has no `pipefail` -- see _build-test.yaml.
+        shell: bash
         env:
           OUTCOME: ${{ steps.audit.outcome }}
         run: |
