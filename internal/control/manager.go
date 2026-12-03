@@ -124,22 +124,6 @@ func (m *Manager) State() StateSnapshot {
 	return m.stateLocked()
 }
 
-// EffectiveConfig returns a read-only clone of the base config with every live
-// (non-expired) route override applied. It is the same view a freshly-served
-// request would route against; safe to call from read-only inspection surfaces.
-// If building the effective config fails (it should not — overrides are validated
-// when applied), the base config is returned unchanged.
-func (m *Manager) EffectiveConfig() *config.Config {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.purgeExpiredOverridesLocked()
-	cfg, err := m.buildEffectiveConfigLocked(m.overrides)
-	if err != nil {
-		return m.baseCfg.Clone()
-	}
-	return cfg
-}
-
 func (m *Manager) AuditLog(limit int) []AuditEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
