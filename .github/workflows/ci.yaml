@@ -1,0 +1,28 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # The homelab's in-cluster runner scale set; ubuntu-latest is the
+    # escape hatch if the cluster's runners are what broke.
+    runs-on: shire
+    # The Dockerfile's builder image, so tests and the shipped binary share
+    # a toolchain -- and because -race needs a C compiler, which the bare
+    # runner does not carry.
+    container: golang:1.27-bookworm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go run ./cmd/marv -validate -allow-missing-env -config configs/real-world.yaml
