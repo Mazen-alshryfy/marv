@@ -26,7 +26,8 @@ const maxModelsPageLimit = 1000
 // modelObject is one entry of GET /v1/models and the body of
 // GET /v1/models/{id}. It is a superset of the OpenAI Model object
 // (id, object, created, owned_by) and the Anthropic ModelInfo object
-// (id, type, display_name, created_at, lifecycle), plus marv's own
+// (id, type, display_name, created_at, lifecycle, capabilities,
+// deprecated_at, retires_at, line, max_input_tokens, max_tokens), plus marv's own
 // annotations. Both official SDKs ignore fields they do not declare.
 type modelObject struct {
 	ID string `json:"id"`
@@ -41,6 +42,16 @@ type modelObject struct {
 	DisplayName string `json:"display_name"`
 	CreatedAt   string `json:"created_at"`
 	Lifecycle   string `json:"lifecycle"`
+	// Always present, nullable in the Anthropic ModelInfo schema. marv knows
+	// none of capabilities (a different shape from marv_capabilities; a
+	// partial object would mislead), deprecated_at, retires_at or line, so
+	// they are always null. The token limits come from the catalog entry.
+	AnthropicCapabilities any     `json:"capabilities"`
+	DeprecatedAt          *string `json:"deprecated_at"`
+	RetiresAt             *string `json:"retires_at"`
+	Line                  *string `json:"line"`
+	MaxInputTokens        *int    `json:"max_input_tokens"`
+	MaxTokens             *int    `json:"max_tokens"`
 
 	// marv annotations.
 	MarvStatus       catalog.HealthStatus `json:"marv_status"`
@@ -60,7 +71,24 @@ type modelList struct {
 	LastID  *string       `json:"last_id"`
 }
 
+// anthropicTokenLimits maps marv capabilities onto Anthropic's
+// max_input_tokens and max_tokens. max_input_tokens is MaxInputTokens, or
+// ContextWindow when only that is known (input can never exceed the window;
+// llama.cpp discovery sets both to n_ctx). max_tokens is MaxOutputTokens.
+// Unknown limits are nil, emitted as JSON null.
+func anthropicTokenLimits(c *config.Capabilities) (maxInput, maxOutput *int) {
+	if c == nil {
+		return nil, nil
+	}
+	maxInput = c.MaxInputTokens
+	if maxInput == nil {
+		maxInput = c.ContextWindow
+	}
+	return maxInput, c.MaxOutputTokens
+}
+
 func newModelObject(e *catalog.ModelEntry) modelObject {
+	maxInput, maxOutput := anthropicTokenLimits(e.Capabilities)
 	return modelObject{
 		ID:               e.ID,
 		Object:           "model",
@@ -70,6 +98,8 @@ func newModelObject(e *catalog.ModelEntry) modelObject {
 		DisplayName:      e.ID,
 		CreatedAt:        modelCreatedRFC3339,
 		Lifecycle:        "active",
+		MaxInputTokens:   maxInput,
+		MaxTokens:        maxOutput,
 		MarvStatus:       e.Status,
 		MarvStatusReason: e.StatusReason,
 		MarvLocal:        e.Local,

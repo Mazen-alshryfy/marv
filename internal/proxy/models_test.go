@@ -50,6 +50,12 @@ providers:
     local: true
     base_url: ` + localSrv.URL + `
     discover: true
+    models:
+      alpha:
+        capabilities:
+          max_input_tokens: 30000
+          context_window: 32768
+          max_output_tokens: 4096
   openrouter:
     type: openrouter
     dialect: openai
@@ -59,6 +65,10 @@ providers:
     passthrough:
       - "qwen/qwen4-max"
       - "qwen/not-listed-model"
+    models:
+      "qwen/qwen4-max":
+        capabilities:
+          context_window: 131072
 virtual_keys:
   open:
     name: Open
@@ -213,6 +223,38 @@ func assertPage(t *testing.T, label string, p modelsPage, wantIDs []string, want
 	}
 }
 
+// Expected Anthropic token limits as raw JSON, per model. alpha sets all
+// three limits (max_input_tokens wins over context_window), qwen4-max only
+// context_window (the fallback for max_input_tokens), the rest nothing.
+var wantTokenLimits = map[string][2]string{
+	"llamacpp[yoshi]/alpha":            {"30000", "4096"},
+	"llamacpp[yoshi]/bravo":            {"null", "null"},
+	"openrouter/qwen/qwen4-max":        {"131072", "null"},
+	"openrouter/qwen/not-listed-model": {"null", "null"},
+	"virtual/medium":                   {"null", "null"},
+}
+
+// assertAnthropicNullables checks the ModelInfo keys that are always present
+// but nullable.
+func assertAnthropicNullables(t *testing.T, id string, model []byte) {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(model, &m); err != nil {
+		t.Fatalf("%s: decode: %v", id, err)
+	}
+	for _, k := range []string{"capabilities", "deprecated_at", "retires_at", "line"} {
+		if v, ok := m[k]; !ok || string(v) != "null" {
+			t.Errorf("%s: %s = %q (present %v), want null", id, k, v, ok)
+		}
+	}
+	want := wantTokenLimits[id]
+	for i, k := range []string{"max_input_tokens", "max_tokens"} {
+		if v, ok := m[k]; !ok || string(v) != want[i] {
+			t.Errorf("%s: %s = %q (present %v), want %s", id, k, v, ok, want[i])
+		}
+	}
+}
+
 func TestListModelsSupersetEnvelope(t *testing.T) {
 	base := newModelsTestServer(t).URL
 
@@ -230,6 +272,14 @@ func TestListModelsSupersetEnvelope(t *testing.T) {
 			t.Fatalf("decode model: %v", err)
 		}
 		byID[m["id"].(string)] = m
+		if _, ok := wantTokenLimits[m["id"].(string)]; ok {
+			assertAnthropicNullables(t, m["id"].(string), d)
+		}
+	}
+	for id := range wantTokenLimits {
+		if _, ok := byID[id]; !ok {
+			t.Errorf("%s: missing from list", id)
+		}
 	}
 	wantOwner := map[string]string{
 		"llamacpp[yoshi]/alpha":            "llamacpp[yoshi]",
@@ -405,6 +455,7 @@ func TestGetModel(t *testing.T) {
 		{"/v1/models/llamacpp[yoshi]/alpha", "vk-open", http.StatusOK, "llamacpp[yoshi]/alpha"},
 		{"/v1/models/" + url.PathEscape("llamacpp[yoshi]/alpha"), "vk-open", http.StatusOK, "llamacpp[yoshi]/alpha"},
 		{"/v1/models/openrouter/qwen/not-listed-model", "vk-open", http.StatusOK, "openrouter/qwen/not-listed-model"},
+		{"/v1/models/openrouter/qwen/qwen4-max", "vk-open", http.StatusOK, "openrouter/qwen/qwen4-max"},
 		{"/v1/models/virtual/medium", "vk-virtual", http.StatusOK, "virtual/medium"},
 		// Not on the key's allow-list: same 404 as a model that does not exist.
 		{"/v1/models/llamacpp[yoshi]/alpha", "vk-virtual", http.StatusNotFound, ""},
@@ -428,5 +479,6 @@ func TestGetModel(t *testing.T) {
 		if m["id"] != tc.wantID || m["object"] != "model" || m["type"] != "model" || m["display_name"] != tc.wantID {
 			t.Errorf("%s: body %s", tc.path, body)
 		}
+		assertAnthropicNullables(t, tc.wantID, body)
 	}
 }
