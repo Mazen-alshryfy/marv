@@ -73,7 +73,7 @@ tr.hidden-row td { opacity: .55; }
 .route-block li { margin: 2px 0; }
 .signals { color: var(--muted); font-size: 12.5px; }
 .toolbar { display: flex; gap: 14px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
-.toolbar label { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.toolbar label { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; cursor: pointer; }
 input[type=search] { background: var(--panel); border: 1px solid var(--border); color: var(--fg);
   border-radius: 6px; padding: 5px 10px; font-size: 13px; width: 260px; }
 .empty { color: var(--muted); padding: 14px; background: var(--panel); border: 1px dashed var(--border);
@@ -126,14 +126,33 @@ let activeTab = "overview";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => (
   {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
+function safeHTTPS(u) {
+  return typeof u === "string" && /^https:\/\/\S+$/i.test(u.trim()) ? u.trim() : "";
+}
+
 function ago(t) {
   if (!t) return "—";
-  const s = Math.max(0, (Date.now() - new Date(t).getTime()) / 1000);
+  const ms = new Date(t).getTime();
+  if (Number.isNaN(ms)) return "—";
+  const s = Math.max(0, (Date.now() - ms) / 1000);
   if (s < 60) return Math.floor(s) + "s ago";
   if (s < 3600) return Math.floor(s / 60) + "m ago";
   if (s < 86400) return Math.floor(s / 3600) + "h ago";
   return Math.floor(s / 86400) + "d ago";
 }
+
+function timeUntil(t) {
+  if (!t) return "—";
+  const ms = new Date(t).getTime();
+  if (Number.isNaN(ms)) return "—";
+  const s = (ms - Date.now()) / 1000;
+  if (s <= 0) return "expired";
+  if (s < 60) return "in " + Math.ceil(s) + "s";
+  if (s < 3600) return "in " + Math.ceil(s / 60) + "m";
+  if (s < 86400) return "in " + Math.ceil(s / 3600) + "h";
+  return "in " + Math.ceil(s / 86400) + "d";
+}
+
 function fmtNum(n) { return n == null ? "—" : Number(n).toLocaleString(); }
 
 function statusBadge(status) {
@@ -166,12 +185,12 @@ function modelBadges(m) {
 function capsCompact(c) {
   if (!c) return "";
   const items = [];
-  const b = (v, on, off) => v === null || v === undefined ? "" : (v ? on : off);
-  if (b(c.vision, "vision", "no-vision")) items.push(c.vision ? "vision" : "no vision");
-  if (b(c.tools, "tools", "no-tools")) items.push(c.tools ? "tools" : "no tools");
-  if (b(c.structured_outputs, "so", "no-so")) items.push(c.structured_outputs ? "structured" : "no structured");
-  if (b(c.reasoning, "reason", "no-reason")) items.push(c.reasoning ? "reasoning" : "no reasoning");
+  if (c.vision != null) items.push(c.vision ? "vision" : "no vision");
+  if (c.tools != null) items.push(c.tools ? "tools" : "no tools");
+  if (c.structured_outputs != null) items.push(c.structured_outputs ? "structured" : "no structured");
+  if (c.reasoning != null) items.push(c.reasoning ? "reasoning" : "no reasoning");
   if (c.context_window) items.push("ctx " + c.context_window.toLocaleString());
+  if (c.max_input_tokens) items.push("maxin " + c.max_input_tokens.toLocaleString());
   if (c.max_output_tokens) items.push("maxout " + c.max_output_tokens.toLocaleString());
   return items.length ? '<span class="reason">' + esc(items.join(" · ")) + "</span>" : '<span class="reason">unknown</span>';
 }
@@ -209,8 +228,8 @@ function vmDetail(vm) {
 
 function renderOverview() {
   const o = STATE.overview;
-  const h = STATE.health;
-  const provFails = h.providers.length;
+  const h = STATE.health || {};
+  const provFails = (h.providers || []).length;
   // overview.models_failing is the single count of routed models that are
   // failing/degraded; health.models carries the matching rows to render.
   const modelFails = o.models_failing;
@@ -237,51 +256,56 @@ function card(lbl, num, cls) {
 }
 
 function renderHealthSummary() {
-  const h = STATE.health;
+  const h = STATE.health || {};
+  const providers = h.providers || [];
+  const models = h.models || [];
+  const drains = h.drains || [];
   let html = "";
-  if (h.providers.length) {
+  if (providers.length) {
     html += "<table><tr><th>Provider</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>";
-    for (const p of h.providers) html += "<tr><td><code>" + esc(p.id) + "</code></td><td>" + statusBadge(p.status) +
+    for (const p of providers) html += "<tr><td><code>" + esc(p.id) + "</code></td><td>" + statusBadge(p.status) +
       '</td><td class="reason">' + esc(p.status_reason || "—") + "</td><td>" + ago(p.last_checked) + "</td></tr>";
     html += "</table>";
   }
-  if (h.models.length) {
+  if (models.length) {
     html += '<table style="margin-top:10px"><tr><th>Model</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>';
-    for (const m of h.models) html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + statusBadge(m.status) +
+    for (const m of models) html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + statusBadge(m.status) +
       '</td><td class="reason">' + esc(m.status_reason || "—") + "</td><td>" + ago(m.last_checked) + "</td></tr>";
     html += "</table>";
   }
-  if (h.drains.length) {
+  if (drains.length) {
     html += '<table style="margin-top:10px"><tr><th>Drained</th><th>Reason</th><th>Created</th><th>Expires</th></tr>';
-    for (const d of h.drains) html += "<tr><td><code>" + esc(d.target) + "</code></td><td>" + esc(d.reason || "—") +
-      "<td>" + ago(d.created_at) + "</td><td>" + (d.expires_at ? ago(d.expires_at) : "indefinite") + "</td></tr>";
+    for (const d of drains) html += "<tr><td><code>" + esc(d.target) + "</code></td><td>" + esc(d.reason || "—") +
+      "</td><td>" + ago(d.created_at) + "</td><td>" + (d.expires_at ? timeUntil(d.expires_at) : "indefinite") + "</td></tr>";
     html += "</table>";
   }
   return html || '<div class="empty">nothing failing</div>';
 }
 
 function renderRouting() {
-  const r = STATE.routing;
+  const r = STATE.routing || {};
+  const rules = r.rules || [];
+  const vkeys = r.virtual_keys || [];
   let html = "<h2>Global routing rules (first match wins)</h2>";
-  if (r.rules.length) {
+  if (rules.length) {
     html += '<table><tr><th>#</th><th>Name</th><th>Scope</th><th>When (CEL)</th><th>Target</th></tr>';
-    for (const rule of r.rules) {
-      html += "<tr><td>" + rule.order + '</td><td>' + esc(rule.name) + "</td><td>" + esc(rule.scope) +
-        '</td><td class="mono">' + esc(rule.when) + '</td><td><code>' + esc(rule.target) + "</code></td></tr>";
+    for (const rule of rules) {
+      html += "<tr><td>" + rule.order + "</td><td>" + esc(rule.name) + "</td><td>" + esc(rule.scope) +
+        '</td><td class="mono">' + esc(rule.when) + "</td><td><code>" + esc(rule.target) + "</code></td></tr>";
     }
     html += "</table>";
   } else html += '<div class="empty">no routing.rules configured</div>';
   html += '<p class="reason">top-level catch_all: ' +
-    (r.catch_all ? '<code>' + esc(r.catch_all) + "</code>" : '<i>none — unknown models are rejected</i>') +
+    (r.catch_all ? "<code>" + esc(r.catch_all) + "</code>" : "<i>none — unknown models are rejected</i>") +
     " · max_nesting_depth: " + r.max_nesting_depth +
     " · response_model_mode: " + esc(r.response_model_mode) + "</p>";
-  const s = r.sessions;
-  html += '<p class="reason">sticky sessions: ' + (s.enabled ? "enabled (" + s.ttl + " ttl, max " + s.max_entries + ", " +
-    s.escalation_policy + ")" : "disabled") + "</p>";
+  const s = r.sessions || {};
+  html += '<p class="reason">sticky sessions: ' + (s.enabled ? "enabled (" + esc(s.ttl) + " ttl, max " + s.max_entries + ", " +
+    esc(s.escalation_policy) + ")" : "disabled") + "</p>";
   html += "<h2>Virtual keys (policy only — secrets are never shown)</h2>";
-  if (r.virtual_keys.length) {
+  if (vkeys.length) {
     html += '<table><tr><th>ID</th><th>Name</th><th>Allowed models</th><th>Flags</th></tr>';
-    for (const k of r.virtual_keys) {
+    for (const k of vkeys) {
       const flags = [k.force_local_only ? "force local-only" : "", k.debug_logging ? "debug logging" : ""]
         .filter(Boolean).join(", ");
       html += "<tr><td><code>" + esc(k.id) + "</code></td><td>" + esc(k.name) +
@@ -294,13 +318,13 @@ function renderRouting() {
 }
 
 function renderModels() {
-  let html = '<div class="toolbar"><label>show all models (including hidden/discovered-not-surfaced)</label>' +
-    '<input type="checkbox" id="show-hidden" ' + (showHidden ? "checked" : "") + ">" +
+  let html = '<div class="toolbar"><label for="show-hidden"><input type="checkbox" id="show-hidden" ' +
+    (showHidden ? "checked" : "") + "> show all models (including hidden/discovered-not-surfaced)</label>" +
     '<label>filter: <input type="search" id="model-q" value="' + esc(modelQuery) + '"></label>' +
     '<span class="reason">' + STATE.overview.visible_models + " visible / " + STATE.overview.hidden_models + " hidden</span></div>";
 
   html += '<div class="prov-grid">';
-  for (const p of STATE.providers) {
+  for (const p of (STATE.providers || [])) {
     html += '<div class="prov"><div class="id"><code>' + esc(p.id) + "</code> " + statusBadge(p.status) + "</div>";
     html += '<div class="kv">' + esc(p.type) + " · dialect " + esc(p.dialect) +
       (p.local ? " · <span style='color:var(--ok)'>local</span>" : "") +
@@ -317,9 +341,9 @@ function renderModels() {
   html += "</div>";
 
   const vmByID = {};
-  for (const vm of STATE.virtual_models) vmByID[vm.id] = vm;
+  for (const vm of (STATE.virtual_models || [])) vmByID[vm.id] = vm;
 
-  const rows = STATE.models.filter(m => {
+  const rows = (STATE.models || []).filter(m => {
     if (!showHidden && !m.visible) return false;
     if (modelQuery && !m.id.toLowerCase().includes(modelQuery.toLowerCase())) return false;
     return true;
@@ -335,7 +359,7 @@ function renderModels() {
     const mm = m.metrics;
     const vmx = isVM ? "vmx-" + i : "";
     html += '<tr class="' + cls + " " + hidden + '" data-id="' + esc(m.id) + '"' + (vmx ? ' data-vmx="' + vmx + '"' : "") + ">";
-    html += "<td><code>" + esc(m.id) + "</code>" + (isVM ? ' <span class="reason">' + (expanded.has(m.id) ? "▾" : "▸") + " expand</span>" : "") + "</td>";
+    html += "<td><code>" + esc(m.id) + "</code>" + (isVM ? ' <span class="vm-toggle reason">' + (expanded.has(m.id) ? "▾" : "▸") + " expand</span>" : "") + "</td>";
     html += "<td>" + modelBadges(m) + "</td>";
     html += "<td>" + (m.virtual ? '<span class="reason">routes fail-open (no caps tracking)</span>' : capsCompact(m.capabilities)) + "</td>";
     html += "<td>" + (m.status === "healthy"
@@ -347,7 +371,7 @@ function renderModels() {
       // Expanded state lives in `expanded`, not in the DOM, so a refresh keeps
       // the row open instead of collapsing it under the reader.
       html += '<tr class="expand" id="' + vmx + '"' + (expanded.has(m.id) ? "" : ' style="display:none"') +
-        "><td colspan=\"6\">" + vmDetail(vmByID[m.id]) + "</td></tr>";
+        '><td colspan="6">' + vmDetail(vmByID[m.id]) + "</td></tr>";
     }
   }
   html += "</table>";
@@ -359,49 +383,54 @@ function renderModels() {
 }
 
 function renderHealth() {
-  const h = STATE.health;
+  const h = STATE.health || {};
+  const providers = h.providers || [];
+  const models = h.models || [];
+  const breakers = h.breakers || [];
+  const drains = h.drains || [];
+  const overrides = h.overrides || [];
   let html = "<h2>Failing providers</h2>";
-  if (h.providers.length) {
+  if (providers.length) {
     html += '<table><tr><th>Provider</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>';
-    for (const p of h.providers) html += "<tr><td><code>" + esc(p.id) + "</code></td><td>" + statusBadge(p.status) +
+    for (const p of providers) html += "<tr><td><code>" + esc(p.id) + "</code></td><td>" + statusBadge(p.status) +
       '</td><td class="reason">' + esc(p.status_reason || "—") + "</td><td>" + ago(p.last_checked) + "</td></tr>";
     html += "</table>";
   } else html += '<div class="empty">all providers healthy</div>';
   html += "<h2>Failing / degraded models</h2>";
-  if (h.models.length) {
+  if (models.length) {
     html += '<table><tr><th>Model</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>';
-    for (const m of h.models) html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + statusBadge(m.status) +
+    for (const m of models) html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + statusBadge(m.status) +
       '</td><td class="reason">' + esc(m.status_reason || "—") + "</td><td>" + ago(m.last_checked) + "</td></tr>";
     html += "</table>";
   } else html += '<div class="empty">no failing or degraded models</div>';
   html += "<h2>Circuit breakers</h2>";
-  if (h.breakers.length) {
+  if (breakers.length) {
     html += '<table><tr><th>Scope</th><th>State</th><th>Reason</th><th>In-flight</th><th>Consec. errors</th><th>Slow-TTFT streak</th><th>Open until</th></tr>';
-    for (const b of h.breakers) html += "<tr><td><code>" + esc(b.scope) + "</code></td><td>" +
+    for (const b of breakers) html += "<tr><td><code>" + esc(b.scope) + "</code></td><td>" +
       '<span class="badge ' + (b.state === "open" ? "open" : b.state === "half_open" ? "half" : "closed") + '">' +
       esc(b.state) + "</span></td><td class='reason'>" + esc(b.reason || "—") + "</td><td>" + b.in_flight +
-      "</td><td>" + b.consecutive_errors + "</td><td>" + b.slow_ttft_streak + "</td><td>" + (b.open_until ? ago(b.open_until) : "—") + "</td></tr>";
+      "</td><td>" + b.consecutive_errors + "</td><td>" + b.slow_ttft_streak + "</td><td>" + (b.open_until ? timeUntil(b.open_until) : "—") + "</td></tr>";
     html += "</table>";
   } else html += '<div class="empty">no breaker activity</div>';
   html += "<h2>Active drains &amp; live route overrides</h2>";
-  if (h.drains.length) {
+  if (drains.length) {
     html += '<table><tr><th>Drained</th><th>Reason</th><th>Created</th><th>Expires</th></tr>';
-    for (const d of h.drains) html += "<tr><td><code>" + esc(d.target) + "</code></td><td>" + esc(d.reason || "—") +
-      "<td>" + ago(d.created_at) + "</td><td>" + (d.expires_at ? ago(d.expires_at) : "indefinite") + "</td></tr>";
+    for (const d of drains) html += "<tr><td><code>" + esc(d.target) + "</code></td><td>" + esc(d.reason || "—") +
+      "</td><td>" + ago(d.created_at) + "</td><td>" + (d.expires_at ? timeUntil(d.expires_at) : "indefinite") + "</td></tr>";
     html += "</table>";
   } else html += '<div class="empty">no drains</div>';
-  if (h.overrides.length) {
+  if (overrides.length) {
     html += '<table style="margin-top:10px"><tr><th>Virtual model</th><th>Class</th><th>Override target</th><th>Updated</th><th>Expires</th></tr>';
-    for (const o of h.overrides) html += "<tr><td><code>" + esc(o.virtual_model) + "</code></td><td>" +
+    for (const o of overrides) html += "<tr><td><code>" + esc(o.virtual_model) + "</code></td><td>" +
       esc(o.class_name || "(route)") + "</td><td><code>" + esc(o.target || "—") + "</code></td><td>" + ago(o.updated_at) +
-      "</td><td>" + (o.expires_at ? ago(o.expires_at) : "permanent") + "</td></tr>";
+      "</td><td>" + (o.expires_at ? timeUntil(o.expires_at) : "permanent") + "</td></tr>";
     html += "</table>";
   }
   return html;
 }
 
 function renderGaps() {
-  const g = STATE.capability_gaps;
+  const g = STATE.capability_gaps || [];
   let html = "<h2>Missing capability attributes</h2>";
   html += '<p class="reason">Models with unknown (nil) capability attributes. Capability checks fail open on unknowns, ' +
     "but limits that are silently unknown (e.g. context window) can surface as runtime overflows instead of clean routing. " +
@@ -410,7 +439,7 @@ function renderGaps() {
   html += '<table><tr><th>Model</th><th>Provider type</th><th>Unknown attributes</th></tr>';
   for (const m of g) {
     html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + esc(m.provider_type) + "</td><td>";
-    for (const a of m.missing_attrs) {
+    for (const a of (m.missing_attrs || [])) {
       html += a.discoverable
         ? '<span class="badge meta" title="marv auto-discovers this when the server reports it">' + esc(a.name) + " auto*</span> "
         : '<span class="badge unknown" title="never auto-discovered; define manually in config">' + esc(a.name) + " manual</span> ";
@@ -425,10 +454,10 @@ function renderGaps() {
 }
 
 function renderMetrics() {
-  const rows = STATE.models.filter(m => m.metrics);
+  const rows = (STATE.models || []).filter(m => m.metrics);
   let html = "<h2>Per-model live metrics (Prometheus-backed, lifetime of this process)</h2>";
   if (!rows.length) return html + '<div class="empty">no traffic recorded yet</div>';
-  html += '<table><tr><th>Model</th><th>Requests</th><th>Errors (4xx/5xx)</th><th>Duration p50</th><th>Duration p95</th>' +
+  html += '<table><tr><th>Model</th><th>Requests</th><th>Errors (4xx/5xx/net)</th><th>Duration p50</th><th>Duration p95</th>' +
     '<th>TTFT p50</th><th>TTFT p99</th><th>Fallbacks from here</th></tr>';
   for (const m of rows) {
     const mm = m.metrics;
@@ -438,7 +467,8 @@ function renderMetrics() {
   }
   html += "</table>";
   html += '<p class="reason">Quantiles are interpolated from Prometheus histogram buckets. A value prefixed &gt; is a lower bound: '
-    + "more than half of observations exceeded the histogram's highest bucket, so the true quantile is unknown but larger. "
+    + "enough observations exceeded the histogram's highest finite bucket that the quantile fell in the +Inf bucket "
+    + "(e.g. &gt;50% for p50, &gt;5% for p95, &gt;1% for p99), so the true quantile is larger than the value shown. "
     + "TTFT is only recorded when marv measured a first-token/first-byte; duration covers end-to-end request time attributed to the upstream model. "
     + "Fallback counts are attributed to the canonical model a client addressed.</p>";
   return html;
@@ -454,7 +484,13 @@ const RENDERERS = {
   health: renderHealth, gaps: renderGaps, metrics: renderMetrics,
 };
 const dirty = new Set(Object.keys(RENDERERS));
-let lastStateJSON = "";
+let lastStateFingerprint = "";
+
+function stateFingerprint(state) {
+  if (!state) return "";
+  const { generated_at: _ignored, ...rest } = state;
+  return JSON.stringify(rest);
+}
 
 function markAllDirty() { for (const t of Object.keys(RENDERERS)) dirty.add(t); }
 
@@ -470,7 +506,7 @@ function setStatus(text, isError) {
 // back; the data keeps polling, so the status bar stays honest and the next
 // tick applies once the reader is done.
 function reRenderPaused() {
-  if (expanded.size) return "row expanded";
+  if (activeTab === "models" && expanded.size) return "row expanded";
   const sel = document.getSelection();
   if (sel && !sel.isCollapsed && String(sel)) return "text selected";
   return "";
@@ -514,13 +550,18 @@ async function refresh() {
     const res = await fetch("/dashboard/api/state", { headers: { "Accept": "application/json" } });
     if (res.status === 401) { location.href = "/dashboard/login"; return; }
     if (!res.ok) throw new Error("HTTP " + res.status);
-    const json = await res.text();
-    if (json === lastStateJSON) { if (STATE) setStatus(statusText(), false); return; }
-    lastStateJSON = json;
-    STATE = JSON.parse(json);
+    const next = await res.json();
+    const fp = stateFingerprint(next);
+    if (fp === lastStateFingerprint) {
+      STATE = next;
+      if (STATE) setStatus(statusText(), false);
+      return;
+    }
+    lastStateFingerprint = fp;
+    STATE = next;
     markAllDirty();
-    // While a virtual-model row is open, keep polling (the status bar stays
-    // honest) but leave the DOM alone so the reader keeps their place.
+    // While a virtual-model row is open on Models, keep polling (the status
+    // bar stays honest) but leave the DOM alone so the reader keeps their place.
     if (!reRenderPaused()) renderActive();
     else setStatus(statusText(), false);
   } catch (e) {
@@ -541,11 +582,16 @@ document.getElementById("logout-btn").addEventListener("click", () => {
 async function loadSession() {
   try {
     const res = await fetch("/dashboard/api/session", { headers: { "Accept": "application/json" } });
+    if (res.status === 401) { location.href = "/dashboard/login"; return; }
     if (res.ok) SESSION = await res.json();
   } catch (e) { /* header stays at "?" */ }
+  const avatar = safeHTTPS(SESSION.avatar);
+  const profile = safeHTTPS(SESSION.html_url);
   document.getElementById("user").innerHTML =
-    (SESSION.avatar ? '<img src="' + esc(SESSION.avatar) + '" alt="">' : "") +
-    "<a href='" + esc(SESSION.html_url || "#") + "' target='_blank' rel='noopener'>" + esc(SESSION.login) + "</a>";
+    (avatar ? '<img src="' + esc(avatar) + '" alt="">' : "") +
+    (profile
+      ? '<a href="' + esc(profile) + '" target="_blank" rel="noopener">' + esc(SESSION.login) + "</a>"
+      : "<span>" + esc(SESSION.login) + "</span>");
 }
 loadSession();
 
@@ -566,14 +612,18 @@ document.getElementById("tab-models").addEventListener("click", (e) => {
   const id = tr.dataset.id;
   const x = document.getElementById(tr.dataset.vmx);
   if (!x) return;
+  const toggle = tr.querySelector(".vm-toggle");
   if (expanded.has(id)) {
     expanded.delete(id);
     x.style.display = "none";
+    if (toggle) toggle.textContent = "▸ expand";
   } else {
     expanded.add(id);
     x.style.display = "";
+    if (toggle) toggle.textContent = "▾ expand";
   }
   if (!expanded.size) renderActive();
+  else setStatus(statusText(), false);
 });
 document.getElementById("tab-models").addEventListener("change", (e) => {
   if (e.target.id === "show-hidden") { showHidden = e.target.checked; dirty.add("models"); renderActive(); }
