@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -56,10 +57,11 @@ func (d *Dashboard) buildState() *StateView {
 	}
 	drains := d.router.Breaker().ListDrains()
 
-	metricsByKey := extractMetrics(d.telemetry)
+	metricsIdx := extractMetrics(d.telemetry)
 
-	providers := buildProviders(cfg, d.catalog)
-	models := buildModels(cfg, d.catalog, referenced, metricsByKey)
+	pidx := buildProviderIndex(cfg, d.catalog)
+	providers := buildProviders(cfg, pidx)
+	models := buildModels(cfg, d.catalog, referenced, metricsIdx, pidx)
 	virtualModels := buildVirtualModels(cfg, d.catalog, overridden)
 
 	// Capability gaps: real models with unknown (nil) capability attributes.
@@ -81,7 +83,11 @@ func (d *Dashboard) buildState() *StateView {
 		})
 	}
 
-	// Health views (failing entries only; healthy/unknown noise stays in the models tab).
+	// Health views (failing entries only; healthy/unknown noise stays in the
+	// models tab). Model rows are limited to models marv actually routes or
+	// exposes: a provider outage is reported once on the provider row, not
+	// duplicated onto every discovered model behind it (which for a gateway
+	// provider means hundreds of rows of noise per incident).
 	health := HealthView{}
 	for _, p := range providers {
 		if p.Status != string(catalog.StatusHealthy) {
@@ -92,11 +98,12 @@ func (d *Dashboard) buildState() *StateView {
 	}
 	for i := range models {
 		m := &models[i]
-		if m.Status != string(catalog.StatusHealthy) {
-			health.Models = append(health.Models, ModelHealthView{
-				ID: m.ID, Status: m.Status, StatusReason: m.StatusReason, LastChecked: m.LastChecked,
-			})
+		if !m.Visible || !statusIsFailing(m.Status) {
+			continue
 		}
+		health.Models = append(health.Models, ModelHealthView{
+			ID: m.ID, Status: m.Status, StatusReason: m.StatusReason, LastChecked: m.LastChecked,
+		})
 	}
 	breakerInfos := make([]BreakerInfo, 0, len(breakers))
 	for _, b := range breakers {
@@ -146,7 +153,73 @@ func (d *Dashboard) buildState() *StateView {
 	}
 }
 
-func buildProviders(cfg *config.Config, cat *catalog.Catalog) []ProviderView {
+// statusIsFailing reports whether a status counts as failing/degraded. It
+// deliberately excludes StatusUnknown: a model that has not been probed yet
+// (e.g. before the first discovery sweep) is not an incident, and counting it
+// here would light up the "Failing models" card on every fresh start.
+func statusIsFailing(status string) bool {
+	switch status {
+	case string(catalog.StatusUnhealthy), string(catalog.StatusRateLimited), string(catalog.StatusAmbiguous):
+		return true
+	}
+	return false
+}
+
+// providerIndex caches, once per snapshot, the catalog lookups and compiled
+// glob patterns needed for every model of one provider. buildState runs every
+// 10s per open tab, and the naive path recompiled each alias/passthrough
+// pattern for each of a provider's models.
+type providerIndex struct {
+	local        bool
+	hasHealth    bool
+	status       string
+	statusReason string
+	lastChecked  time.Time
+	hasDiscovery bool
+	discovered   []string
+	hasSlots     bool
+	slots        catalog.SlotStats
+	aliases      []compiledAlias
+	passthrough  []*glob.Pattern
+}
+
+type compiledAlias struct {
+	match *glob.Pattern
+	rule  config.AliasRule
+}
+
+func buildProviderIndex(cfg *config.Config, cat *catalog.Catalog) map[string]*providerIndex {
+	out := make(map[string]*providerIndex, len(cfg.Providers))
+	for id, p := range cfg.Providers {
+		if p == nil {
+			continue
+		}
+		pi := &providerIndex{local: p.Local}
+		if status, reason, checked, ok := cat.ProviderHealth(id); ok {
+			pi.hasHealth, pi.status, pi.statusReason, pi.lastChecked = true, string(status), reason, checked
+		}
+		if ids, ok := cat.DiscoveredModelIDs(id); ok {
+			pi.hasDiscovery, pi.discovered = true, ids
+		}
+		if slots, ok := cat.ProviderSlots(id); ok {
+			pi.hasSlots, pi.slots = true, slots
+		}
+		for _, a := range p.Aliases {
+			if g, err := glob.Compile(a.Match); err == nil {
+				pi.aliases = append(pi.aliases, compiledAlias{match: g, rule: a})
+			}
+		}
+		for _, pat := range p.Passthrough {
+			if g, err := glob.Compile(pat); err == nil {
+				pi.passthrough = append(pi.passthrough, g)
+			}
+		}
+		out[id] = pi
+	}
+	return out
+}
+
+func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []ProviderView {
 	ids := make([]string, 0, len(cfg.Providers))
 	for id := range cfg.Providers {
 		ids = append(ids, id)
@@ -165,7 +238,7 @@ func buildProviders(cfg *config.Config, cat *catalog.Catalog) []ProviderView {
 			Dialect:          p.Dialect,
 			Local:            p.Local,
 			Discover:         p.Discover,
-			BaseURL:          p.BaseURL,
+			BaseURL:          sanitizeURLForView(p.BaseURL),
 			DiscoverInterval: p.DiscoverInterval.Duration.String(),
 			Keys:             len(p.Keys),
 			Passthrough:      p.Passthrough,
@@ -173,28 +246,52 @@ func buildProviders(cfg *config.Config, cat *catalog.Catalog) []ProviderView {
 		for _, a := range p.Aliases {
 			view.Aliases = append(view.Aliases, AliasView{Match: a.Match, As: a.As})
 		}
-		if status, reason, checked, ok := cat.ProviderHealth(id); ok {
-			view.Status = string(status)
-			view.StatusReason = reason
-			if !checked.IsZero() {
-				t := checked
-				view.LastChecked = &t
+		if pi := pidx[id]; pi != nil {
+			if pi.hasHealth {
+				view.Status = pi.status
+				view.StatusReason = pi.statusReason
+				if !pi.lastChecked.IsZero() {
+					t := pi.lastChecked
+					view.LastChecked = &t
+				}
 			}
-		}
-		if ids, ok := cat.DiscoveredModelIDs(id); ok {
-			view.DiscoveredCount = len(ids)
-		}
-		if slots, ok := cat.ProviderSlots(id); ok {
-			view.Slots = &SlotView{Total: slots.Total, Busy: slots.Busy, UpdatedAt: slots.UpdatedAt}
+			if pi.hasDiscovery {
+				view.DiscoveredCount = len(pi.discovered)
+			}
+			if pi.hasSlots {
+				view.Slots = &SlotView{Total: pi.slots.Total, Busy: pi.slots.Busy, UpdatedAt: pi.slots.UpdatedAt}
+			}
 		}
 		out = append(out, view)
 	}
 	return out
 }
 
+// sanitizeURLForView strips userinfo and query from a provider URL before it
+// goes into the state document. Config validation permits userinfo in
+// base_url, and the dashboard promises that no secret is ever surfaced: the
+// raw value must not reach every allow-listed dashboard user for the lifetime
+// of their cookie.
+func sanitizeURLForView(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "(unparseable url)"
+	}
+	if parsed.User != nil {
+		parsed.User = nil
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
 // buildModels assembles every real model entry plus "hidden" discovered models
 // that are not surfaced downstream and not referenced by routing config.
-func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string]struct{}, metricsByKey map[string]*ModelMetrics) []ModelView {
+func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string]struct{}, metricsIdx *metricsIndex, pidx map[string]*providerIndex) []ModelView {
 	entries := cat.ListAll()
 	byID := make(map[string]*ModelView, len(entries))
 
@@ -203,15 +300,15 @@ func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string
 			continue
 		}
 		mv := modelViewFromEntry(e, referenced)
-		if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
-			mv.MissingAttrs = missingCapabilities(p.Type, e.Capabilities)
+		if pi := pidx[e.Provider]; pi != nil {
+			if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
+				mv.MissingAttrs = missingCapabilities(p.Type, e.Capabilities)
+			}
 			modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
-			mv.Passthrough = passthroughMatches(p.Passthrough, e.UpstreamID) ||
-				passthroughMatches(p.Passthrough, modelPart)
+			mv.Passthrough = passthroughMatches(pi.passthrough, e.UpstreamID) ||
+				passthroughMatches(pi.passthrough, modelPart)
 		}
-		if m, ok := metricsByKey[metricsKey(e.Provider, e.UpstreamID)]; ok {
-			mv.Metrics = m
-		}
+		mv.Metrics = metricsIdx.forModel(e.Provider, e.UpstreamID, e.ID)
 		byID[e.ID] = &mv
 	}
 
@@ -230,7 +327,7 @@ func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string
 			continue
 		}
 		if model, ok := vp.Models[modelPart]; ok && model != nil {
-			mv.FullyLocal = virtualModelFullyLocal(e.ID, model, cfg)
+			mv.LocalCapable = virtualModelLocalCapable(e.ID, model, cfg, map[string]bool{})
 		}
 		byID[e.ID] = &mv
 	}
@@ -247,45 +344,40 @@ func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string
 	}
 	sort.Strings(provIDs)
 	for _, pid := range provIDs {
-		p, ok := cfg.Providers[pid]
-		if !ok || p == nil {
+		pi := pidx[pid]
+		if pi == nil || !pi.hasDiscovery {
 			continue
 		}
-		discovered, ok := cat.DiscoveredModelIDs(pid)
-		if !ok {
-			continue
-		}
-		for _, uid := range discovered {
+		for _, uid := range pi.discovered {
 			canonical := pid + "/" + uid
 			if _, exists := byID[canonical]; exists {
 				continue
 			}
 			status, reason, checked := catalog.StatusUnknown, "", time.Time{}
-			if s, r, c, ok := cat.ProviderHealth(pid); ok {
-				status, reason, checked = s, r, c
+			if pi.hasHealth {
+				status, reason, checked = catalog.HealthStatus(pi.status), pi.statusReason, pi.lastChecked
 			}
-			last := checked
 			mv := ModelView{
 				ID:         canonical,
 				Provider:   pid,
 				UpstreamID: uid,
-				Local:      p.Local,
+				Local:      pi.local,
 				Exposed:    false,
 				Visible:    false,
 				Status:     string(status),
 			}
-			switch {
-			case anyGlobMatches(p.Aliases, uid):
+			if alias, isAliased := aliasFor(pi.aliases, uid); isAliased {
 				mv.Aliased = true
-				mv.StatusReason = fmt.Sprintf("absorbed by alias %q (addressed via the alias name)", aliasAsFor(p.Aliases, uid))
-			case reason != "":
+				mv.StatusReason = fmt.Sprintf("absorbed by alias %q (addressed via the alias name)", alias)
+			} else if reason != "" {
 				mv.StatusReason = reason
-			default:
+			} else {
 				mv.StatusReason = "discovered upstream; not exposed downstream, not aliased, not referenced by routing"
 			}
-			if !last.IsZero() {
-				mv.LastChecked = &last
+			if !checked.IsZero() {
+				mv.LastChecked = &checked
 			}
+			mv.Metrics = metricsIdx.forModel(pid, uid, canonical)
 			out = append(out, mv)
 		}
 	}
@@ -396,7 +488,7 @@ func buildVirtualModels(cfg *config.Config, cat *catalog.Catalog, overridden map
 			ID:                k.id,
 			Type:              k.vm.Type,
 			ResponseModelMode: k.vm.ResponseModelMode,
-			FullyLocal:        virtualModelFullyLocal(k.id, k.vm, cfg),
+			LocalCapable:      virtualModelLocalCapable(k.id, k.vm, cfg, map[string]bool{}),
 		}
 		switch k.vm.Type {
 		case "simple":
@@ -471,22 +563,48 @@ func renderRouteSummary(label string, r *RouteView) []string {
 	return lines
 }
 
-// virtualModelFullyLocal reports whether a virtual model can complete a request
-// using ONLY local: true providers (i.e. its `:local-only` pruning leaves a
-// usable route). Simple: the pruned route retains a target. Complex: BOTH the
-// classifier and the catch_all retain local targets (any class that survives
-// pruning is locally eligible by construction; classes that do not survive are
-// pruned to catch_all, and classifier failures also fall through to catch_all).
-func virtualModelFullyLocal(vmID string, vm *config.VirtualModel, cfg *config.Config) bool {
-	localReal := makeLocalRealPred(cfg)
-	if vm.Type == "simple" {
-		return routeHasLocalTarget(vm.Route, localReal, cfg, map[string]bool{})
+// virtualModelLocalCapable reports whether a `:local-only` request for this
+// virtual model still has a usable route onto a local: true provider.
+//
+// It mirrors the router's static rules — pruneRouteForLocalOnly (target kept if
+// local, explicit local_fallback promoted, remaining local weighted fallbacks
+// kept) plus virtualModelReachable (a complex model needs a surviving
+// classifier AND a surviving class or catch_all) — but deliberately omits the
+// router's live health / circuit-breaker / capability checks: the badge
+// describes the configured shape and must not flicker with provider health, and
+// evaluating the live path would mean running a classifier call per virtual
+// model per dashboard refresh.
+//
+// It is NOT a claim that requests to this model stay on-prem: without
+// `:local-only` the model routes to its configured primary, which may well be a
+// cloud model. The UI renders it as LOCAL-CAPABLE for exactly that reason.
+func virtualModelLocalCapable(vmID string, vm *config.VirtualModel, cfg *config.Config, visited map[string]bool) bool {
+	if visited[vmID] {
+		return false // cycle along the current path; static validation also rejects these
 	}
-	clf := routeHasLocalTarget(vm.Classifier, localReal, cfg, map[string]bool{})
-	ca := routeHasLocalTarget(vm.CatchAll, localReal, cfg, map[string]bool{})
-	return clf && ca
+	visited[vmID] = true
+	defer delete(visited, vmID)
+
+	localReal := makeLocalRealPred(cfg)
+	if vm.Type == "complex" {
+		if !routeRetainsLocalTarget(vm.Classifier, localReal, cfg, visited) {
+			return false
+		}
+		if routeRetainsLocalTarget(vm.CatchAll, localReal, cfg, visited) {
+			return true
+		}
+		for _, cls := range vm.Classes {
+			if routeRetainsLocalTarget(cls.Route, localReal, cfg, visited) {
+				return true
+			}
+		}
+		return false
+	}
+	return routeRetainsLocalTarget(vm.Route, localReal, cfg, visited)
 }
 
+// makeLocalRealPred matches router.isTargetLocal: a real target is local when
+// its provider is declared local: true.
 func makeLocalRealPred(cfg *config.Config) func(string) bool {
 	return func(target string) bool {
 		ref, err := config.ParseModelRef(target)
@@ -498,11 +616,11 @@ func makeLocalRealPred(cfg *config.Config) func(string) bool {
 	}
 }
 
-// routeHasLocalTarget reports whether the route (after :local-only pruning
-// semantics) retains at least one local target, following nested virtual models
-// recursively with cycle protection.
-func routeHasLocalTarget(route *config.RouteSpec, localReal func(string) bool, cfg *config.Config, visited map[string]bool) bool {
-	if route == nil || route.Target == "" {
+// routeRetainsLocalTarget reports whether one route keeps at least one local
+// target after :local-only pruning, resolving nested virtual models through the
+// shared visited set so a virtual cycle terminates instead of recursing.
+func routeRetainsLocalTarget(route *config.RouteSpec, localReal func(string) bool, cfg *config.Config, visited map[string]bool) bool {
+	if route == nil {
 		return false
 	}
 	check := func(t string) bool {
@@ -521,23 +639,23 @@ func routeHasLocalTarget(route *config.RouteSpec, localReal func(string) bool, c
 			return false
 		}
 		model, ok := vp.Models[ref.Model]
-		if !ok || model == nil || visited[t] {
+		if !ok || model == nil {
 			return false
 		}
-		visited[t] = true
-		defer delete(visited, t)
-		return virtualModelFullyLocal(t, model, cfg)
+		return virtualModelLocalCapable(t, model, cfg, visited)
 	}
-	return check(route.Target) ||
-		(route.LocalFallback != "" && check(route.LocalFallback)) ||
-		func() bool {
-			for _, fb := range route.Fallbacks {
-				if check(fb.Target) {
-					return true
-				}
-			}
-			return false
-		}()
+	if check(route.Target) {
+		return true
+	}
+	if check(route.LocalFallback) {
+		return true
+	}
+	for _, fb := range route.Fallbacks {
+		if check(fb.Target) {
+			return true
+		}
+	}
+	return false
 }
 
 // missingCapabilities lists the nil (unknown) capability attributes for a model
@@ -592,39 +710,23 @@ func missingCapabilities(providerType string, caps *config.Capabilities) []AttrG
 	return out
 }
 
-func passthroughMatches(passthrough []string, value string) bool {
-	for _, pat := range passthrough {
-		if globMatches(pat, value) {
+func passthroughMatches(compiled []*glob.Pattern, value string) bool {
+	for _, g := range compiled {
+		if g.Match(value) {
 			return true
 		}
 	}
 	return false
 }
 
-func globMatches(pattern, value string) bool {
-	g, err := glob.Compile(pattern)
-	if err != nil {
-		return false
-	}
-	return g.Match(value)
-}
-
-func anyGlobMatches(aliases []config.AliasRule, upstreamID string) bool {
+// aliasFor returns the alias name that absorbs the given upstream model, if any.
+func aliasFor(aliases []compiledAlias, upstreamID string) (string, bool) {
 	for _, a := range aliases {
-		if globMatches(a.Match, upstreamID) {
-			return true
+		if a.match.Match(upstreamID) {
+			return a.rule.As, true
 		}
 	}
-	return false
-}
-
-func aliasAsFor(aliases []config.AliasRule, upstreamID string) string {
-	for _, a := range aliases {
-		if globMatches(a.Match, upstreamID) {
-			return a.As
-		}
-	}
-	return ""
+	return "", false
 }
 
 func countProvidersHealthy(p []ProviderView) int {
@@ -650,9 +752,10 @@ func countModelsHealthy(m []ModelView) int {
 func countModelsFailing(m []ModelView) int {
 	n := 0
 	for _, v := range m {
-		if v.Status == string(catalog.StatusUnhealthy) ||
-			v.Status == string(catalog.StatusRateLimited) ||
-			v.Status == string(catalog.StatusAmbiguous) {
+		// Only models marv exposes/routes to can make this number move: a
+		// provider outage is one incident (reported on the provider row), not one
+		// per discovered model behind it.
+		if v.Visible && statusIsFailing(v.Status) {
 			n++
 		}
 	}

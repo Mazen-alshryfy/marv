@@ -107,17 +107,20 @@ type SlotView struct {
 // ModelView is one real or virtual model with its visibility class, health,
 // capability state, and live metrics.
 type ModelView struct {
-	ID           string               `json:"id"`
-	Provider     string               `json:"provider"`
-	UpstreamID   string               `json:"upstream_id"`
-	Local        bool                 `json:"local"`
-	Virtual      bool                 `json:"virtual"`
-	Exposed      bool                 `json:"exposed"`
-	Visible      bool                 `json:"visible"` // shown by default (local/aliased/passthrough/health-checked)
-	Aliased      bool                 `json:"aliased,omitempty"`
-	Passthrough  bool                 `json:"passthrough,omitempty"`
-	Referenced   bool                 `json:"referenced,omitempty"`  // referenced by routing config -> health-checked
-	FullyLocal   bool                 `json:"fully_local,omitempty"` // virtual: can route fully local
+	ID          string `json:"id"`
+	Provider    string `json:"provider"`
+	UpstreamID  string `json:"upstream_id"`
+	Local       bool   `json:"local"`
+	Virtual     bool   `json:"virtual"`
+	Exposed     bool   `json:"exposed"`
+	Visible     bool   `json:"visible"` // shown by default (local/aliased/passthrough/health-checked)
+	Aliased     bool   `json:"aliased,omitempty"`
+	Passthrough bool   `json:"passthrough,omitempty"`
+	Referenced  bool   `json:"referenced,omitempty"` // referenced by routing config -> health-checked
+	// LocalCapable is virtual-model only: a `:local-only` request to this model
+	// still has a local candidate. It does not mean requests stay local by
+	// default — real local models carry Local instead.
+	LocalCapable bool                 `json:"local_capable,omitempty"`
 	Status       string               `json:"status"`
 	StatusReason string               `json:"status_reason,omitempty"`
 	LastChecked  *time.Time           `json:"last_checked,omitempty"`
@@ -137,7 +140,7 @@ type VirtualModelView struct {
 	ID                string      `json:"id"`
 	Type              string      `json:"type"` // "simple" | "complex"
 	ResponseModelMode string      `json:"response_model_mode,omitempty"`
-	FullyLocal        bool        `json:"fully_local"`
+	LocalCapable      bool        `json:"local_capable"`
 	Route             *RouteView  `json:"route,omitempty"`
 	Classifier        *RouteView  `json:"classifier,omitempty"`
 	CatchAll          *RouteView  `json:"catch_all,omitempty"`
@@ -225,11 +228,18 @@ type ModelCapabilityGap struct {
 
 // ModelMetrics aggregates live Prometheus counters/histograms for one upstream model.
 type ModelMetrics struct {
-	Requests  int64  `json:"requests"`
-	Errors    int64  `json:"errors"`
-	P50Ms     *int64 `json:"p50_ms,omitempty"`
-	P95Ms     *int64 `json:"p95_ms,omitempty"`
-	TTFTP50Ms *int64 `json:"ttft_p50_ms,omitempty"`
-	TTFTP99Ms *int64 `json:"ttft_p99_ms,omitempty"`
-	Fallbacks int64  `json:"fallbacks,omitempty"`
+	Requests int64  `json:"requests"`
+	Errors   int64  `json:"errors"`
+	P50Ms    *int64 `json:"p50_ms,omitempty"`
+	P95Ms    *int64 `json:"p95_ms,omitempty"`
+	// *AtLeast marks a quantile whose rank fell in the histogram's implicit
+	// +Inf bucket: the paired value is the highest finite bucket bound, so the
+	// true quantile is >= it (the UI renders "> …") rather than an estimate.
+	P50AtLeast     bool   `json:"p50_at_least,omitempty"`
+	P95AtLeast     bool   `json:"p95_at_least,omitempty"`
+	TTFTP50Ms      *int64 `json:"ttft_p50_ms,omitempty"`
+	TTFTP99Ms      *int64 `json:"ttft_p99_ms,omitempty"`
+	TTFTP50AtLeast bool   `json:"ttft_p50_at_least,omitempty"`
+	TTFTP99AtLeast bool   `json:"ttft_p99_at_least,omitempty"`
+	Fallbacks      int64  `json:"fallbacks,omitempty"`
 }

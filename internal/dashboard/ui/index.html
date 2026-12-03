@@ -52,6 +52,7 @@ tr.hidden-row td { opacity: .55; }
 .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px;
   font-weight: 600; letter-spacing: .03em; margin-right: 4px; border: 1px solid transparent; white-space: nowrap; }
 .badge.local { color: var(--ok); border-color: var(--ok); background: #3fb9501a; }
+.badge.localcap { color: var(--cyan); border-color: var(--cyan); background: #39c5cf1a; border-style: dashed; }
 .badge.virtual { color: var(--violet); border-color: var(--violet); background: #bc8cff1a; }
 .badge.failing { color: var(--err); border-color: var(--err); background: #f851491a; }
 .badge.rate { color: var(--warn); border-color: var(--warn); background: #d299221a; }
@@ -92,7 +93,7 @@ input[type=search] { background: var(--panel); border: 1px solid var(--border); 
   <div class="header-right">
     <span id="status-bar">loading…</span>
     <span class="user" id="user"></span>
-    <button onclick="logout()">log out</button>
+    <button id="logout-btn" type="button">log out</button>
   </div>
 </header>
 <main>
@@ -111,12 +112,16 @@ input[type=search] { background: var(--panel); border: 1px solid var(--border); 
   <section id="tab-gaps" class="tab"></section>
   <section id="tab-metrics" class="tab"></section>
 </main>
-<script>
+<script nonce="__MARV_CSP_NONCE__">
 "use strict";
 let SESSION = {login: "?", avatar: "", html_url: ""};
 let STATE = null;
 let showHidden = false;
 let modelQuery = "";
+// Virtual-model rows the operator expanded. Kept across refreshes so reading a
+// rendered routing rule survives the 10s poll.
+const expanded = new Set();
+let activeTab = "overview";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => (
   {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -144,8 +149,12 @@ function statusBadge(status) {
 
 function modelBadges(m) {
   let b = "";
-  if (m.virtual) b += '<span class="badge virtual">VIRTUAL</span>';
-  if (m.local || m.fully_local) b += '<span class="badge local">LOCAL</span>';
+  if (m.virtual) b += '<span class="badge virtual" title="composable virtual model">VIRTUAL</span>';
+  // LOCAL is reserved for models that actually live on a local: true provider.
+  // Virtual models only *can* serve :local-only requests, which is a different
+  // claim, so they get their own badge and wording.
+  if (m.local) b += '<span class="badge local" title="served by a local: true provider; data stays on-prem">LOCAL</span>';
+  if (m.local_capable) b += '<span class="badge localcap" title="a :local-only request to this model still has a local candidate; without :local-only it routes to its configured primary, which may be remote">LOCAL-CAPABLE</span>';
   b += statusBadge(m.status);
   if (m.aliased) b += '<span class="badge meta">ALIASED</span>';
   if (m.passthrough) b += '<span class="badge meta">PASSTHROUGH</span>';
@@ -202,7 +211,9 @@ function renderOverview() {
   const o = STATE.overview;
   const h = STATE.health;
   const provFails = h.providers.length;
-  const modelFails = h.models.length;
+  // overview.models_failing is the single count of routed models that are
+  // failing/degraded; health.models carries the matching rows to render.
+  const modelFails = o.models_failing;
   let html = '<div class="cards">';
   html += card("Providers", o.providers_healthy + " / " + o.providers_total, provFails ? "err" : "ok");
   html += card("Models (visible / total)", o.visible_models + " / " + o.models_total, modelFails ? "warn" : "ok");
@@ -316,12 +327,15 @@ function renderModels() {
   html += '<table id="model-table"><tr><th>Model</th><th>Badges</th><th>Capabilities</th>' +
     '<th>Status</th><th>Requests / errors</th><th>Last checked</th></tr>';
   if (!rows.length) html += '<tr><td colspan="6" class="reason">no models match</td></tr>';
-  for (const m of rows) {
-    const cls = (m.id && vmByID[m.id]) ? "expandable" : "";
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i];
+    const isVM = !!(m.id && vmByID[m.id]);
+    const cls = isVM ? "expandable" : "";
     const hidden = !m.visible ? "hidden-row" : "";
     const mm = m.metrics;
-    html += '<tr class="' + cls + " " + hidden + '" data-id="' + esc(m.id) + '">';
-    html += "<td><code>" + esc(m.id) + "</code>" + ((m.id && vmByID[m.id]) ? ' <span class="reason">▸ expand</span>' : "") + "</td>";
+    const vmx = isVM ? "vmx-" + i : "";
+    html += '<tr class="' + cls + " " + hidden + '" data-id="' + esc(m.id) + '"' + (vmx ? ' data-vmx="' + vmx + '"' : "") + ">";
+    html += "<td><code>" + esc(m.id) + "</code>" + (isVM ? ' <span class="reason">' + (expanded.has(m.id) ? "▾" : "▸") + " expand</span>" : "") + "</td>";
     html += "<td>" + modelBadges(m) + "</td>";
     html += "<td>" + (m.virtual ? '<span class="reason">routes fail-open (no caps tracking)</span>' : capsCompact(m.capabilities)) + "</td>";
     html += "<td>" + (m.status === "healthy"
@@ -329,13 +343,17 @@ function renderModels() {
       : esc(m.status_reason || m.status)) + "</td>";
     html += "<td>" + (mm ? fmtNum(mm.requests) + " / " + fmtNum(mm.errors) : "—") + "</td>";
     html += "<td>" + ago(m.last_checked) + "</td></tr>";
-    if (m.id && vmByID[m.id]) {
-      html += '<tr class="expand" id="vmx-' + hashId(m.id) + '" style="display:none"><td colspan="6">' +
-        vmDetail(vmByID[m.id]) + "</td></tr>";
+    if (isVM) {
+      // Expanded state lives in `expanded`, not in the DOM, so a refresh keeps
+      // the row open instead of collapsing it under the reader.
+      html += '<tr class="expand" id="' + vmx + '"' + (expanded.has(m.id) ? "" : ' style="display:none"') +
+        "><td colspan=\"6\">" + vmDetail(vmByID[m.id]) + "</td></tr>";
     }
   }
   html += "</table>";
-  html += '<div class="legend">LOCAL = data stays on-prem (real local models, and virtual models that can route fully local) · ' +
+  html += '<div class="legend"><b>LOCAL</b> = served by a <code>local: true</code> provider, data stays on-prem · ' +
+    '<b>LOCAL-CAPABLE</b> = a virtual model that still has a local candidate when the request carries <code>:local-only</code>; ' +
+    "without that modifier it routes to its configured primary, which may be remote · " +
     'VIRTUAL = composable virtual model · ALIASED / PASSTHROUGH / HEALTH-CHECKED = why the model is listed · click a virtual model to expand its rendered routing rules.</div>';
   return html;
 }
@@ -415,29 +433,67 @@ function renderMetrics() {
   for (const m of rows) {
     const mm = m.metrics;
     html += "<tr><td><code>" + esc(m.id) + "</code> " + modelBadges(m) + "</td><td>" + fmtNum(mm.requests) +
-      "</td><td>" + fmtNum(mm.errors) + "</td><td>" + fmtMs(mm.p50_ms) + "</td><td>" + fmtMs(mm.p95_ms) +
-      "</td><td>" + fmtMs(mm.ttft_p50_ms) + "</td><td>" + fmtMs(mm.ttft_p99_ms) + "</td><td>" + fmtNum(mm.fallbacks) + "</td></tr>";
+      "</td><td>" + fmtNum(mm.errors) + "</td><td>" + fmtMs(mm.p50_ms, mm.p50_at_least) + "</td><td>" + fmtMs(mm.p95_ms, mm.p95_at_least) +
+      "</td><td>" + fmtMs(mm.ttft_p50_ms, mm.ttft_p50_at_least) + "</td><td>" + fmtMs(mm.ttft_p99_ms, mm.ttft_p99_at_least) + "</td><td>" + fmtNum(mm.fallbacks) + "</td></tr>";
   }
   html += "</table>";
-  html += '<p class="reason">Quantiles are interpolated from Prometheus histogram buckets. TTFT is only recorded when marv ' +
-    "measured a first-token/first-byte; duration covers end-to-end request time attributed to the upstream model.</p>";
+  html += '<p class="reason">Quantiles are interpolated from Prometheus histogram buckets. A value prefixed &gt; is a lower bound: '
+    + "more than half of observations exceeded the histogram's highest bucket, so the true quantile is unknown but larger. "
+    + "TTFT is only recorded when marv measured a first-token/first-byte; duration covers end-to-end request time attributed to the upstream model. "
+    + "Fallback counts are attributed to the canonical model a client addressed.</p>";
   return html;
 }
-function fmtMs(v) { return v == null ? "—" : v >= 1000 ? (v / 1000).toFixed(2) + " s" : v + " ms"; }
+function fmtMs(v, atLeast) {
+  if (v == null) return "—";
+  const s = v >= 1000 ? (v / 1000).toFixed(2) + " s" : v + " ms";
+  return atLeast ? "&gt; " + s : s;
+}
 
-function hashId(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return "h" + (h >>> 0).toString(36); }
+const RENDERERS = {
+  overview: renderOverview, routing: renderRouting, models: renderModels,
+  health: renderHealth, gaps: renderGaps, metrics: renderMetrics,
+};
+const dirty = new Set(Object.keys(RENDERERS));
+let lastStateJSON = "";
 
-function render() {
-  if (!STATE) return;
-  document.getElementById("tab-overview").innerHTML = renderOverview();
-  document.getElementById("tab-routing").innerHTML = renderRouting();
-  document.getElementById("tab-models").innerHTML = renderModels();
-  document.getElementById("tab-health").innerHTML = renderHealth();
-  document.getElementById("tab-gaps").innerHTML = renderGaps();
-  document.getElementById("tab-metrics").innerHTML = renderMetrics();
+function markAllDirty() { for (const t of Object.keys(RENDERERS)) dirty.add(t); }
+
+function setStatus(text, isError) {
   const sb = document.getElementById("status-bar");
-  sb.textContent = "v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
-  sb.classList.remove("error");
+  sb.textContent = text;
+  sb.classList.toggle("error", !!isError);
+}
+
+function statusText() {
+  const base = "v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
+  return expanded.size ? base + " · re-render paused (row expanded)" : base;
+}
+
+// renderActive re-renders only the visible tab, and only when its data changed.
+// Rebuilding all six tabs on every poll destroyed the filter box mid-typing,
+// collapsed expanded rows, and dropped text selection.
+function renderActive() {
+  if (!STATE) return;
+  if (dirty.has(activeTab)) {
+    const active = document.activeElement;
+    const focusId = active && active.id ? active.id : "";
+    let selStart = null, selEnd = null;
+    if (focusId && active.selectionStart != null) { selStart = active.selectionStart; selEnd = active.selectionEnd; }
+    const scrollY = window.scrollY;
+
+    document.getElementById("tab-" + activeTab).innerHTML = RENDERERS[activeTab]();
+    dirty.delete(activeTab);
+
+    if (focusId) {
+      const el = document.getElementById(focusId);
+      if (el) {
+        el.focus();
+        if (selStart != null) { try { el.setSelectionRange(selStart, selEnd); } catch (e) { /* non-text input */ } }
+      }
+    }
+    window.scrollTo(0, scrollY);
+  }
+  setStatus(statusText(), false);
 }
 
 async function refresh() {
@@ -445,22 +501,29 @@ async function refresh() {
     const res = await fetch("/dashboard/api/state", { headers: { "Accept": "application/json" } });
     if (res.status === 401) { location.href = "/dashboard/login"; return; }
     if (!res.ok) throw new Error("HTTP " + res.status);
-    STATE = await res.json();
-    render();
+    const json = await res.text();
+    if (json === lastStateJSON) { if (STATE) setStatus(statusText(), false); return; }
+    lastStateJSON = json;
+    STATE = JSON.parse(json);
+    markAllDirty();
+    // While a virtual-model row is open, keep polling (the status bar stays
+    // honest) but leave the DOM alone so the reader keeps their place.
+    if (!expanded.size) renderActive();
+    else setStatus(statusText(), false);
   } catch (e) {
-    const sb = document.getElementById("status-bar");
-    sb.textContent = "refresh failed: " + e.message;
-    sb.classList.add("error");
+    setStatus("refresh failed: " + e.message, true);
   }
 }
 
-function logout() {
+document.getElementById("logout-btn").addEventListener("click", () => {
+  // POST-only route; a real form keeps the request free of custom headers so it
+  // needs no CSP relaxation.
   const form = document.createElement("form");
   form.method = "POST";
   form.action = "/dashboard/logout";
   document.body.appendChild(form);
   form.submit();
-}
+});
 
 async function loadSession() {
   try {
@@ -476,31 +539,40 @@ loadSession();
 document.getElementById("tabs").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-tab]");
   if (!btn) return;
+  activeTab = btn.dataset.tab;
+  dirty.add(activeTab);
   document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("active", b === btn));
   document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
-  document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  document.getElementById("tab-" + activeTab).classList.add("active");
+  renderActive();
 });
 
 document.getElementById("tab-models").addEventListener("click", (e) => {
   const tr = e.target.closest("tr.expandable");
-  if (tr) {
-    const id = tr.dataset.id;
-    const x = document.getElementById("vmx-" + hashId(id));
-    if (x) x.style.display = x.style.display === "none" ? "" : "none";
+  if (!tr) return;
+  const id = tr.dataset.id;
+  const x = document.getElementById(tr.dataset.vmx);
+  if (!x) return;
+  if (expanded.has(id)) {
+    expanded.delete(id);
+    x.style.display = "none";
+  } else {
+    expanded.add(id);
+    x.style.display = "";
   }
+  if (!expanded.size) renderActive();
 });
 document.getElementById("tab-models").addEventListener("change", (e) => {
-  if (e.target.id === "show-hidden") { showHidden = e.target.checked; refresh(); }
+  if (e.target.id === "show-hidden") { showHidden = e.target.checked; dirty.add("models"); renderActive(); }
 });
 document.getElementById("tab-models").addEventListener("input", (e) => {
   if (e.target.id !== "model-q") return;
   modelQuery = e.target.value;
-  const el = document.getElementById("tab-models");
-  el.innerHTML = renderModels();
-  const q = document.getElementById("model-q");
-  if (q) { q.focus(); }
+  dirty.add("models");
+  renderActive();
 });
 
+renderActive();
 refresh();
 setInterval(refresh, 10000);
 </script>

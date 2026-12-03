@@ -1,37 +1,101 @@
 package dashboard
 
 import (
+	"math"
 	"strconv"
-	"strings"
 
 	"github.com/mwpastore/marv/internal/telemetry"
 	dto "github.com/prometheus/client_model/go"
 )
 
-func metricsKey(provider, model string) string {
+func upstreamKey(provider, model string) string {
 	return provider + "\x00" + model
 }
 
-// extractMetrics gathers the telemetry registry and reduces it to per-upstream-model
-// aggregates (requests/errors, latency quantiles, TTFT quantiles, fallbacks).
-func extractMetrics(tel *telemetry.Collector) map[string]*ModelMetrics {
-	out := make(map[string]*ModelMetrics)
+// metricsIndex holds the gathered Prometheus data in the two key spaces the
+// dashboard needs:
+//
+//   - upstream aggregates (request/error counters and the latency histograms)
+//     are recorded per (upstream_provider, upstream_model), because that is a
+//     property of the serving model, not of the alias a client used;
+//   - fallback counters are recorded per originating *canonical* model ID, so
+//     an aliased model's fallbacks land on the alias row clients actually
+//     address rather than vanishing into the raw upstream ID.
+//
+// forModel merges the two for one catalog entry.
+type metricsIndex struct {
+	byUpstream  map[string]*ModelMetrics
+	byCanonical map[string]*ModelMetrics
+}
+
+func (mi *metricsIndex) forModel(provider, upstreamID, canonicalID string) *ModelMetrics {
+	if mi == nil {
+		return nil
+	}
+	var up, can *ModelMetrics
+	if upstreamID != "" {
+		up = mi.byUpstream[upstreamKey(provider, upstreamID)]
+	}
+	if canonicalID != "" {
+		can = mi.byCanonical[canonicalID]
+	}
+	if up == nil && can == nil {
+		return nil
+	}
+	out := ModelMetrics{}
+	if up != nil {
+		out = *up
+	}
+	if can != nil {
+		out.Fallbacks = can.Fallbacks
+	}
+	return &out
+}
+
+// extractMetrics gathers the telemetry registry and reduces it to per-model
+// aggregates in both key spaces (requests/errors, latency quantiles, TTFT
+// quantiles, and fallbacks by canonical model).
+func extractMetrics(tel *telemetry.Collector) *metricsIndex {
+	idx := &metricsIndex{
+		byUpstream:  make(map[string]*ModelMetrics),
+		byCanonical: make(map[string]*ModelMetrics),
+	}
 	if tel == nil {
-		return out
+		return idx
 	}
 	families, err := tel.Registry().Gather()
 	if err != nil {
-		return out
+		return idx
 	}
 
-	ensure := func(provider, model string) *ModelMetrics {
-		k := metricsKey(provider, model)
-		mm, ok := out[k]
+	ensureUpstream := func(provider, model string) *ModelMetrics {
+		k := upstreamKey(provider, model)
+		mm, ok := idx.byUpstream[k]
 		if !ok {
 			mm = &ModelMetrics{}
-			out[k] = mm
+			idx.byUpstream[k] = mm
 		}
 		return mm
+	}
+	ensureCanonical := func(canonicalID string) *ModelMetrics {
+		mm, ok := idx.byCanonical[canonicalID]
+		if !ok {
+			mm = &ModelMetrics{}
+			idx.byCanonical[canonicalID] = mm
+		}
+		return mm
+	}
+
+	// setQuantile stores a ms quantile, rounding rather than truncating (a
+	// 999.6ms p95 must not render as "999 ms") and keeping sub-millisecond
+	// results instead of discarding them as "no data". Values that fall in the
+	// implicit +Inf bucket are stored as the highest finite bound and flagged
+	// as a lower bound so the UI can render "> 10 s" rather than dropping the
+	// column exactly when a model gets slow.
+	setQuantile := func(dst **int64, overflow *bool, seconds float64, lowerBound bool) {
+		ms := int64(math.Round(seconds * 1000))
+		*dst = &ms
+		*overflow = lowerBound
 	}
 
 	for _, fam := range families {
@@ -42,7 +106,7 @@ func extractMetrics(tel *telemetry.Collector) map[string]*ModelMetrics {
 				if provider == "" || model == "" || m.GetCounter() == nil {
 					continue
 				}
-				mm := ensure(provider, model)
+				mm := ensureUpstream(provider, model)
 				mm.Requests += int64(m.GetCounter().GetValue())
 				if code, err := strconv.Atoi(status); err == nil && code >= 400 {
 					mm.Errors += int64(m.GetCounter().GetValue())
@@ -54,14 +118,12 @@ func extractMetrics(tel *telemetry.Collector) map[string]*ModelMetrics {
 				if provider == "" || model == "" || m.GetHistogram() == nil {
 					continue
 				}
-				mm := ensure(provider, model)
-				if p50 := histogramQuantile(m.GetHistogram(), 0.50); p50 > 0 {
-					ms := int64(p50 * 1000)
-					mm.P50Ms = &ms
+				mm := ensureUpstream(provider, model)
+				if v, ok, lb := histogramQuantile(m.GetHistogram(), 0.50); ok {
+					setQuantile(&mm.P50Ms, &mm.P50AtLeast, v, lb)
 				}
-				if p95 := histogramQuantile(m.GetHistogram(), 0.95); p95 > 0 {
-					ms := int64(p95 * 1000)
-					mm.P95Ms = &ms
+				if v, ok, lb := histogramQuantile(m.GetHistogram(), 0.95); ok {
+					setQuantile(&mm.P95Ms, &mm.P95AtLeast, v, lb)
 				}
 			}
 		case "marv_ttft_seconds":
@@ -70,33 +132,27 @@ func extractMetrics(tel *telemetry.Collector) map[string]*ModelMetrics {
 				if provider == "" || model == "" || m.GetHistogram() == nil {
 					continue
 				}
-				mm := ensure(provider, model)
-				if q := histogramQuantile(m.GetHistogram(), 0.50); q > 0 {
-					ms := int64(q * 1000)
-					mm.TTFTP50Ms = &ms
+				mm := ensureUpstream(provider, model)
+				if v, ok, lb := histogramQuantile(m.GetHistogram(), 0.50); ok {
+					setQuantile(&mm.TTFTP50Ms, &mm.TTFTP50AtLeast, v, lb)
 				}
-				if q := histogramQuantile(m.GetHistogram(), 0.99); q > 0 {
-					ms := int64(q * 1000)
-					mm.TTFTP99Ms = &ms
+				if v, ok, lb := histogramQuantile(m.GetHistogram(), 0.99); ok {
+					setQuantile(&mm.TTFTP99Ms, &mm.TTFTP99AtLeast, v, lb)
 				}
 			}
 		case "marv_fallbacks_total":
-			// Fallbacks are tracked per originating canonical model; fold them
-			// into the originating model's own aggregate.
+			// Fallbacks are counted per originating canonical model (which is
+			// what a client addressed), so they key on the canonical ID.
 			for _, m := range fam.GetMetric() {
 				from, _, _ := labelValues(m, "from_model", "", "")
 				if from == "" || m.GetCounter() == nil {
 					continue
 				}
-				provider, model := splitCanonical(from)
-				if model == "" {
-					continue
-				}
-				ensure(provider, model).Fallbacks += int64(m.GetCounter().GetValue())
+				ensureCanonical(from).Fallbacks += int64(m.GetCounter().GetValue())
 			}
 		}
 	}
-	return out
+	return idx
 }
 
 // labelValues returns the requested label values (missing labels yield "").
@@ -115,42 +171,50 @@ func labelValues(m *dto.Metric, names ...string) (string, string, string) {
 	return get(0), get(1), get(2)
 }
 
-// splitCanonical splits a canonical <provider>/<model> ID on the first '/'.
-func splitCanonical(canonicalID string) (provider, model string) {
-	idx := strings.IndexByte(canonicalID, '/')
-	if idx <= 0 {
-		return canonicalID, ""
-	}
-	return canonicalID[:idx], canonicalID[idx+1:]
-}
-
 // histogramQuantile estimates the q-quantile (0..1) of a Prometheus histogram
-// by linear interpolation between bucket upper bounds; 0 when no samples.
-func histogramQuantile(h *dto.Histogram, q float64) float64 {
-	total := h.GetSampleCount()
+// by linear interpolation between bucket upper bounds.
+//
+// It reports ok=false when the histogram holds no observations, and
+// lowerBound=true when the target rank lies in the implicit +Inf bucket (the
+// gathered buckets never include it): the returned value is then the highest
+// finite upper bound, i.e. a lower bound on the true quantile rather than an
+// estimate. Returning 0/"no data" there is what made latency columns go blank
+// for precisely the slowest models.
+func histogramQuantile(h *dto.Histogram, q float64) (value float64, ok bool, lowerBound bool) {
+	total := float64(h.GetSampleCount())
 	if total == 0 {
-		return 0
+		return 0, false, false
 	}
-	target := float64(total) * q
+	buckets := h.GetBucket()
+	if len(buckets) == 0 {
+		return 0, false, false
+	}
+	target := total * q
 	var prevBound, prevCum float64
-	for _, b := range h.GetBucket() {
+	for _, b := range buckets {
 		cum := float64(b.GetCumulativeCount())
 		if cum >= target {
 			span := b.GetUpperBound() - prevBound
 			if span <= 0 {
-				return b.GetUpperBound()
+				return b.GetUpperBound(), true, false
 			}
-			frac := (target - prevCum) / (cum - prevCum)
+			denom := cum - prevCum
+			if denom <= 0 {
+				return b.GetUpperBound(), true, false
+			}
+			frac := (target - prevCum) / denom
 			if frac < 0 {
 				frac = 0
 			}
 			if frac > 1 {
 				frac = 1
 			}
-			return prevBound + frac*span
+			return prevBound + frac*span, true, false
 		}
 		prevBound = b.GetUpperBound()
 		prevCum = cum
 	}
-	return 0
+	// Rank exceeds every finite bucket: the mass sits in +Inf.
+	prev := buckets[len(buckets)-1].GetUpperBound()
+	return prev, true, true
 }

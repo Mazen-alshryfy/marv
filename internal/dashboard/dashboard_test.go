@@ -13,7 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,55 +53,130 @@ func fakeProvider(t *testing.T, modelsJSON string) *httptest.Server {
 	return srv
 }
 
-func fakeGitHub(t *testing.T, login string, orgs []string, verif *atomic.Value) *httptest.Server {
+// fakeGitHub models GitHub's two separate hosts: OAuth web endpoints live on
+// github.com, the REST API on api.github.com. Serving them from two servers is
+// the point — a single fake origin would hide a token exchange posted to the
+// wrong host, and a fake that answers /user/orgs for an unscoped token would
+// hide GitHub's scope enforcement.
+type fakeGitHub struct {
+	oauthURL string // https://github.com stand-in
+	apiURL   string // https://api.github.com stand-in
+
+	mu           sync.Mutex
+	tokenHits    int      // requests to /login/oauth/access_token (must be on oauthURL)
+	apiHits      []string // paths served by apiURL
+	verifiers    []string
+	grantedScope string
+}
+
+type ghLogin struct {
+	login string
+	// memberships maps an organisation to the membership state GitHub would
+	// report; an absent org answers 404 (not a member).
+	memberships map[string]string
+}
+
+func newFakeGitHub(t *testing.T, in ghLogin, grantedScope string) *fakeGitHub {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	gh := &fakeGitHub{grantedScope: grantedScope}
+
+	oauth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/login/oauth/access_token" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		gh.mu.Lock()
+		gh.tokenHits++
+		gh.mu.Unlock()
+
+		_ = r.ParseForm()
+		if r.PostFormValue("client_id") != "client-1" || r.PostFormValue("client_secret") != "shhh" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad_client"}`))
+			return
+		}
+		if r.PostFormValue("code") == "bad-code" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"bad_verification_code"}`))
+			return
+		}
+		v := r.PostFormValue("code_verifier")
+		if v == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"missing_code_verifier"}`))
+			return
+		}
+		gh.mu.Lock()
+		gh.verifiers = append(gh.verifiers, v)
+		gh.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"access_token":"tok-1","token_type":"bearer","scope":%q}`, gh.grantedScope)
+	}))
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gh.mu.Lock()
+		gh.apiHits = append(gh.apiHits, r.Method+" "+r.URL.Path)
+		gh.mu.Unlock()
+
+		if r.Header.Get("Authorization") != "Bearer tok-1" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.URL.Path == "/login/oauth/access_token" && r.Method == http.MethodPost:
-			_ = r.ParseForm()
-			if r.PostFormValue("client_id") != "client-1" || r.PostFormValue("client_secret") != "shhh" {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":"bad_client"}`))
-				return
-			}
-			if code := r.PostFormValue("code"); code == "bad-code" {
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(`{"error":"bad_verification_code"}`))
-				return
-			}
-			v := r.PostFormValue("code_verifier")
-			if v == "" {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":"missing_code_verifier"}`))
-				return
-			}
-			verif.Store(v)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"access_token":"tok-1","token_type":"bearer","scope":""}`))
 		case r.URL.Path == "/user" && r.Method == http.MethodGet:
-			if r.Header.Get("Authorization") != "Bearer tok-1" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			fmt.Fprintf(w, `{"login":%q,"avatar_url":"http://avatar.example/%s.png","html_url":"https://github.com/%s"}`, in.login, in.login, in.login)
+		case r.URL.Path == "/user/orgs":
+			// GitHub requires user or read:org here; marv must not depend on this
+			// endpoint (it is paginated at 30/page).
+			http.Error(w, `{"message":"Requires authentication"}`, http.StatusForbidden)
+		case strings.HasPrefix(r.URL.Path, "/user/memberships/orgs/") && r.Method == http.MethodGet:
+			if !strings.Contains(gh.grantedScope, "read:org") {
+				http.Error(w, `{"message":"Resource protected by organization SAML/permission policy"}`, http.StatusForbidden)
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"login":%q,"avatar_url":"http://avatar.example/%s.png","html_url":"https://github.com/%s"}`, login, login, login)
-		case r.URL.Path == "/user/orgs" && r.Method == http.MethodGet:
-			if r.Header.Get("Authorization") != "Bearer tok-1" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			org := strings.TrimPrefix(r.URL.Path, "/user/memberships/orgs/")
+			if unesc, err := url.PathUnescape(org); err == nil {
+				org = unesc
+			}
+			state, ok := in.memberships[org]
+			if !ok {
+				http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			var parts []string
-			for _, o := range orgs {
-				parts = append(parts, fmt.Sprintf(`{"login":%q}`, o))
-			}
-			_, _ = w.Write([]byte("[" + strings.Join(parts, ",") + "]"))
+			fmt.Fprintf(w, `{"state":%q,"role":%q}`, state, "member")
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	t.Cleanup(srv.Close)
-	return srv
+
+	t.Cleanup(func() { oauth.Close(); api.Close() })
+	gh.oauthURL, gh.apiURL = oauth.URL, api.URL
+	return gh
+}
+
+func (g *fakeGitHub) hitsFor(path string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := 0
+	for _, h := range g.apiHits {
+		if h == "GET "+path || strings.HasPrefix(h, "GET "+path+"?") {
+			n++
+		}
+	}
+	return n
+}
+
+func (g *fakeGitHub) apiHitsForSnapshot() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.apiHits...)
+}
+
+func (g *fakeGitHub) tokenRequestCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.tokenHits
 }
 
 func loadFixture(t *testing.T) *config.Config {
@@ -144,7 +219,7 @@ func loadFixture(t *testing.T) *config.Config {
 	return cfg
 }
 
-func setupDash(t *testing.T, gh *httptest.Server, dashCfg config.DashboardConfig) *dashFixture {
+func setupDash(t *testing.T, gh *fakeGitHub, dashCfg config.DashboardConfig) *dashFixture {
 	t.Helper()
 	cfg := loadFixture(t)
 	cat, err := catalog.New(cfg, nil)
@@ -169,7 +244,9 @@ func setupDash(t *testing.T, gh *httptest.Server, dashCfg config.DashboardConfig
 		t.Fatalf("new dashboard: %v", err)
 	}
 	if gh != nil {
-		dash = dash.WithGitHubAPIBase(gh.URL)
+		// Two separate bases, mirroring GitHub's real split between the OAuth web
+		// host and api.github.com.
+		dash = dash.WithGitHubEndpoints(gh.oauthURL, gh.apiURL)
 	}
 	mux := http.NewServeMux()
 	dash.RegisterRoutes(mux)
@@ -178,10 +255,15 @@ func setupDash(t *testing.T, gh *httptest.Server, dashCfg config.DashboardConfig
 	return &dashFixture{dash: dash, mgr: mgr, cat: cat, tel: tel, cfg: cfg, srv: srv}
 }
 
+// testSecret is a base64-encoded 32-byte random secret, as dashboard config
+// validation requires.
+const testSecret = "Zm9yLXRlc3Rpbmctb25seS1yYW5kb20tYnl0ZXMtMzIh"
+
 func testDashCfg() config.DashboardConfig {
 	return config.DashboardConfig{
 		Enabled:       true,
-		SessionSecret: "unit-test-session-secret-1234",
+		BaseURL:       "http://127.0.0.1:8080",
+		SessionSecret: testSecret,
 		SessionTTL:    config.Duration{Duration: time.Hour},
 		GitHub:        config.GitHubOAuth{ClientID: "client-1", ClientSecret: "shhh"},
 		AllowedUsers:  []string{"alice"},
@@ -334,14 +416,15 @@ func TestDashboardStateSnapshot(t *testing.T) {
 		t.Fatalf("gpt-5-nano should be visible+passthrough+referenced, got %+v", nano)
 	}
 
-	// Virtual models with local-capability badges.
+	// Virtual models: LOCAL-CAPABLE semantics (a :local-only request keeps a
+	// local candidate), not "stays local by default".
 	fast := findModel(t, s, "virtual/fast")
-	if !fast.Virtual || !fast.FullyLocal {
-		t.Fatalf("virtual/fast should be virtual+fully-local, got %+v", fast)
+	if !fast.Virtual || !fast.LocalCapable {
+		t.Fatalf("virtual/fast should be virtual+local-capable, got %+v", fast)
 	}
 	review := findModel(t, s, "virtual/review")
-	if !review.Virtual || review.FullyLocal {
-		t.Fatalf("virtual/review should be virtual+NOT fully-local, got %+v", review)
+	if !review.Virtual || review.LocalCapable {
+		t.Fatalf("virtual/review should be virtual+NOT local-capable, got %+v", review)
 	}
 
 	// Routing view: rules in order, scopes, catch-all, key policy (no secrets).
@@ -380,7 +463,7 @@ func TestDashboardStateSnapshot(t *testing.T) {
 		}
 	}
 	vmSub := findVM(t, s, "virtual/code-sub")
-	if vmSub.Type != "complex" || !vmSub.FullyLocal || len(vmSub.Classes) != 2 {
+	if vmSub.Type != "complex" || !vmSub.LocalCapable || len(vmSub.Classes) != 2 {
 		t.Fatalf("virtual/code-sub view wrong: %+v", vmSub)
 	}
 	if vmSub.Classifier == nil || vmSub.Classifier.Target != "openai/gpt-5-nano" ||
@@ -476,8 +559,8 @@ func TestDashboardMetricsExtraction(t *testing.T) {
 	fx.tel.RecordFallback("vllm[iapetus]/qwen3.8-7b", "anthropic/claude-opus-5-5", "502")
 
 	m := extractMetrics(fx.tel)
-	if mm, ok := m[metricsKey("vllm[iapetus]", "qwen3.8-7b")]; !ok {
-		t.Fatalf("expected metrics for vllm[iapetus]/qwen3.8-7b, got %v", m)
+	if mm := m.forModel("vllm[iapetus]", "qwen3.8-7b", "vllm[iapetus]/qwen3.8-7b"); mm == nil {
+		t.Fatalf("expected metrics for vllm[iapetus]/qwen3.8-7b, got nil")
 	} else {
 		if mm.Requests != 1 || mm.Errors != 0 || mm.Fallbacks != 1 {
 			t.Fatalf("expected 1 request, 0 errors, 1 fallback, got %+v", mm)
@@ -489,8 +572,8 @@ func TestDashboardMetricsExtraction(t *testing.T) {
 			t.Fatalf("expected ttft p50 in (0,250]ms, got %v", mm.TTFTP50Ms)
 		}
 	}
-	if mm, ok := m[metricsKey("anthropic", "claude-opus-5-5")]; !ok {
-		t.Fatalf("expected metrics for anthropic/claude-opus-5-5, got %v", m)
+	if mm := m.forModel("anthropic", "claude-opus-5-5", "anthropic/claude-opus-5-5"); mm == nil {
+		t.Fatalf("expected metrics for anthropic/claude-opus-5-5, got nil")
 	} else {
 		if mm.Requests != 1 || mm.Errors != 1 {
 			t.Fatalf("expected 1 request / 1 error, got %+v", mm)
@@ -528,8 +611,7 @@ func doWithCookie(t *testing.T, client *http.Client, method, targetURL, cookieNa
 }
 
 func TestDashboardAuthFlow(t *testing.T) {
-	verif := &atomic.Value{}
-	gh := fakeGitHub(t, "alice", []string{"acme"}, verif)
+	gh := newFakeGitHub(t, ghLogin{login: "alice", memberships: map[string]string{"acme": "active"}}, "read:org")
 	fx := setupDash(t, gh, testDashCfg())
 	client := noRedirectClient()
 
@@ -561,12 +643,16 @@ func TestDashboardAuthFlow(t *testing.T) {
 		q.Get("state") == "" || q.Get("code_challenge") == "" {
 		t.Fatalf("authorize query missing pieces: %+v", q)
 	}
+	// No org allow-list configured -> no scope requested (least privilege).
+	if q.Has("scope") {
+		t.Fatalf("expected no scope for a user-only allow-list, got %q", q.Get("scope"))
+	}
 	pending, ok := cookieValue(resp, pendingCookieName)
 	if !ok {
 		t.Fatalf("expected pending auth cookie")
 	}
-	var pp pendingPayload
-	if err := fx.dash.crypto.open(pending, &pp); err != nil {
+	pp, err := fx.dash.cookies.openPending(pending)
+	if err != nil {
 		t.Fatalf("open pending cookie: %v", err)
 	}
 	cbReq, err := http.NewRequest(http.MethodGet,
@@ -589,13 +675,26 @@ func TestDashboardAuthFlow(t *testing.T) {
 	}
 
 	// PKCE: the verifier GitHub received must hash to the challenge we sent.
-	v, _ := verif.Load().(string)
-	if v == "" {
+	gh.mu.Lock()
+	verifiers := append([]string(nil), gh.verifiers...)
+	gh.mu.Unlock()
+	if len(verifiers) == 0 {
 		t.Fatalf("fake github never received a code verifier")
 	}
-	sum := sha256.Sum256([]byte(v))
+	sum := sha256.Sum256([]byte(verifiers[0]))
 	if base64.RawURLEncoding.EncodeToString(sum[:]) != q.Get("code_challenge") {
 		t.Fatalf("PKCE mismatch: verifier does not hash to challenge")
+	}
+
+	// The token exchange must go to the OAuth web host, never api.github.com
+	// (which 404s that route in reality).
+	if gh.tokenRequestCount() != 1 {
+		t.Fatalf("expected exactly one token exchange against the OAuth host, got %d", gh.tokenRequestCount())
+	}
+	for _, h := range gh.apiHitsForSnapshot() {
+		if strings.Contains(h, "/login/oauth/") {
+			t.Fatalf("OAuth endpoint was requested from the API host: %s", h)
+		}
 	}
 
 	// Session grants access to the API and UI.
@@ -650,8 +749,10 @@ func TestDashboardAuthFlow(t *testing.T) {
 	}
 	resp4.Body.Close()
 	pending3, _ := cookieValue(resp4, pendingCookieName)
-	var pp3 pendingPayload
-	_ = fx.dash.crypto.open(pending3, &pp3)
+	pp3, err := fx.dash.cookies.openPending(pending3)
+	if err != nil {
+		t.Fatalf("open pending3: %v", err)
+	}
 	status, _, _ = doWithCookie(t, client, http.MethodGet,
 		fx.srv.URL+"/dashboard/auth/callback?state="+url.QueryEscape(pp3.State)+"&code=bad-code",
 		pendingCookieName, pending3)
@@ -696,28 +797,29 @@ func TestDashboardAuthFlow(t *testing.T) {
 func TestDashboardAuthDenialAndOrgAllow(t *testing.T) {
 	client := noRedirectClient()
 
-	// Denied: user not in allowed_users.
-	verif := &atomic.Value{}
-	gh := fakeGitHub(t, "mallory", []string{}, verif)
+	// Denied: user not in allowed_users (even though they are in an org — the
+	// org is not configured in this dashboard, so membership must not help).
+	gh := newFakeGitHub(t, ghLogin{login: "mallory", memberships: map[string]string{"acme": "active"}}, "read:org")
 	fx := setupDash(t, gh, testDashCfg())
-	status := loginAndCallback(t, fx, client)
-	if status != http.StatusForbidden {
+	if status := loginAndCallback(t, fx, client); status != http.StatusForbidden {
 		t.Fatalf("expected 403 for denied user, got %d", status)
 	}
 
-	// Allowed via org membership.
-	verif2 := &atomic.Value{}
-	gh2 := fakeGitHub(t, "mallory", []string{"acme"}, verif2)
+	// Allowed via active org membership, with the scope GitHub requires.
 	orgCfg := testDashCfg()
 	orgCfg.AllowedUsers = nil
 	orgCfg.AllowedOrgs = []string{"acme"}
+	gh2 := newFakeGitHub(t, ghLogin{login: "mallory", memberships: map[string]string{"acme": "active"}}, "read:org")
 	fx2 := setupDash(t, gh2, orgCfg)
-	status2, session := loginAndCallbackCapture(t, fx2, client)
-	if status2 != http.StatusFound || session == "" {
-		t.Fatalf("expected session for allowed org member, got status=%d session=%q", status2, session)
+	status2, session2 := loginAndCallbackCapture(t, fx2, client)
+	if status2 != http.StatusFound || session2 == "" {
+		t.Fatalf("expected session for allowed org member, got status=%d session=%q", status2, session2)
 	}
-	if status3, _, _ := doWithCookie(t, client, http.MethodGet, fx2.srv.URL+"/dashboard/api/state", sessionCookieName, session); status3 != http.StatusOK {
-		t.Fatalf("expected 200 with org-allowed session, got %d", status3)
+	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx2.srv.URL+"/dashboard/api/state", sessionCookieName, session2); st != http.StatusOK {
+		t.Fatalf("expected 200 with org-allowed session, got %d", st)
+	}
+	if gh2.hitsFor("/user/memberships/orgs/acme") == 0 {
+		t.Fatalf("expected an org membership check, got hits %v", gh2.apiHitsForSnapshot())
 	}
 }
 
@@ -729,7 +831,8 @@ func loginAndCallback(t *testing.T, fx *dashFixture, client *http.Client) int {
 }
 
 // loginAndCallbackCapture runs the full OAuth round-trip and returns the
-// callback status code and the session cookie value (if any).
+// callback status code, the session cookie value (if any), and the authorize
+// redirect's query (for scope assertions when cfg is provided).
 func loginAndCallbackCapture(t *testing.T, fx *dashFixture, client *http.Client) (int, string) {
 	t.Helper()
 	resp, err := client.Get(fx.srv.URL + "/dashboard/login")
@@ -744,8 +847,8 @@ func loginAndCallbackCapture(t *testing.T, fx *dashFixture, client *http.Client)
 	if !ok {
 		t.Fatalf("expected pending cookie")
 	}
-	var pp pendingPayload
-	if err := fx.dash.crypto.open(pending, &pp); err != nil {
+	pp, err := fx.dash.cookies.openPending(pending)
+	if err != nil {
 		t.Fatalf("open pending: %v", err)
 	}
 	req, err := http.NewRequest(http.MethodGet,
@@ -769,8 +872,7 @@ func loginAndCallbackCapture(t *testing.T, fx *dashFixture, client *http.Client)
 }
 
 func TestDashboardSessionExpiry(t *testing.T) {
-	verif := &atomic.Value{}
-	gh := fakeGitHub(t, "alice", nil, verif)
+	gh := newFakeGitHub(t, ghLogin{login: "alice"}, "")
 	cfg := testDashCfg()
 	cfg.SessionTTL = config.Duration{Duration: time.Millisecond}
 	fx := setupDash(t, gh, cfg)
