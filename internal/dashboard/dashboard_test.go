@@ -125,7 +125,7 @@ func newFakeGitHub(t *testing.T, in ghLogin, grantedScope string) *fakeGitHub {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/user" && r.Method == http.MethodGet:
-			fmt.Fprintf(w, `{"login":%q,"avatar_url":"http://avatar.example/%s.png","html_url":"https://github.com/%s"}`, in.login, in.login, in.login)
+			fmt.Fprintf(w, `{"login":%q,"avatar_url":"https://avatars.githubusercontent.com/%s.png","html_url":"https://github.com/%s"}`, in.login, in.login, in.login)
 		case r.URL.Path == "/user/orgs":
 			// GitHub requires user or read:org here; marv must not depend on this
 			// endpoint (it is paginated at 30/page).
@@ -246,7 +246,7 @@ func setupDash(t *testing.T, gh *fakeGitHub, dashCfg config.DashboardConfig) *da
 	if gh != nil {
 		// Two separate bases, mirroring GitHub's real split between the OAuth web
 		// host and api.github.com.
-		dash = dash.WithGitHubEndpoints(gh.oauthURL, gh.apiURL)
+		dash.setGitHubEndpoints(gh.oauthURL, gh.apiURL)
 	}
 	mux := http.NewServeMux()
 	dash.RegisterRoutes(mux)

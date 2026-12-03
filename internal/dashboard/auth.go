@@ -2,41 +2,19 @@ package dashboard
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
 const (
-	sessionCookieName = "marv_dashboard_session"
-	pendingCookieName = "marv_dashboard_auth"
-	pendingTTL        = 10 * time.Minute
-
-	// githubWebBase hosts GitHub's OAuth web endpoints (authorize + token).
-	// These routes deliberately do NOT exist on the REST API host: a POST to
-	// https://api.github.com/login/oauth/access_token answers 404.
-	githubWebBase = "https://github.com"
-	githubAPIBase = "https://api.github.com"
-
-	// githubOrgScope is requested only when an org allow-list is configured:
-	// GET /user/memberships/orgs/{org} (and /user/orgs) need it, and GitHub
-	// answers 403 for a token without the scope.
-	githubOrgScope = "read:org"
-
 	// orgSessionMaxTTL bounds how long a session authorised through
 	// allowed_orgs stays valid without a fresh GitHub membership check
 	// (membership is verified once, at login). User-authorised sessions are
@@ -46,407 +24,53 @@ const (
 	// sessionClockSkew tolerates small clock differences between pods when
 	// judging a session cookie's issue time.
 	sessionClockSkew = 60 * time.Second
-
-	// revokedSessionsMax bounds the logout denylist so it cannot grow without
-	// limit; entries only need to outlive the sessions they revoke.
-	revokedSessionsMax = 4096
 )
-
-// sessionPayload is the authenticated user's identity sealed into the session
-// cookie. The cookie is the session, so it survives pod restarts; revocation
-// is bounded by Via (see session()) and by the logout denylist.
-type sessionPayload struct {
-	Login   string `json:"login"`
-	Avatar  string `json:"avatar,omitempty"`
-	HTMLURL string `json:"html_url,omitempty"`
-	// JTI identifies this session so logout can denylist it server-side.
-	JTI string `json:"jti"`
-	// Via records which allow-list entry authorised the login ("user" | "org"),
-	// so a user-authorised cookie stays revocable by editing allowed_users even
-	// when allowed_orgs is also configured.
-	Via string `json:"via"`
-	IAT int64  `json:"iat"`
-	EXP int64  `json:"exp"`
-}
-
-// pendingPayload seals the one-time OAuth state nonce + PKCE verifier for the
-// short-lived pending-auth cookie, which makes the callback CSRF-safe.
-type pendingPayload struct {
-	State        string `json:"state"`
-	CodeVerifier string `json:"code_verifier"`
-	EXP          int64  `json:"exp"`
-}
-
-// cookieSealer seals the two dashboard cookies. Each purpose gets its own
-// HKDF-derived AES-256-GCM key and its own GCM additional-data string, so a
-// pending-auth cookie can never be replayed as a session cookie (or vice
-// versa) even though both are derived from one configured secret.
-//
-// session_secret is required to be a high-entropy base64 value (see
-// config.validateDashboard) precisely because a key-derivation step cannot
-// rescue a low-entropy secret from offline guessing: GET /dashboard/login is
-// unauthenticated and hands out a ciphertext sealed under these keys.
-type cookieSealer struct {
-	session cipher.AEAD
-	pending cipher.AEAD
-}
-
-const (
-	sealInfoSession = "marv/dashboard/session-cookie/v1"
-	sealInfoPending = "marv/dashboard/pending-cookie/v1"
-	sealKDFSalt     = "marv-dashboard-v1"
-)
-
-// newCookieSealer derives per-purpose AES-256-GCM keys from the configured
-// session secret with HKDF-SHA256.
-func newCookieSealer(sessionSecret string) (*cookieSealer, error) {
-	session, err := sealerFor(sessionSecret, sealInfoSession)
-	if err != nil {
-		return nil, err
-	}
-	pending, err := sealerFor(sessionSecret, sealInfoPending)
-	if err != nil {
-		return nil, err
-	}
-	return &cookieSealer{session: session, pending: pending}, nil
-}
-
-func sealerFor(secret, info string) (cipher.AEAD, error) {
-	key, err := hkdf.Key(sha256.New, []byte(secret), []byte(sealKDFSalt), info, 32)
-	if err != nil {
-		return nil, fmt.Errorf("derive dashboard cookie key: %w", err)
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
-
-func seal(aead cipher.AEAD, aad string, payload any) (string, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(aead.Seal(nonce, nonce, raw, []byte(aad))), nil
-}
-
-func open(aead cipher.AEAD, aad, sealed string, dst any) error {
-	raw, err := base64.RawURLEncoding.DecodeString(sealed)
-	if err != nil {
-		return errors.New("malformed cookie encoding")
-	}
-	ns := aead.NonceSize()
-	if len(raw) <= ns {
-		return errors.New("malformed cookie encoding")
-	}
-	opened, err := aead.Open(nil, raw[:ns], raw[ns:], []byte(aad))
-	if err != nil {
-		return errors.New("cookie verification failed")
-	}
-	return json.Unmarshal(opened, dst)
-}
-
-func (s *cookieSealer) sealSession(p sessionPayload) (string, error) {
-	return seal(s.session, sealInfoSession, p)
-}
-
-func (s *cookieSealer) openSession(sealed string) (sessionPayload, error) {
-	var p sessionPayload
-	if err := open(s.session, sealInfoSession, sealed, &p); err != nil {
-		return p, err
-	}
-	return p, nil
-}
-
-func (s *cookieSealer) sealPending(p pendingPayload) (string, error) {
-	return seal(s.pending, sealInfoPending, p)
-}
-
-func (s *cookieSealer) openPending(sealed string) (pendingPayload, error) {
-	var p pendingPayload
-	if err := open(s.pending, sealInfoPending, sealed, &p); err != nil {
-		return p, err
-	}
-	return p, nil
-}
-
-// revokedSessions is an in-memory denylist of logged-out session JTIs. It is
-// deliberately not shared between replicas: with the dashboard running on the
-// admin listener of a single marv process, logout invalidates the session where
-// it was issued; a session cookie copied to a second replica stays valid until
-// its own expiry. Rotating dashboard.session_secret revokes everywhere.
-type revokedSessions struct {
-	mu    sync.Mutex
-	byJTI map[string]time.Time
-}
-
-func newRevokedSessions() *revokedSessions {
-	return &revokedSessions{byJTI: make(map[string]time.Time)}
-}
-
-func (r *revokedSessions) add(jti string, expiresAt time.Time) {
-	if jti == "" {
-		return
-	}
-	now := time.Now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.byJTI[jti] = expiresAt
-	if len(r.byJTI) <= revokedSessionsMax {
-		return
-	}
-	// Over budget: drop everything already expired, then the soonest to expire.
-	for id, exp := range r.byJTI {
-		if !exp.After(now) {
-			delete(r.byJTI, id)
-		}
-	}
-	if len(r.byJTI) <= revokedSessionsMax {
-		return
-	}
-	type ent struct {
-		id  string
-		exp time.Time
-	}
-	all := make([]ent, 0, len(r.byJTI))
-	for id, exp := range r.byJTI {
-		all = append(all, ent{id: id, exp: exp})
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].exp.Before(all[j].exp) })
-	for _, e := range all[:len(all)-revokedSessionsMax] {
-		delete(r.byJTI, e.id)
-	}
-}
-
-func (r *revokedSessions) has(jti string) bool {
-	if jti == "" {
-		return false
-	}
-	now := time.Now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	exp, ok := r.byJTI[jti]
-	if !ok {
-		return false
-	}
-	if !exp.After(now) {
-		delete(r.byJTI, jti)
-		return false
-	}
-	return true
-}
-
-// githubClient talks to GitHub's OAuth (web host) and REST (API host)
-// endpoints. The two bases are kept separate so a test fake cannot hide a
-// wrong-host request by serving both from one origin.
-type githubClient struct {
-	oauthBase string
-	apiBase   string
-	httpc     *http.Client
-}
-
-func newGitHubClient(httpc *http.Client) *githubClient {
-	if httpc == nil {
-		httpc = &http.Client{Timeout: 15 * time.Second}
-	}
-	return &githubClient{oauthBase: githubWebBase, apiBase: githubAPIBase, httpc: httpc}
-}
-
-// WithGitHubEndpoints overrides both GitHub bases (tests only): the OAuth web
-// base used for the token exchange and the REST API base used for /user*.
-func (d *Dashboard) WithGitHubEndpoints(oauthBase, apiBase string) *Dashboard {
-	d.github.oauthBase = strings.TrimSuffix(oauthBase, "/")
-	d.github.apiBase = strings.TrimSuffix(apiBase, "/")
-	return d
-}
-
-// exchangeToken trades the OAuth code (+PKCE verifier) for an access token.
-// GitHub serves this on the web host, not the API host.
-func (g *githubClient) exchangeToken(ctx context.Context, code, codeVerifier string, d *Dashboard) (string, error) {
-	form := url.Values{
-		"client_id":     {d.cfg.GitHub.ClientID},
-		"client_secret": {d.cfg.GitHub.ClientSecret},
-		"code":          {code},
-		"code_verifier": {codeVerifier},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.oauthBase+"/login/oauth/access_token", strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := g.httpc.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("token exchange: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return "", fmt.Errorf("read token response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("token exchange failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var j struct {
-		AccessToken string `json:"access_token"`
-		TokenType   string `json:"token_type"`
-		Scope       string `json:"scope"`
-		Error       string `json:"error"`
-		ErrorDesc   string `json:"error_description"`
-	}
-	if err := json.Unmarshal(body, &j); err != nil {
-		// Older GitHub responses are form-encoded.
-		vals, perr := url.ParseQuery(string(body))
-		if perr != nil {
-			return "", fmt.Errorf("parse token response: %w", err)
-		}
-		if j.AccessToken = vals.Get("access_token"); j.AccessToken == "" {
-			if e := vals.Get("error"); e != "" {
-				return "", fmt.Errorf("github token exchange error: %s %s", e, vals.Get("error_description"))
-			}
-			return "", errors.New("token response contained no access_token")
-		}
-		j.Scope = vals.Get("scope")
-		return j.AccessToken, nil
-	}
-	if j.Error != "" {
-		return "", fmt.Errorf("github token exchange error: %s %s", j.Error, j.ErrorDesc)
-	}
-	if j.AccessToken == "" {
-		return "", errors.New("token response contained no access_token")
-	}
-	return j.AccessToken, nil
-}
-
-// grantedScope reports the scope GitHub attached to the token, for a
-// diagnostic log when an org allow-list is configured but the scope (or the
-// app's org approval) is missing.
-func grantedScopeHas(scope, want string) bool {
-	for _, s := range strings.Split(scope, ",") {
-		if strings.EqualFold(strings.TrimSpace(s), want) {
-			return true
-		}
-	}
-	return false
-}
-
-type githubUser struct {
-	Login   string `json:"login"`
-	Avatar  string `json:"avatar_url"`
-	HTMLURL string `json:"html_url"`
-}
-
-func (g *githubClient) fetchUser(ctx context.Context, token string) (githubUser, error) {
-	var u githubUser
-	if err := g.getJSON(ctx, token, "/user", &u); err != nil {
-		return u, err
-	}
-	if u.Login == "" {
-		return u, errors.New("github /user response missing login")
-	}
-	return u, nil
-}
-
-// orgMembershipActive reports whether the token's user is an active member of
-// the given organisation. Checked per configured org instead of listing
-// /user/orgs, which is paginated at 30 per page and would deny members of more
-// than one page of orgs depending on ordering.
-//
-// GitHub answers 200 {"state": "active"|"inactive"|"pending"} for members,
-// 404 for non-members, and 403 when the token lacks read:org or the OAuth app
-// is not approved for that organisation.
-func (g *githubClient) orgMembershipActive(ctx context.Context, token, org string) (bool, error) {
-	path := "/user/memberships/orgs/" + url.PathEscape(org)
-	var body struct {
-		State string `json:"state"`
-	}
-	code, raw, err := g.get(ctx, token, path)
-	if code == http.StatusNotFound {
-		return false, nil
-	}
-	if code == http.StatusForbidden {
-		return false, fmt.Errorf("github %s: HTTP 403 (token is missing the %q scope, or this OAuth app is not approved for the %q organisation): %s",
-			path, githubOrgScope, org, strings.TrimSpace(string(raw)))
-	}
-	if err != nil {
-		return false, err
-	}
-	if code < 200 || code >= 300 {
-		return false, fmt.Errorf("github %s: HTTP %d: %s", path, code, strings.TrimSpace(string(raw)))
-	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return false, fmt.Errorf("decode github %s: %w", path, err)
-	}
-	return strings.EqualFold(body.State, "active"), nil
-}
-
-func (g *githubClient) getJSON(ctx context.Context, token, path string, dst any) error {
-	code, raw, err := g.get(ctx, token, path)
-	if err != nil {
-		return err
-	}
-	if code < 200 || code >= 300 {
-		return fmt.Errorf("github %s: HTTP %d: %s", path, code, strings.TrimSpace(string(raw)))
-	}
-	return json.Unmarshal(raw, dst)
-}
-
-func (g *githubClient) get(ctx context.Context, token, path string) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.apiBase+path, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	resp, err := g.httpc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	return resp.StatusCode, raw, nil
-}
 
 // userAllowed enforces the dashboard allow-list: the login must match an entry
 // in dashboard.allowed_users, or hold active membership of an organisation in
-// dashboard.allowed_orgs. It reports which of the two authorised the login so
-// the issued session stays revocable by the matching mechanism.
-func (d *Dashboard) userAllowed(ctx context.Context, token, login string) (allowed bool, via string, err error) {
-	for _, u := range d.cfg.AllowedUsers {
+// dashboard.allowed_orgs. It reports which mechanism (and which org, if via
+// "org") authorised the login so the issued session stays revocable by editing
+// the matching allow-list entry.
+//
+// When multiple organisations are configured, an error on one org (e.g. HTTP
+// 403 because the OAuth app is not approved on orgA) does not block active
+// membership in a later org (orgB); the first error is returned only if no
+// configured org authorises the user.
+func (d *Dashboard) userAllowed(ctx context.Context, token, login string) (allowed bool, via, org string, err error) {
+	cfg := d.config()
+	for _, u := range cfg.AllowedUsers {
 		if strings.EqualFold(u, login) {
-			return true, "user", nil
+			return true, "user", "", nil
 		}
 	}
-	if len(d.cfg.AllowedOrgs) == 0 {
-		return false, "", nil
+	if len(cfg.AllowedOrgs) == 0 {
+		return false, "", "", nil
 	}
-	for _, org := range d.cfg.AllowedOrgs {
-		member, err := d.github.orgMembershipActive(ctx, token, org)
-		if err != nil {
-			return false, "", err
+	var firstErr error
+	for _, o := range cfg.AllowedOrgs {
+		member, oerr := d.github.orgMembershipActive(ctx, token, o)
+		if oerr != nil {
+			d.logger.Warn("dashboard org membership check errored", "org", o, "login", login, "error", oerr)
+			if firstErr == nil {
+				firstErr = oerr
+			}
+			continue
 		}
 		if member {
-			return true, "org", nil
+			return true, "org", o, nil
 		}
 	}
-	return false, "", nil
+	if firstErr != nil {
+		return false, "", "", firstErr
+	}
+	return false, "", "", nil
 }
 
 // oauthScope returns the OAuth scope to request: GitHub requires read:org for
 // the membership endpoint used by an org allow-list, and asks for no scope at
 // all otherwise (least privilege for user allow-lists).
 func (d *Dashboard) oauthScope() string {
-	if len(d.cfg.AllowedOrgs) > 0 {
+	if len(d.config().AllowedOrgs) > 0 {
 		return githubOrgScope
 	}
 	return ""
@@ -456,7 +80,15 @@ func (d *Dashboard) oauthScope() string {
 // dashboard.base_url is required by validation, so the callback origin never
 // depends on client-controlled Host / X-Forwarded-Proto headers.
 func (d *Dashboard) redirectURI() string {
-	return strings.TrimSuffix(d.cfg.BaseURL, "/") + "/dashboard/auth/callback"
+	return strings.TrimSuffix(d.config().BaseURL, "/") + "/dashboard/auth/callback"
+}
+
+// isHTTPS reports whether dashboard traffic is expected to be encrypted
+// (dashboard.base_url is https), which decides the Secure flag on cookies. The
+// configured origin is authoritative: it is what the OAuth callback is bound
+// to, and it is not influenced by client-controlled request headers.
+func (d *Dashboard) isHTTPS() bool {
+	return strings.HasPrefix(strings.ToLower(d.config().BaseURL), "https://")
 }
 
 // startLogin begins the GitHub OAuth flow: seal a one-time state nonce + PKCE
@@ -477,13 +109,12 @@ func (d *Dashboard) startLogin(w http.ResponseWriter, r *http.Request) {
 	pending, err := d.cookies.sealPending(pendingPayload{
 		State:        state,
 		CodeVerifier: verifier,
-		EXP:          time.Now().Add(pendingTTL).Unix(),
+		EXP:          d.now().Add(pendingTTL).Unix(),
 	})
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	secure := d.isHTTPS()
 	http.SetCookie(w, &http.Cookie{
 		Name:     pendingCookieName,
 		Value:    pending,
@@ -491,11 +122,11 @@ func (d *Dashboard) startLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(pendingTTL.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   secure,
+		Secure:   d.isHTTPS(),
 	})
 
 	q := url.Values{
-		"client_id":             {d.cfg.GitHub.ClientID},
+		"client_id":             {d.config().GitHub.ClientID},
 		"redirect_uri":          {d.redirectURI()},
 		"state":                 {state},
 		"code_challenge":        {challenge},
@@ -524,7 +155,7 @@ func (d *Dashboard) completeLogin(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, "invalid pending auth cookie; start over at /dashboard/login")
 		return
 	}
-	if time.Now().Unix() > pending.EXP {
+	if d.now().Unix() > pending.EXP {
 		fail(http.StatusBadRequest, "pending auth expired; start over at /dashboard/login")
 		return
 	}
@@ -545,11 +176,14 @@ func (d *Dashboard) completeLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := d.github.exchangeToken(r.Context(), code, pending.CodeVerifier, d)
+	token, scope, err := d.github.exchangeToken(r.Context(), code, pending.CodeVerifier, d.redirectURI())
 	if err != nil {
 		d.logger.Error("dashboard oauth token exchange failed", "error", err)
 		fail(http.StatusBadGateway, "GitHub token exchange failed")
 		return
+	}
+	if d.oauthScope() == githubOrgScope && scope != "" && !grantedScopeHas(scope, githubOrgScope) {
+		d.logger.Warn("dashboard oauth token missing requested org scope", "requested", githubOrgScope, "granted", scope)
 	}
 
 	user, err := d.github.fetchUser(r.Context(), token)
@@ -559,7 +193,7 @@ func (d *Dashboard) completeLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allowed, via, err := d.userAllowed(r.Context(), token, user.Login)
+	allowed, via, org, err := d.userAllowed(r.Context(), token, user.Login)
 	if err != nil {
 		d.logger.Error("dashboard org membership check failed", "error", err, "login", user.Login)
 		fail(http.StatusBadGateway, "could not verify GitHub org membership")
@@ -571,20 +205,22 @@ func (d *Dashboard) completeLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-	ttl := d.cfg.SessionTTL.Duration
-	// Org membership is verified at login only, so cap how long an
-	// org-authorised session may live: removal from the org then takes effect
-	// within orgSessionMaxTTL rather than the full configured session TTL.
-	if via == "org" && ttl > orgSessionMaxTTL {
-		ttl = orgSessionMaxTTL
+	jti, err := randomToken(16)
+	if err != nil {
+		d.logger.Error("dashboard session id generation failed", "error", err)
+		fail(http.StatusInternalServerError, "internal error")
+		return
 	}
+
+	now := d.now()
+	ttl := d.effectiveSessionTTL(via)
 	session, err := d.cookies.sealSession(sessionPayload{
 		Login:   user.Login,
-		Avatar:  user.Avatar,
-		HTMLURL: user.HTMLURL,
-		JTI:     newJTI(),
+		Avatar:  sanitizeHTTPSURL(user.Avatar),
+		HTMLURL: sanitizeHTTPSURL(user.HTMLURL),
+		JTI:     jti,
 		Via:     via,
+		Org:     org,
 		IAT:     now.Unix(),
 		EXP:     now.Add(ttl).Unix(),
 	})
@@ -603,10 +239,7 @@ func (d *Dashboard) completeLogin(w http.ResponseWriter, r *http.Request) {
 		Secure:   secure,
 	})
 	// Clear the pending cookie now that the flow succeeded.
-	http.SetCookie(w, &http.Cookie{
-		Name: pendingCookieName, Value: "", Path: "/dashboard",
-		MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure,
-	})
+	d.clearCookie(w, pendingCookieName, secure)
 	http.Redirect(w, r, "/dashboard/", http.StatusFound)
 }
 
@@ -620,23 +253,9 @@ func (d *Dashboard) logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	secure := d.isHTTPS()
-	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookieName, Value: "", Path: "/dashboard",
-		MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name: pendingCookieName, Value: "", Path: "/dashboard",
-		MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure,
-	})
+	d.clearCookie(w, sessionCookieName, secure)
+	d.clearCookie(w, pendingCookieName, secure)
 	http.Redirect(w, r, "/dashboard/login", http.StatusFound)
-}
-
-// isHTTPS reports whether dashboard traffic is expected to be encrypted
-// (dashboard.base_url is https), which decides the Secure flag on cookies. The
-// configured origin is authoritative: it is what the OAuth callback is bound
-// to, and it is not influenced by client-controlled request headers.
-func (d *Dashboard) isHTTPS() bool {
-	return strings.HasPrefix(strings.ToLower(d.cfg.BaseURL), "https://")
 }
 
 // requireAuth gates a handler on a valid session cookie.
@@ -660,15 +279,23 @@ func (d *Dashboard) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// session decodes and validates the session cookie (returns the payload).
+// effectiveSessionTTL returns the maximum permitted lifetime for a session
+// authorised via the given mechanism ("user" or "org").
+func (d *Dashboard) effectiveSessionTTL(via string) time.Duration {
+	ttl := d.config().SessionTTL.Duration
+	if via == "org" && ttl > orgSessionMaxTTL {
+		return orgSessionMaxTTL
+	}
+	return ttl
+}
+
+// session decodes and validates the session cookie.
 //
 // Fail-closed checks, in order: sealed-integrity, identity fields present,
-// not expired, issued no longer ago than dashboard.session_ttl (so shortening
-// the TTL takes effect and a forged far-future exp stays bounded), not on the
-// logout denylist, and still authorised by the mechanism that admitted it:
-// user-authorised sessions are re-checked against allowed_users on every
-// request; org-authorised sessions require allowed_orgs to be configured and
-// are bounded by orgSessionMaxTTL (membership itself is checked at login).
+// not expired, issued no longer ago than min(session_ttl, orgSessionMaxTTL)
+// for org sessions or session_ttl for user sessions, not on the logout
+// denylist, and still authorised by the exact allow-list entry that admitted
+// it (allowed_users for "user"; allowed_orgs containing sess.Org for "org").
 func (d *Dashboard) session(r *http.Request) (sessionPayload, error) {
 	pc, err := r.Cookie(sessionCookieName)
 	if err != nil {
@@ -681,45 +308,53 @@ func (d *Dashboard) session(r *http.Request) (sessionPayload, error) {
 	if sess.Login == "" || sess.JTI == "" || (sess.Via != "user" && sess.Via != "org") {
 		return sess, errors.New("session cookie is missing identity or authorization source")
 	}
-	now := time.Now().Unix()
-	if now >= sess.EXP {
+	now := d.now()
+	if now.Unix() >= sess.EXP {
 		return sess, errors.New("session expired")
 	}
 	issued := time.Unix(sess.IAT, 0)
-	if issued.After(time.Now().Add(sessionClockSkew)) {
+	if issued.After(now.Add(sessionClockSkew)) {
 		return sess, errors.New("session issued in the future")
 	}
-	if time.Since(issued) > d.cfg.SessionTTL.Duration {
-		return sess, errors.New("session older than dashboard.session_ttl")
+	maxTTL := d.effectiveSessionTTL(sess.Via)
+	if now.Sub(issued) > maxTTL {
+		return sess, errors.New("session older than permitted TTL")
 	}
 	if d.revoked.has(sess.JTI) {
 		return sess, errors.New("session revoked")
 	}
+	cfg := d.config()
 	switch sess.Via {
 	case "user":
-		allowed := false
-		for _, u := range d.cfg.AllowedUsers {
-			if strings.EqualFold(u, sess.Login) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+		if !containsFold(cfg.AllowedUsers, sess.Login) {
 			return sess, errors.New("session login no longer in dashboard.allowed_users")
 		}
 	case "org":
-		if len(d.cfg.AllowedOrgs) == 0 {
-			return sess, errors.New("session was authorized by organization but no allowed_orgs are configured")
+		if sess.Org == "" || !containsFold(cfg.AllowedOrgs, sess.Org) {
+			return sess, errors.New("session authorizing organization no longer in dashboard.allowed_orgs")
 		}
 	}
 	return sess, nil
 }
 
-// deny renders a minimal error page (and deletes the pending cookie).
+// deny clears the pending auth cookie and renders a minimal error page.
 func (d *Dashboard) deny(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	d.clearCookie(w, pendingCookieName, d.isHTTPS())
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)
 	fmt.Fprintf(w, "marv dashboard: %s\n", msg)
+}
+
+func (d *Dashboard) clearCookie(w http.ResponseWriter, name string, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/dashboard",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+	})
 }
 
 type ctxKey struct{}
@@ -735,19 +370,19 @@ func randomToken(n int) (string, error) {
 	return fmt.Sprintf("%x", b), nil
 }
 
-// newJTI returns a unique identifier for one issued session.
-func newJTI() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return ""
-	}
-	return fmt.Sprintf("%x", b)
-}
-
 // pkceChallenge derives an S256 code_challenge from a PKCE verifier.
 func pkceChallenge(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func containsFold(list []string, target string) bool {
+	for _, item := range list {
+		if strings.EqualFold(item, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func truncate(s string, n int) string {

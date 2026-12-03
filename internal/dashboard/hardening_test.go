@@ -65,7 +65,7 @@ func TestDashboardUserSessionStillRevokedByUserListWhenOrgsConfigured(t *testing
 		t.Fatalf("expected 200 before the allow-list edit, got %d", st)
 	}
 
-	fx.dash.cfg.AllowedUsers = []string{"someone-else"}
+	fx.dash.setConfig(func(c *config.DashboardConfig) { c.AllowedUsers = []string{"someone-else"} })
 	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after removing alice from allowed_users, got %d", st)
 	}
@@ -85,7 +85,7 @@ func TestDashboardOrgSessionRefusedWhenNoOrgsConfigured(t *testing.T) {
 	if session == "" {
 		t.Fatalf("expected a session cookie for an org member")
 	}
-	fx.dash.cfg.AllowedOrgs = nil
+	fx.dash.setConfig(func(c *config.DashboardConfig) { c.AllowedOrgs = nil })
 	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
 		t.Fatalf("expected 401 once no allowed_orgs are configured, got %d", st)
 	}
