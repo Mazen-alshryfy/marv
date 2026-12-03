@@ -1,0 +1,110 @@
+# Reusable: gofmt check + vet + race test suite + reference-config validation.
+#
+# Commands are NOT defined here. `scripts/check.sh` is the single
+# definition of how this project is built and tested; this workflow is a
+# caller. A command written in both places is a command that will drift.
+#
+# Toolchain: the Dockerfile's builder image, golang:1.27-bookworm -- so tests
+# and the shipped binary share a toolchain, and because -race needs a C
+# compiler, which the bare runner does not carry. Same reasoning as the CI
+# this replaces (PR #4); it is restated here because the job moved.
+name: "[util] Build & test"
+
+on:
+  workflow_call:
+    inputs:
+      artifact-retention-days:
+        type: number
+        required: false
+        default: 7
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build & test
+    # Literal, not a workflow input: Renovate's github-actions manager extracts
+    # runners from jobs.<id>.runs-on only, and never reads workflow_call input
+    # defaults, so a label hidden in a default would silently never be bumped.
+    runs-on: shire
+    # Digest-pinned like everything else the suite runs (the tag would be the
+    # one floating input here); Renovate's docker manager bumps it. Keep in
+    # lockstep with the Dockerfile's builder FROM -- that is the "tests and
+    # the shipped binary share a toolchain" property.
+    container:
+      image: golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No actions/cache here, deliberately: marv's whole module graph is a
+      # few tens of MB, downloaded in seconds, and a restore-keys cache ladder
+      # has not been proven against ARC's container-mode HOME layout on this
+      # repo. Measure before you cache -- revisit if go.sum grows enough for
+      # the download to show up in job time. (Layer pulls, the other cold cost,
+      # go through the scale set's registry mirror already -- see docs/CI.md.)
+
+      # Split from test rather than folded in: gofmt reports a whitespace nit
+      # with its own diff, and `go vet` covers analyzers `go test`'s built-in
+      # vet subset skips. Each is a task of the one script, so a pre-push
+      # `scripts/check.sh` runs the identical commands.
+      - name: Check formatting
+        run: scripts/check.sh fmt
+
+      - name: Vet
+        run: scripts/check.sh vet
+
+      # The `test` task carries the zero-tests guard: a suite that discovers
+      # nothing exits non-zero instead of green. Race-detected data races
+      # also fail here; there is no separate -race job because there is only
+      # one platform.
+      - name: Test (race)
+        id: test
+        run: scripts/check.sh test
+
+      # Loads the reference config the way the container entrypoint would:
+      # if a config edit makes the reference
+      # config unloadable, this is red before the image that ships it builds.
+      - name: Validate reference config
+        run: scripts/check.sh config
+
+      # A cheap results table: the per-package result lines
+      # from the race log, so a reviewer sees WHICH packages ran without
+      # opening the log artifact. Never fails the job on a reporting hiccup.
+      # `shell: bash` is not cosmetic: inside a container job the ARC runner's
+      # default shell resolves to `sh -e` (dash), which dies on `set -o
+      # pipefail` -- learned live on PR #15, where this step's first line was
+      # `set: Illegal option -o pipefail`. Any multi-line run block in a
+      # containerised workflow needs the explicit shell; single commands like
+      # `scripts/check.sh vet` are shell-agnostic.
+      # `always()`, gated on != 'skipped' rather than == 'success': on a RED
+      # run -- when the FAIL lines and the race log are the whole point --
+      # a success-only gate skips both the summary and the artifact.
+      - name: Summarise test results
+        if: always() && steps.test.conclusion != 'skipped'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -s artifacts/test/go-test.log ]; then
+            {
+              echo "### Test results"
+              echo
+              echo '```'
+              grep -E '^(ok|FAIL|\?)' artifacts/test/go-test.log || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload test log
+        if: always() && steps.test.conclusion != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/test/go-test.log
+          retention-days: ${{ inputs.artifact-retention-days }}
+          if-no-files-found: warn

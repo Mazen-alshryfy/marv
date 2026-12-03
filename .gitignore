@@ -32,3 +32,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Build/package outputs of scripts/ (test logs, packaged charts)
+artifacts/
