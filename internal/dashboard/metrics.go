@@ -108,7 +108,9 @@ func extractMetrics(tel *telemetry.Collector) *metricsIndex {
 				}
 				mm := ensureUpstream(provider, model)
 				mm.Requests += int64(m.GetCounter().GetValue())
-				if code, err := strconv.Atoi(status); err == nil && code >= 400 {
+				// status="0" records transport/dial/TTFT-timeout failures before
+				// an HTTP status code was received; count them alongside 4xx/5xx.
+				if code, err := strconv.Atoi(status); err == nil && (code == 0 || code >= 400) {
 					mm.Errors += int64(m.GetCounter().GetValue())
 				}
 			}
@@ -171,6 +173,13 @@ func labelValues(m *dto.Metric, names ...string) (string, string, string) {
 	return get(0), get(1), get(2)
 }
 
+// msFromSeconds converts an interpolated quantile to milliseconds, rounding
+// rather than truncating so a 0.75ms result does not become "0 ms" and a
+// 999.6ms result does not become "999 ms".
+func msFromSeconds(seconds float64) int64 {
+	return int64(math.Round(seconds * 1000))
+}
+
 // histogramQuantile estimates the q-quantile (0..1) of a Prometheus histogram
 // by linear interpolation between bucket upper bounds.
 //
@@ -180,13 +189,6 @@ func labelValues(m *dto.Metric, names ...string) (string, string, string) {
 // finite upper bound, i.e. a lower bound on the true quantile rather than an
 // estimate. Returning 0/"no data" there is what made latency columns go blank
 // for precisely the slowest models.
-// msFromSeconds converts an interpolated quantile to milliseconds, rounding
-// rather than truncating so a 0.75ms result does not become "0 ms" and a
-// 999.6ms result does not become "999 ms".
-func msFromSeconds(seconds float64) int64 {
-	return int64(math.Round(seconds * 1000))
-}
-
 func histogramQuantile(h *dto.Histogram, q float64) (value float64, ok bool, lowerBound bool) {
 	total := float64(h.GetSampleCount())
 	if total == 0 {

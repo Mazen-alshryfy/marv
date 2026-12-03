@@ -17,20 +17,23 @@ import (
 // The router snapshot config is the EFFECTIVE config (base config + any live
 // control-plane overrides), which is exactly what requests route against.
 func (d *Dashboard) buildState() *StateView {
-	snap := d.router.Snapshot()
-	cfg := snap.Cfg
-
-	version := snap.Version
-	activeSessions := 0
-	if d.router.Sessions() != nil {
-		activeSessions = d.router.Sessions().Len()
-	}
-	var overrideInfo []OverrideInfo
-	overridden := make(map[string]bool)
+	// Query control.State() BEFORE router.Snapshot() so any expired TTL
+	// overrides purged by State() are already reflected in snap.Cfg, and reuse
+	// State()'s breakers and drains instead of querying Breaker() twice.
+	var (
+		version        uint64
+		activeSessions int
+		breakers       []router.BreakerStatus
+		drains         []router.DrainEntry
+		overrideInfo   = make([]OverrideInfo, 0)
+		overridden     = make(map[string]bool)
+	)
 	if d.control != nil {
 		st := d.control.State()
 		version = st.Version
 		activeSessions = st.ActiveSessions
+		breakers = st.Breakers
+		drains = st.Drains
 		for _, o := range st.Overrides {
 			overridden[o.VirtualModel+"#"+o.ClassName] = true
 			overrideInfo = append(overrideInfo, OverrideInfo{
@@ -38,9 +41,26 @@ func (d *Dashboard) buildState() *StateView {
 				ClassName:    o.ClassName,
 				Target:       o.Target,
 				UpdatedAt:    o.UpdatedAt,
-				ExpiresAt:    o.ExpiresAt,
+				ExpiresAt:    timePtr(o.ExpiresAt),
 			})
 		}
+		sort.Slice(overrideInfo, func(i, j int) bool {
+			if overrideInfo[i].VirtualModel != overrideInfo[j].VirtualModel {
+				return overrideInfo[i].VirtualModel < overrideInfo[j].VirtualModel
+			}
+			return overrideInfo[i].ClassName < overrideInfo[j].ClassName
+		})
+	}
+
+	snap := d.router.Snapshot()
+	cfg := snap.Cfg
+	if d.control == nil {
+		version = snap.Version
+		if d.router.Sessions() != nil {
+			activeSessions = d.router.Sessions().Len()
+		}
+		breakers = d.router.Breaker().Snapshot()
+		drains = d.router.Breaker().ListDrains()
 	}
 
 	referenced := make(map[string]struct{})
@@ -48,27 +68,26 @@ func (d *Dashboard) buildState() *StateView {
 		referenced[ref.String()] = struct{}{}
 	}
 
-	breakers := d.router.Breaker().Snapshot()
 	breakersOpen := 0
 	for _, b := range breakers {
 		if b.State == router.BreakerOpen {
 			breakersOpen++
 		}
 	}
-	drains := d.router.Breaker().ListDrains()
 
 	metricsIdx := extractMetrics(d.telemetry)
-
 	pidx := buildProviderIndex(cfg, d.catalog)
 	providers := buildProviders(cfg, pidx)
-	models := buildModels(cfg, d.catalog, referenced, metricsIdx, pidx)
-	virtualModels := buildVirtualModels(cfg, d.catalog, overridden)
+	virtualModels, vmLocalCapable := buildVirtualModels(snap, overridden)
+	models := buildModels(cfg, d.catalog, referenced, metricsIdx, pidx, vmLocalCapable)
 
 	// Capability gaps: real models with unknown (nil) capability attributes.
-	var gaps []ModelCapabilityGap
+	gaps := make([]ModelCapabilityGap, 0)
 	provTypeByID := make(map[string]string, len(cfg.Providers))
 	for id, p := range cfg.Providers {
-		provTypeByID[id] = p.Type
+		if p != nil {
+			provTypeByID[id] = p.Type
+		}
 	}
 	for i := range models {
 		m := &models[i]
@@ -88,9 +107,15 @@ func (d *Dashboard) buildState() *StateView {
 	// exposes: a provider outage is reported once on the provider row, not
 	// duplicated onto every discovered model behind it (which for a gateway
 	// provider means hundreds of rows of noise per incident).
-	health := HealthView{}
+	health := HealthView{
+		Providers: make([]ProviderHealthView, 0),
+		Models:    make([]ModelHealthView, 0),
+		Breakers:  make([]BreakerInfo, 0, len(breakers)),
+		Drains:    make([]DrainInfo, 0, len(drains)),
+		Overrides: overrideInfo,
+	}
 	for _, p := range providers {
-		if p.Status != string(catalog.StatusHealthy) {
+		if statusIsFailing(p.Status) {
 			health.Providers = append(health.Providers, ProviderHealthView{
 				ID: p.ID, Status: p.Status, StatusReason: p.StatusReason, LastChecked: p.LastChecked,
 			})
@@ -105,24 +130,21 @@ func (d *Dashboard) buildState() *StateView {
 			ID: m.ID, Status: m.Status, StatusReason: m.StatusReason, LastChecked: m.LastChecked,
 		})
 	}
-	breakerInfos := make([]BreakerInfo, 0, len(breakers))
 	for _, b := range breakers {
-		breakerInfos = append(breakerInfos, BreakerInfo{
+		health.Breakers = append(health.Breakers, BreakerInfo{
 			Scope: b.Scope, State: string(b.State), Reason: b.Reason,
 			InFlight: b.InFlight, ConsecutiveErrors: b.ConsecutiveErrors,
-			SlowTTFTStreak: b.SlowTTFTStreak, OpenUntil: b.OpenUntil,
+			SlowTTFTStreak: b.SlowTTFTStreak, OpenUntil: timePtr(b.OpenUntil),
 		})
 	}
-	drainInfos := make([]DrainInfo, 0, len(drains))
 	for _, dr := range drains {
-		drainInfos = append(drainInfos, DrainInfo{
-			Target: dr.Target, Reason: dr.Reason, CreatedAt: dr.CreatedAt, ExpiresAt: dr.ExpiresAt,
+		health.Drains = append(health.Drains, DrainInfo{
+			Target: dr.Target, Reason: dr.Reason, CreatedAt: dr.CreatedAt, ExpiresAt: timePtr(dr.ExpiresAt),
 		})
 	}
 	sort.Slice(health.Models, func(i, j int) bool { return health.Models[i].ID < health.Models[j].ID })
-	health.Breakers = breakerInfos
-	health.Drains = drainInfos
-	health.Overrides = overrideInfo
+	sort.Slice(health.Breakers, func(i, j int) bool { return health.Breakers[i].Scope < health.Breakers[j].Scope })
+	sort.Slice(health.Drains, func(i, j int) bool { return health.Drains[i].Target < health.Drains[j].Target })
 
 	ov := Overview{
 		Version:          version,
@@ -142,7 +164,7 @@ func (d *Dashboard) buildState() *StateView {
 	}
 
 	return &StateView{
-		GeneratedAt:    time.Now().UTC(),
+		GeneratedAt:    d.now().UTC(),
 		Overview:       ov,
 		Routing:        buildRoutingView(cfg),
 		Providers:      providers,
@@ -154,9 +176,9 @@ func (d *Dashboard) buildState() *StateView {
 }
 
 // statusIsFailing reports whether a status counts as failing/degraded. It
-// deliberately excludes StatusUnknown: a model that has not been probed yet
-// (e.g. before the first discovery sweep) is not an incident, and counting it
-// here would light up the "Failing models" card on every fresh start.
+// deliberately excludes StatusUnknown: a provider or model that has not been
+// probed yet (e.g. before the first discovery sweep) is not an incident, and
+// counting it here would light up the health cards on every fresh start.
 func statusIsFailing(status string) bool {
 	switch status {
 	case string(catalog.StatusUnhealthy), string(catalog.StatusRateLimited), string(catalog.StatusAmbiguous):
@@ -180,6 +202,7 @@ type providerIndex struct {
 	hasSlots     bool
 	slots        catalog.SlotStats
 	aliases      []compiledAlias
+	aliasNames   map[string]struct{}
 	passthrough  []*glob.Pattern
 }
 
@@ -194,7 +217,10 @@ func buildProviderIndex(cfg *config.Config, cat *catalog.Catalog) map[string]*pr
 		if p == nil {
 			continue
 		}
-		pi := &providerIndex{local: p.Local}
+		pi := &providerIndex{
+			local:      p.Local,
+			aliasNames: make(map[string]struct{}, len(p.Aliases)),
+		}
 		if status, reason, checked, ok := cat.ProviderHealth(id); ok {
 			pi.hasHealth, pi.status, pi.statusReason, pi.lastChecked = true, string(status), reason, checked
 		}
@@ -205,6 +231,7 @@ func buildProviderIndex(cfg *config.Config, cat *catalog.Catalog) map[string]*pr
 			pi.hasSlots, pi.slots = true, slots
 		}
 		for _, a := range p.Aliases {
+			pi.aliasNames[a.As] = struct{}{}
 			if g, err := glob.Compile(a.Match); err == nil {
 				pi.aliases = append(pi.aliases, compiledAlias{match: g, rule: a})
 			}
@@ -250,10 +277,7 @@ func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []Provid
 			if pi.hasHealth {
 				view.Status = pi.status
 				view.StatusReason = pi.statusReason
-				if !pi.lastChecked.IsZero() {
-					t := pi.lastChecked
-					view.LastChecked = &t
-				}
+				view.LastChecked = timePtr(pi.lastChecked)
 			}
 			if pi.hasDiscovery {
 				view.DiscoveredCount = len(pi.discovered)
@@ -267,11 +291,10 @@ func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []Provid
 	return out
 }
 
-// sanitizeURLForView strips userinfo and query from a provider URL before it
-// goes into the state document. Config validation permits userinfo in
-// base_url, and the dashboard promises that no secret is ever surfaced: the
-// raw value must not reach every allow-listed dashboard user for the lifetime
-// of their cookie.
+// sanitizeURLForView strips userinfo, query, and fragment from a provider URL
+// before it goes into the state document. Config validation permits userinfo
+// in base_url, and the dashboard promises that no secret is ever surfaced: the
+// raw value must not reach allow-listed dashboard users.
 func sanitizeURLForView(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -289,9 +312,17 @@ func sanitizeURLForView(raw string) string {
 	return parsed.String()
 }
 
-// buildModels assembles every real model entry plus "hidden" discovered models
-// that are not surfaced downstream and not referenced by routing config.
-func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string]struct{}, metricsIdx *metricsIndex, pidx map[string]*providerIndex) []ModelView {
+// buildModels assembles every real and virtual model entry plus "hidden"
+// discovered models that are not surfaced downstream and not referenced by
+// routing config.
+func buildModels(
+	cfg *config.Config,
+	cat *catalog.Catalog,
+	referenced map[string]struct{},
+	metricsIdx *metricsIndex,
+	pidx map[string]*providerIndex,
+	vmLocalCapable map[string]bool,
+) []ModelView {
 	entries := cat.ListAll()
 	byID := make(map[string]*ModelView, len(entries))
 
@@ -299,36 +330,32 @@ func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string
 		if e.Virtual {
 			continue
 		}
-		mv := modelViewFromEntry(e, referenced)
-		if pi := pidx[e.Provider]; pi != nil {
+		pi := pidx[e.Provider]
+		mv := modelViewFromEntry(e, referenced, pi)
+		if pi != nil {
 			if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
 				mv.MissingAttrs = missingCapabilities(p.Type, e.Capabilities)
 			}
 			modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
-			mv.Passthrough = passthroughMatches(pi.passthrough, e.UpstreamID) ||
-				passthroughMatches(pi.passthrough, modelPart)
+			if mv.Aliased {
+				mv.Passthrough = passthroughMatches(pi.passthrough, modelPart)
+			} else {
+				mv.Passthrough = passthroughMatches(pi.passthrough, e.UpstreamID)
+			}
 		}
 		mv.Metrics = metricsIdx.forModel(e.Provider, e.UpstreamID, e.ID)
 		byID[e.ID] = &mv
 	}
 
-	// Virtual models (catalog registers them as exposed entries; note their
-	// UpstreamID is empty, so the model name is the ID's model part).
+	// Virtual models (catalog registers them as exposed entries; their
+	// LocalCapable flag is pre-computed once via router.Snapshot).
 	for _, e := range entries {
 		if !e.Virtual {
 			continue
 		}
-		mv := modelViewFromEntry(e, nil)
+		mv := modelViewFromEntry(e, nil, nil)
 		mv.Aliased = false
-		modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
-		vp, ok := cfg.VirtualProviders[e.Provider]
-		if !ok || vp == nil {
-			byID[e.ID] = &mv
-			continue
-		}
-		if model, ok := vp.Models[modelPart]; ok && model != nil {
-			mv.LocalCapable = virtualModelLocalCapable(e.ID, model, cfg, map[string]bool{})
-		}
+		mv.LocalCapable = vmLocalCapable[e.ID]
 		byID[e.ID] = &mv
 	}
 
@@ -358,26 +385,28 @@ func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string
 				status, reason, checked = catalog.HealthStatus(pi.status), pi.statusReason, pi.lastChecked
 			}
 			mv := ModelView{
-				ID:         canonical,
-				Provider:   pid,
-				UpstreamID: uid,
-				Local:      pi.local,
-				Exposed:    false,
-				Visible:    false,
-				Status:     string(status),
+				ID:          canonical,
+				Provider:    pid,
+				UpstreamID:  uid,
+				Local:       pi.local,
+				Exposed:     false,
+				Visible:     false,
+				Status:      string(status),
+				LastChecked: timePtr(checked),
 			}
 			if alias, isAliased := aliasFor(pi.aliases, uid); isAliased {
 				mv.Aliased = true
 				mv.StatusReason = fmt.Sprintf("absorbed by alias %q (addressed via the alias name)", alias)
-			} else if reason != "" {
-				mv.StatusReason = reason
+				// Do not attach duplicate upstream metrics onto an absorbed raw
+				// row: the visible alias row already carries them.
 			} else {
-				mv.StatusReason = "discovered upstream; not exposed downstream, not aliased, not referenced by routing"
+				if reason != "" {
+					mv.StatusReason = reason
+				} else {
+					mv.StatusReason = "discovered upstream; not exposed downstream, not aliased, not referenced by routing"
+				}
+				mv.Metrics = metricsIdx.forModel(pid, uid, canonical)
 			}
-			if !checked.IsZero() {
-				mv.LastChecked = &checked
-			}
-			mv.Metrics = metricsIdx.forModel(pid, uid, canonical)
 			out = append(out, mv)
 		}
 	}
@@ -386,12 +415,21 @@ func buildModels(cfg *config.Config, cat *catalog.Catalog, referenced map[string
 	return out
 }
 
-func modelViewFromEntry(e *catalog.ModelEntry, referenced map[string]struct{}) ModelView {
+func modelViewFromEntry(e *catalog.ModelEntry, referenced map[string]struct{}, pi *providerIndex) ModelView {
 	_, isReferenced := referenced[e.ID]
 	modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
-	// An alias entry is registered under the alias name while UpstreamID is the
-	// raw upstream model; direct entries always have modelPart == UpstreamID.
-	aliased := modelPart != e.UpstreamID
+	aliased := false
+	if !e.Virtual {
+		if pi != nil {
+			// Check configured alias names rather than modelPart != UpstreamID:
+			// a 0-hit failing alias has UpstreamID == a.As, and must remain
+			// classified as aliased+visible so operators see it when broken.
+			_, aliased = pi.aliasNames[modelPart]
+		}
+		if !aliased {
+			aliased = modelPart != e.UpstreamID
+		}
+	}
 	exposed := e.Exposed
 	return ModelView{
 		ID:           e.ID,
@@ -406,11 +444,11 @@ func modelViewFromEntry(e *catalog.ModelEntry, referenced map[string]struct{}) M
 		Status:       string(e.Status),
 		StatusReason: e.StatusReason,
 		Capabilities: e.Capabilities,
-		LastChecked:  lastCheckedPtr(e.LastChecked),
+		LastChecked:  timePtr(e.LastChecked),
 	}
 }
 
-func lastCheckedPtr(t time.Time) *time.Time {
+func timePtr(t time.Time) *time.Time {
 	if t.IsZero() {
 		return nil
 	}
@@ -419,6 +457,7 @@ func lastCheckedPtr(t time.Time) *time.Time {
 
 func buildRoutingView(cfg *config.Config) RoutingView {
 	rv := RoutingView{
+		Rules:             make([]RuleView, 0, len(cfg.Routing.Rules)),
 		CatchAll:          cfg.Routing.CatchAll,
 		MaxNestingDepth:   cfg.Server.MaxNestingDepth,
 		ResponseModelMode: cfg.Server.ResponseModelMode,
@@ -428,6 +467,7 @@ func buildRoutingView(cfg *config.Config) RoutingView {
 			MaxEntries:       cfg.Sessions.MaxEntries,
 			EscalationPolicy: cfg.Sessions.EscalationPolicy,
 		},
+		VirtualKeys: make([]VirtualKeyView, 0, len(cfg.VirtualKeys)),
 	}
 	for i, rule := range cfg.Routing.Rules {
 		scope := "all"
@@ -462,8 +502,10 @@ func buildRoutingView(cfg *config.Config) RoutingView {
 }
 
 // buildVirtualModels renders the effective routing rules of every virtual model,
-// flagging routes that carry a live control-plane override.
-func buildVirtualModels(cfg *config.Config, cat *catalog.Catalog, overridden map[string]bool) []VirtualModelView {
+// flagging routes that carry a live control-plane override, and computes each
+// model's `:local-only` reachability once via router.Snapshot.
+func buildVirtualModels(snap *router.Snapshot, overridden map[string]bool) ([]VirtualModelView, map[string]bool) {
+	cfg := snap.Cfg
 	type keyed struct {
 		id string
 		vm *config.VirtualModel
@@ -483,22 +525,28 @@ func buildVirtualModels(cfg *config.Config, cat *catalog.Catalog, overridden map
 	sort.Slice(list, func(i, j int) bool { return list[i].id < list[j].id })
 
 	out := make([]VirtualModelView, 0, len(list))
+	localCapable := make(map[string]bool, len(list))
 	for _, k := range list {
+		lc := snap.VirtualModelLocalCapable(k.id)
+		localCapable[k.id] = lc
 		view := VirtualModelView{
 			ID:                k.id,
 			Type:              k.vm.Type,
 			ResponseModelMode: k.vm.ResponseModelMode,
-			LocalCapable:      virtualModelLocalCapable(k.id, k.vm, cfg, map[string]bool{}),
+			LocalCapable:      lc,
+			Summary:           make([]string, 0),
 		}
 		switch k.vm.Type {
 		case "simple":
 			r := routeView(k.vm.Route, overridden[k.id+"#"])
 			view.Route = r
-			view.Summary = renderRouteSummary("route", r)
+			if lines := renderRouteSummary("route", r); lines != nil {
+				view.Summary = lines
+			}
 		case "complex":
 			view.Classifier = routeView(k.vm.Classifier, overridden[k.id+"#classifier"])
 			view.CatchAll = routeView(k.vm.CatchAll, overridden[k.id+"#catch_all"])
-			var lines []string
+			lines := make([]string, 0)
 			if clf := view.Classifier; clf != nil {
 				lines = append(lines, renderRouteSummary("classifier", clf)...)
 			}
@@ -522,7 +570,7 @@ func buildVirtualModels(cfg *config.Config, cat *catalog.Catalog, overridden map
 		}
 		out = append(out, view)
 	}
-	return out
+	return out, localCapable
 }
 
 func routeView(r *config.RouteSpec, overridden bool) *RouteView {
@@ -563,153 +611,6 @@ func renderRouteSummary(label string, r *RouteView) []string {
 	return lines
 }
 
-// virtualModelLocalCapable reports whether a `:local-only` request for this
-// virtual model still has a usable route onto a local: true provider.
-//
-// It mirrors the router's static rules — pruneRouteForLocalOnly (target kept if
-// local, explicit local_fallback promoted, remaining local weighted fallbacks
-// kept) plus virtualModelReachable (a complex model needs a surviving
-// classifier AND a surviving class or catch_all) — but deliberately omits the
-// router's live health / circuit-breaker / capability checks: the badge
-// describes the configured shape and must not flicker with provider health, and
-// evaluating the live path would mean running a classifier call per virtual
-// model per dashboard refresh.
-//
-// It is NOT a claim that requests to this model stay on-prem: without
-// `:local-only` the model routes to its configured primary, which may well be a
-// cloud model. The UI renders it as LOCAL-CAPABLE for exactly that reason.
-func virtualModelLocalCapable(vmID string, vm *config.VirtualModel, cfg *config.Config, visited map[string]bool) bool {
-	if visited[vmID] {
-		return false // cycle along the current path; static validation also rejects these
-	}
-	visited[vmID] = true
-	defer delete(visited, vmID)
-
-	localReal := makeLocalRealPred(cfg)
-	if vm.Type == "complex" {
-		if !routeRetainsLocalTarget(vm.Classifier, localReal, cfg, visited) {
-			return false
-		}
-		if routeRetainsLocalTarget(vm.CatchAll, localReal, cfg, visited) {
-			return true
-		}
-		for _, cls := range vm.Classes {
-			if routeRetainsLocalTarget(cls.Route, localReal, cfg, visited) {
-				return true
-			}
-		}
-		return false
-	}
-	return routeRetainsLocalTarget(vm.Route, localReal, cfg, visited)
-}
-
-// makeLocalRealPred matches router.isTargetLocal: a real target is local when
-// its provider is declared local: true.
-func makeLocalRealPred(cfg *config.Config) func(string) bool {
-	return func(target string) bool {
-		ref, err := config.ParseModelRef(target)
-		if err != nil {
-			return false
-		}
-		p, ok := cfg.Providers[ref.Provider]
-		return ok && p != nil && p.Local
-	}
-}
-
-// routeRetainsLocalTarget reports whether one route keeps at least one local
-// target after :local-only pruning, resolving nested virtual models through the
-// shared visited set so a virtual cycle terminates instead of recursing.
-func routeRetainsLocalTarget(route *config.RouteSpec, localReal func(string) bool, cfg *config.Config, visited map[string]bool) bool {
-	if route == nil {
-		return false
-	}
-	check := func(t string) bool {
-		if t == "" {
-			return false
-		}
-		if localReal(t) {
-			return true
-		}
-		ref, err := config.ParseModelRef(t)
-		if err != nil {
-			return false
-		}
-		vp, isVirtual := cfg.VirtualProviders[ref.Provider]
-		if !isVirtual || vp == nil {
-			return false
-		}
-		model, ok := vp.Models[ref.Model]
-		if !ok || model == nil {
-			return false
-		}
-		return virtualModelLocalCapable(t, model, cfg, visited)
-	}
-	if check(route.Target) {
-		return true
-	}
-	if check(route.LocalFallback) {
-		return true
-	}
-	for _, fb := range route.Fallbacks {
-		if check(fb.Target) {
-			return true
-		}
-	}
-	return false
-}
-
-// missingCapabilities lists the nil (unknown) capability attributes for a model
-// with each attribute classified as auto-discoverable for the provider type or
-// manual-config-only.
-func missingCapabilities(providerType string, caps *config.Capabilities) []AttrGap {
-	discoverable := func(name string) bool {
-		switch providerType {
-		case "llamacpp", "strata":
-			return name == "vision" || name == "context_window" || name == "max_input_tokens"
-		case "vllm":
-			return name == "context_window" || name == "max_input_tokens"
-		default:
-			return false
-		}
-	}
-	// isNil reports whether the boxed capability value is absent.
-	// NOTE: a typed nil (*bool / *int) boxed into any is NOT a nil interface,
-	// so switch on the concrete type instead of comparing to nil.
-	isNil := func(v any) bool {
-		switch x := v.(type) {
-		case nil:
-			return true
-		case *bool:
-			return x == nil
-		case *int:
-			return x == nil
-		default:
-			return false
-		}
-	}
-
-	fields := []struct {
-		name string
-		get  func(*config.Capabilities) any
-	}{
-		{"vision", func(c *config.Capabilities) any { return c.Vision }},
-		{"tools", func(c *config.Capabilities) any { return c.Tools }},
-		{"structured_outputs", func(c *config.Capabilities) any { return c.StructuredOutputs }},
-		{"reasoning", func(c *config.Capabilities) any { return c.Reasoning }},
-		{"context_window", func(c *config.Capabilities) any { return c.ContextWindow }},
-		{"max_input_tokens", func(c *config.Capabilities) any { return c.MaxInputTokens }},
-		{"max_output_tokens", func(c *config.Capabilities) any { return c.MaxOutputTokens }},
-	}
-
-	var out []AttrGap
-	for _, f := range fields {
-		if isNil(f.get(caps)) {
-			out = append(out, AttrGap{Name: f.name, Discoverable: discoverable(f.name)})
-		}
-	}
-	return out
-}
-
 func passthroughMatches(compiled []*glob.Pattern, value string) bool {
 	for _, g := range compiled {
 		if g.Match(value) {
@@ -742,7 +643,7 @@ func countProvidersHealthy(p []ProviderView) int {
 func countModelsHealthy(m []ModelView) int {
 	n := 0
 	for _, v := range m {
-		if v.Status == string(catalog.StatusHealthy) {
+		if v.Visible && v.Status == string(catalog.StatusHealthy) {
 			n++
 		}
 	}

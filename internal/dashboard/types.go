@@ -32,8 +32,8 @@ type Overview struct {
 	ProvidersTotal   int    `json:"providers_total"`
 	ProvidersHealthy int    `json:"providers_healthy"`
 	ModelsTotal      int    `json:"models_total"`
-	ModelsHealthy    int    `json:"models_healthy"`
-	ModelsFailing    int    `json:"models_failing"`
+	ModelsHealthy    int    `json:"models_healthy"` // visible models currently healthy
+	ModelsFailing    int    `json:"models_failing"` // visible models currently failing/degraded
 	VisibleModels    int    `json:"visible_models"`
 	HiddenModels     int    `json:"hidden_models"`
 	BreakersOpen     int    `json:"breakers_open"`
@@ -193,28 +193,28 @@ type ModelHealthView struct {
 }
 
 type BreakerInfo struct {
-	Scope             string    `json:"scope"`
-	State             string    `json:"state"`
-	Reason            string    `json:"reason,omitempty"`
-	InFlight          int       `json:"in_flight"`
-	ConsecutiveErrors int       `json:"consecutive_errors"`
-	SlowTTFTStreak    int       `json:"slow_ttft_streak"`
-	OpenUntil         time.Time `json:"open_until,omitempty"`
+	Scope             string     `json:"scope"`
+	State             string     `json:"state"`
+	Reason            string     `json:"reason,omitempty"`
+	InFlight          int        `json:"in_flight"`
+	ConsecutiveErrors int        `json:"consecutive_errors"`
+	SlowTTFTStreak    int        `json:"slow_ttft_streak"`
+	OpenUntil         *time.Time `json:"open_until,omitempty"`
 }
 
 type DrainInfo struct {
-	Target    string    `json:"target"`
-	Reason    string    `json:"reason,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Target    string     `json:"target"`
+	Reason    string     `json:"reason,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 type OverrideInfo struct {
-	VirtualModel string    `json:"virtual_model"`
-	ClassName    string    `json:"class_name,omitempty"`
-	Target       string    `json:"target,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+	VirtualModel string     `json:"virtual_model"`
+	ClassName    string     `json:"class_name,omitempty"`
+	Target       string     `json:"target,omitempty"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 }
 
 // ModelCapabilityGap lists every unknown attribute for one model with its

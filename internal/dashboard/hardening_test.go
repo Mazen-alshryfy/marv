@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
 	dto "github.com/prometheus/client_model/go"
 )
@@ -387,7 +388,7 @@ func TestDashboardUIEscapesUpstreamStrings(t *testing.T) {
 // "failing model" per discovered model behind it.
 func TestDashboardProviderOutageDoesNotFloodHealthView(t *testing.T) {
 	var failing atomic.Bool
-	models := `{"data":[{"id":"phantom-a"},{"id":"phantom-b"},{"id":"phantom-c"},{"id":"phantom-d"}]}`
+	models := `{"data":[{"id":"phantom-a"},{"id":"phantom-b"},{"id":"phantom-c"},{"id":"phantom-d"},{"id":"aliased-shadow"}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
 			http.NotFound(w, r)
@@ -433,12 +434,17 @@ func TestDashboardProviderOutageDoesNotFloodHealthView(t *testing.T) {
 		t.Fatalf("expected exactly the provider itself in health.providers, got %+v", after.Health.Providers)
 	}
 	for _, m := range after.Health.Models {
-		if strings.HasPrefix(m.ID, "hiddenprov/") {
+		if strings.HasPrefix(m.ID, "hiddenprov/phantom-") || m.ID == "hiddenprov/aliased-shadow" {
 			t.Fatalf("hidden discovered model %q must not be reported as a failing model", m.ID)
 		}
 	}
-	if after.Overview.ModelsFailing != 0 {
-		t.Fatalf("a provider outage must not mark never-routed models failing, got %d", after.Overview.ModelsFailing)
+	// Only hiddenprov's configured alias (hiddenprov/shadow) may be reported
+	// failing — never the 4 hidden discovered models behind it.
+	if len(after.Health.Models) != 1 || after.Health.Models[0].ID != "hiddenprov/shadow" {
+		t.Fatalf("expected only the configured alias hiddenprov/shadow failing, got %+v", after.Health.Models)
+	}
+	if after.Overview.ModelsFailing != 1 {
+		t.Fatalf("a provider outage must not mark hidden never-routed models failing, got %d", after.Overview.ModelsFailing)
 	}
 	hiddenAfter := 0
 	for _, m := range after.Models {
@@ -538,44 +544,45 @@ func TestDashboardVirtualModelLocalCapableSemantics(t *testing.T) {
 
 	// A cloud-primary route whose only local option is a fallback IS
 	// local-capable: that is why the UI must not render it as LOCAL.
-	cloudWithLocalFallback := &config.VirtualModel{
-		Type: "simple",
-		Route: &config.RouteSpec{
-			Target:        "anthropic/claude-opus-5-5",
-			LocalFallback: "llamacpp[yoshi]/qwen3.8-flash",
+	snap := &router.Snapshot{
+		Cfg: fx.cfg,
+		VirtualModels: map[string]*config.VirtualModel{
+			"virtual/cloud-with-local": {
+				Type: "simple",
+				Route: &config.RouteSpec{
+					Target:        "anthropic/claude-opus-5-5",
+					LocalFallback: "llamacpp[yoshi]/qwen3.8-flash",
+				},
+			},
+			// A complex model whose classifier has no local option is not
+			// local-capable even when its catch_all is local (mirrors the
+			// router's :local-only pruning, which refuses the model outright).
+			"virtual/no-local-clf": {
+				Type:       "complex",
+				Classifier: &config.RouteSpec{Target: "openai/gpt-5-nano"},
+				CatchAll:   &config.RouteSpec{Target: "llamacpp[yoshi]/qwen3.8-flash"},
+			},
 		},
 	}
-	if !virtualModelLocalCapable("virtual/cloud-with-local", cloudWithLocalFallback, fx.cfg, map[string]bool{}) {
+	if !snap.VirtualModelLocalCapable("virtual/cloud-with-local") {
 		t.Fatalf("expected local-capable for a route with a local_fallback")
 	}
-
-	// A complex model whose classifier has no local option is not
-	// local-capable even when its catch_all is local (mirrors the router's
-	// :local-only pruning, which refuses the model outright).
-	cloudClassifier := &config.VirtualModel{
-		Type:       "complex",
-		Classifier: &config.RouteSpec{Target: "openai/gpt-5-nano"},
-		CatchAll:   &config.RouteSpec{Target: "llamacpp[yoshi]/qwen3.8-flash"},
-	}
-	if virtualModelLocalCapable("virtual/no-local-clf", cloudClassifier, fx.cfg, map[string]bool{}) {
+	if snap.VirtualModelLocalCapable("virtual/no-local-clf") {
 		t.Fatalf("a complex model with a cloud-only classifier must not be local-capable")
 	}
 
 	// A virtual cycle must terminate: the visited set is threaded through the
 	// traversal rather than reset per call.
-	cyclic := &config.Config{
-		Providers: fx.cfg.Providers,
-		VirtualProviders: map[string]*config.VirtualProvider{
-			"cyc": {Models: map[string]*config.VirtualModel{
-				"a": {Type: "simple", Route: &config.RouteSpec{Target: "cyc/b"}},
-				"b": {Type: "simple", Route: &config.RouteSpec{Target: "cyc/a"}},
-			}},
+	cyclicSnap := &router.Snapshot{
+		Cfg: fx.cfg,
+		VirtualModels: map[string]*config.VirtualModel{
+			"cyc/a": {Type: "simple", Route: &config.RouteSpec{Target: "cyc/b"}},
+			"cyc/b": {Type: "simple", Route: &config.RouteSpec{Target: "cyc/a"}},
 		},
 	}
 	done := make(chan bool, 1)
 	go func() {
-		vm := cyclic.VirtualProviders["cyc"].Models["a"]
-		done <- virtualModelLocalCapable("cyc/a", vm, cyclic, map[string]bool{})
+		done <- cyclicSnap.VirtualModelLocalCapable("cyc/a")
 	}()
 	select {
 	case got := <-done:
@@ -583,7 +590,7 @@ func TestDashboardVirtualModelLocalCapableSemantics(t *testing.T) {
 			t.Fatalf("a pure cycle of virtual models has no local target")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("virtualModelLocalCapable did not terminate on a virtual cycle")
+		t.Fatalf("VirtualModelLocalCapable did not terminate on a virtual cycle")
 	}
 }
 
