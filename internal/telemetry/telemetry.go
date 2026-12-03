@@ -238,7 +238,7 @@ func (c *Collector) RingBuffer() *RingBuffer {
 }
 
 var (
-	base64DataURLRe      = regexp.MustCompile(`data:[^;,\s"]+;base64,[A-Za-z0-9+/=]{64,}`)
+	base64DataURLRe       = regexp.MustCompile(`data:[^;,\s"]+;base64,[A-Za-z0-9+/=]{64,}`)
 	anthropicBase64DataRe = regexp.MustCompile(`("data"\s*:\s*")([A-Za-z0-9+/=]{64,})(")`)
 )
 

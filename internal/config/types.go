@@ -12,17 +12,17 @@ import (
 
 // Config is the root marv configuration loaded from YAML at startup.
 type Config struct {
-	Version           int                        `yaml:"version"`
-	Server            ServerConfig               `yaml:"server"`
-	Telemetry         TelemetryConfig            `yaml:"telemetry"`
-	ControlPlane      ControlPlaneConfig         `yaml:"control_plane"`
-	Sessions          SessionsConfig             `yaml:"sessions"`
-	CircuitBreakers   CircuitBreakersConfig      `yaml:"circuit_breakers"`
-	Providers         map[string]*ProviderConfig `yaml:"providers"`
-	VirtualKeys       map[string]*VirtualKey     `yaml:"virtual_keys"`
-	Routing           RoutingConfig              `yaml:"routing"`
+	Version           int                         `yaml:"version"`
+	Server            ServerConfig                `yaml:"server"`
+	Telemetry         TelemetryConfig             `yaml:"telemetry"`
+	ControlPlane      ControlPlaneConfig          `yaml:"control_plane"`
+	Sessions          SessionsConfig              `yaml:"sessions"`
+	CircuitBreakers   CircuitBreakersConfig       `yaml:"circuit_breakers"`
+	Providers         map[string]*ProviderConfig  `yaml:"providers"`
+	VirtualKeys       map[string]*VirtualKey      `yaml:"virtual_keys"`
+	Routing           RoutingConfig               `yaml:"routing"`
 	VirtualProviders  map[string]*VirtualProvider `yaml:"virtual_providers"`
-	HasPlaceholderEnv bool                       `yaml:"-"`
+	HasPlaceholderEnv bool                        `yaml:"-"`
 }
 
 type ServerConfig struct {
