@@ -578,3 +578,106 @@ virtual_providers:
 		t.Fatalf("expected fresh celWarned map after SwapConfig")
 	}
 }
+
+func TestSnapshotVirtualModelLocalCapable(t *testing.T) {
+	var nilSnap *Snapshot
+	if nilSnap.VirtualModelLocalCapable("virtual/a") {
+		t.Fatalf("nil snapshot must return false")
+	}
+
+	providers := map[string]*config.ProviderConfig{
+		"local": {Type: "llamacpp", Dialect: "openai", Local: true, BaseURL: "http://127.0.0.1:8081"},
+		"cloud": {Type: "openai", Dialect: "openai", Local: false, BaseURL: "https://api.openai.com"},
+	}
+
+	makeSnap := func(maxDepth int, vms map[string]*config.VirtualModel) *Snapshot {
+		return &Snapshot{
+			Cfg: &config.Config{
+				Server:    config.ServerConfig{MaxNestingDepth: maxDepth},
+				Providers: providers,
+			},
+			VirtualModels: vms,
+		}
+	}
+
+	snap := makeSnap(2, map[string]*config.VirtualModel{
+		"v/local-primary": {
+			Type:  "simple",
+			Route: &config.RouteSpec{Target: "local/m1"},
+		},
+		"v/cloud-with-local-fb": {
+			Type:  "simple",
+			Route: &config.RouteSpec{Target: "cloud/m1", LocalFallback: "local/m1"},
+		},
+		"v/cloud-only": {
+			Type:  "simple",
+			Route: &config.RouteSpec{Target: "cloud/m1"},
+		},
+		"v/cx-local": {
+			Type:       "complex",
+			Classifier: &config.RouteSpec{Target: "cloud/clf", LocalFallback: "local/clf"},
+			CatchAll:   &config.RouteSpec{Target: "cloud/ca"},
+			Classes: []config.ClassConfig{
+				{Name: "a", Route: &config.RouteSpec{Target: "local/a"}},
+			},
+		},
+		"v/cx-cloud-clf": {
+			Type:       "complex",
+			Classifier: &config.RouteSpec{Target: "cloud/clf"},
+			CatchAll:   &config.RouteSpec{Target: "local/ca"},
+		},
+		"v/cx-no-local-body": {
+			Type:       "complex",
+			Classifier: &config.RouteSpec{Target: "local/clf"},
+			CatchAll:   &config.RouteSpec{Target: "cloud/ca"},
+			Classes: []config.ClassConfig{
+				{Name: "a", Route: &config.RouteSpec{Target: "cloud/a"}},
+			},
+		},
+		// Depth chain: depth 0 (root) -> depth 1 (mid) -> depth 2 (leaf) -> depth 3 (deep-leaf)
+		"v/leaf": {
+			Type:       "complex",
+			Classifier: &config.RouteSpec{Target: "local/clf"},
+			CatchAll:   &config.RouteSpec{Target: "local/ca"},
+		},
+		"v/mid": {
+			Type:       "complex",
+			Classifier: &config.RouteSpec{Target: "local/clf"},
+			CatchAll:   &config.RouteSpec{Target: "v/leaf"},
+		},
+		"v/root-ok": {
+			Type:       "complex",
+			Classifier: &config.RouteSpec{Target: "local/clf"},
+			CatchAll:   &config.RouteSpec{Target: "v/mid"},
+		},
+		"v/too-deep": {
+			Type:       "complex",
+			Classifier: &config.RouteSpec{Target: "local/clf"},
+			CatchAll:   &config.RouteSpec{Target: "v/root-ok"},
+		},
+		// Cycle must terminate and return false.
+		"v/cyc-a": {Type: "simple", Route: &config.RouteSpec{Target: "v/cyc-b"}},
+		"v/cyc-b": {Type: "simple", Route: &config.RouteSpec{Target: "v/cyc-a"}},
+	})
+
+	cases := []struct {
+		id   string
+		want bool
+	}{
+		{"v/unknown", false},
+		{"v/local-primary", true},
+		{"v/cloud-with-local-fb", true},
+		{"v/cloud-only", false},
+		{"v/cx-local", true},
+		{"v/cx-cloud-clf", false},
+		{"v/cx-no-local-body", false},
+		{"v/root-ok", true},   // root(0) -> mid(1) -> leaf(2) <= MaxNestingDepth(2)
+		{"v/too-deep", false}, // too-deep(0) -> root(1) -> mid(2) -> leaf(3) > MaxNestingDepth(2)
+		{"v/cyc-a", false},
+	}
+	for _, tc := range cases {
+		if got := snap.VirtualModelLocalCapable(tc.id); got != tc.want {
+			t.Errorf("VirtualModelLocalCapable(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}
