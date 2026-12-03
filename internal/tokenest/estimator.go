@@ -1,8 +1,11 @@
 package tokenest
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
 	"strings"
 
 	"github.com/infinigence/tokenestimate"
@@ -11,7 +14,12 @@ import (
 
 const (
 	defaultImageTokenBudget = 1200
-	maxClassifierExcerptLen = 4000 // chars sent to small classifier models
+	maxClassifierExcerptLen = 4000 // runes sent to small classifier models
+)
+
+var (
+	dataURIBase64Re   = regexp.MustCompile(`data:[^;,\s"]+?;base64,[A-Za-z0-9+/=]+`)
+	jsonBase64FieldRe = regexp.MustCompile(`"data"\s*:\s*"[A-Za-z0-9+/=]{128,}"`)
 )
 
 // Inspection holds lightweight request metadata extracted prior to routing.
@@ -44,32 +52,48 @@ func (e *Estimator) EstimateText(text string) int {
 }
 
 // InspectBody parses minimal structural metadata from an OpenAI or Anthropic JSON request body.
+// Inspection is intentionally tolerant on optional fields (e.g. float max_tokens like 4096.0)
+// so valid upstream payloads are never rejected prematurely by marv.
 func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
-	var raw struct {
-		Model               string            `json:"model"`
-		Stream              bool              `json:"stream"`
-		MaxTokens           int               `json:"max_tokens"`
-		MaxCompletionTokens int               `json:"max_completion_tokens"`
-		System              json.RawMessage   `json:"system"`
-		Messages            []json.RawMessage `json:"messages"`
-		Tools               []json.RawMessage `json:"tools"`
-		ResponseFormat      json.RawMessage   `json:"response_format"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
 		return Inspection{}, fmt.Errorf("parse request json: %w", err)
+	}
+	if top == nil {
+		return Inspection{}, fmt.Errorf("parse request json: expected JSON object")
 	}
 
 	var ins Inspection
-	ins.Model = raw.Model
-	ins.Stream = raw.Stream
-	if raw.MaxCompletionTokens > 0 {
-		ins.Capabilities.RequestedMaxOutput = raw.MaxCompletionTokens
-	} else if raw.MaxTokens > 0 {
-		ins.Capabilities.RequestedMaxOutput = raw.MaxTokens
+	if rawModel, ok := top["model"]; ok {
+		var m string
+		if json.Unmarshal(rawModel, &m) == nil {
+			ins.Model = m
+		}
 	}
-	ins.Capabilities.HasTools = len(raw.Tools) > 0
-	if len(raw.ResponseFormat) > 0 && string(raw.ResponseFormat) != "null" {
-		if strings.Contains(string(raw.ResponseFormat), "json_schema") {
+	if rawStream, ok := top["stream"]; ok {
+		var s bool
+		if json.Unmarshal(rawStream, &s) == nil {
+			ins.Stream = s
+		}
+	}
+	if maxComp := parseTolerantInt(top["max_completion_tokens"]); maxComp > 0 {
+		ins.Capabilities.RequestedMaxOutput = maxComp
+	} else if maxTok := parseTolerantInt(top["max_tokens"]); maxTok > 0 {
+		ins.Capabilities.RequestedMaxOutput = maxTok
+	}
+
+	var tools []json.RawMessage
+	if rawTools, ok := top["tools"]; ok && isNonNullJSON(rawTools) {
+		_ = json.Unmarshal(rawTools, &tools)
+	}
+	var functions []json.RawMessage
+	if rawFuncs, ok := top["functions"]; ok && isNonNullJSON(rawFuncs) {
+		_ = json.Unmarshal(rawFuncs, &functions)
+	}
+	ins.Capabilities.HasTools = len(tools) > 0 || len(functions) > 0
+
+	if rf, ok := top["response_format"]; ok && isNonNullJSON(rf) {
+		if strings.Contains(string(rf), "json_schema") {
 			ins.Capabilities.HasStructuredOutput = true
 		}
 	}
@@ -78,68 +102,173 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	estTokens := 0
 	var userTurns []string
 
-	if len(raw.System) > 0 && string(raw.System) != "null" {
-		estTokens += e.EstimateText(string(raw.System))
+	if rawSystem, ok := top["system"]; ok && isNonNullJSON(rawSystem) {
+		estTokens += e.estimateRawWithoutBase64(rawSystem)
 	}
-	for _, t := range raw.Tools {
-		estTokens += e.EstimateText(string(t))
+	for _, t := range tools {
+		estTokens += e.estimateRawWithoutBase64(t)
+	}
+	for _, f := range functions {
+		estTokens += e.estimateRawWithoutBase64(f)
 	}
 
-	for _, msgRaw := range raw.Messages {
-		var msg struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		}
-		if err := json.Unmarshal(msgRaw, &msg); err != nil {
-			estTokens += e.EstimateText(string(msgRaw))
+	var messages []json.RawMessage
+	if rawMsgs, ok := top["messages"]; ok && isNonNullJSON(rawMsgs) {
+		_ = json.Unmarshal(rawMsgs, &messages)
+	}
+
+	for _, msgRaw := range messages {
+		var msgMap map[string]json.RawMessage
+		if err := json.Unmarshal(msgRaw, &msgMap); err != nil {
+			estTokens += e.estimateRawWithoutBase64(msgRaw)
 			continue
 		}
 		// Small per-message framing overhead.
 		estTokens += 4
 
-		var strContent string
-		if err := json.Unmarshal(msg.Content, &strContent); err == nil {
-			estTokens += e.EstimateText(strContent)
-			if msg.Role == "user" && strContent != "" {
-				userTurns = append(userTurns, strContent)
-			}
-			continue
+		var role string
+		if rawRole, ok := msgMap["role"]; ok {
+			_ = json.Unmarshal(rawRole, &role)
 		}
-		// Array of content blocks (OpenAI multimodal or Anthropic blocks).
-		var blocks []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+
+		// Inspect content (string or array of blocks).
+		if rawContent, ok := msgMap["content"]; ok && isNonNullJSON(rawContent) {
+			toks, imgs, turnText := e.inspectContent(rawContent, role == "user")
+			estTokens += toks
+			imageCount += imgs
+			if turnText != "" {
+				userTurns = append(userTurns, turnText)
+			}
 		}
-		if err := json.Unmarshal(msg.Content, &blocks); err == nil {
-			var turnBuf strings.Builder
-			for _, b := range blocks {
-				switch b.Type {
-				case "image_url", "image", "input_image":
-					imageCount++
-					ins.Capabilities.HasImages = true
-				default:
-					if b.Text != "" {
-						estTokens += e.EstimateText(b.Text)
-						if msg.Role == "user" {
-							if turnBuf.Len() > 0 {
-								turnBuf.WriteByte('\n')
-							}
-							turnBuf.WriteString(b.Text)
-						}
-					}
-				}
+
+		// Inspect all other non-content message fields (OpenAI tool_calls, function_call,
+		// reasoning_content, name, tool_call_id, etc.) conservatively so agentic payloads
+		// are never undercounted.
+		for k, v := range msgMap {
+			if k == "role" || k == "content" || !isNonNullJSON(v) {
+				continue
 			}
-			if turnBuf.Len() > 0 {
-				userTurns = append(userTurns, turnBuf.String())
-			}
-		} else {
-			estTokens += e.EstimateText(string(msg.Content))
+			estTokens += e.estimateRawWithoutBase64(v)
 		}
 	}
 
+	if imageCount > 0 {
+		ins.Capabilities.HasImages = true
+	}
 	ins.Capabilities.EstimatedInputTokens = estTokens + imageCount*defaultImageTokenBudget
-	ins.ClassifierExcerpt = buildClassifierExcerpt(userTurns, imageCount, len(raw.Tools), ins.Capabilities.EstimatedInputTokens)
+	ins.ClassifierExcerpt = buildClassifierExcerpt(userTurns, imageCount, len(tools)+len(functions), ins.Capabilities.EstimatedInputTokens)
 	return ins, nil
+}
+
+// inspectContent recursively inspects an OpenAI/Anthropic message content payload
+// (string or array of content blocks, including nested tool_result content arrays).
+func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (tokens int, images int, userText string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, 0, ""
+	}
+	var strContent string
+	if err := json.Unmarshal(trimmed, &strContent); err == nil {
+		if collectUserText {
+			return e.EstimateText(strContent), 0, strContent
+		}
+		return e.EstimateText(strContent), 0, ""
+	}
+
+	var blocks []json.RawMessage
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return e.estimateRawWithoutBase64(trimmed), 0, ""
+	}
+
+	var turnBuf strings.Builder
+	for _, blockRaw := range blocks {
+		var hdr struct {
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
+			Content  json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(blockRaw, &hdr); err != nil {
+			tokens += e.estimateRawWithoutBase64(blockRaw)
+			continue
+		}
+		switch hdr.Type {
+		case "image_url", "image", "input_image":
+			images++
+		case "text", "input_text":
+			if hdr.Text != "" {
+				tokens += e.EstimateText(hdr.Text)
+				if collectUserText {
+					if turnBuf.Len() > 0 {
+						turnBuf.WriteByte('\n')
+					}
+					turnBuf.WriteString(hdr.Text)
+				}
+			} else {
+				tokens += e.estimateRawWithoutBase64(blockRaw)
+			}
+		case "thinking":
+			if hdr.Thinking != "" {
+				tokens += e.EstimateText(hdr.Thinking)
+			} else {
+				tokens += e.estimateRawWithoutBase64(blockRaw)
+			}
+		case "tool_use":
+			// Estimate function name + JSON input arguments.
+			tokens += e.EstimateText(hdr.Name) + e.estimateRawWithoutBase64(hdr.Input) + 4
+		case "tool_result":
+			// tool_result.content can be a string or a nested array of content blocks
+			// (which may contain text AND nested image screenshots).
+			if isNonNullJSON(hdr.Content) {
+				subToks, subImgs, _ := e.inspectContent(hdr.Content, false)
+				tokens += subToks + 4
+				images += subImgs
+			} else {
+				tokens += e.estimateRawWithoutBase64(blockRaw)
+			}
+		default:
+			// Conservative fallback for unknown/document/other block types:
+			// estimate over raw JSON minus any embedded base64 payloads.
+			tokens += e.estimateRawWithoutBase64(blockRaw)
+		}
+	}
+	return tokens, images, turnBuf.String()
+}
+
+func (e *Estimator) estimateRawWithoutBase64(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	s := string(raw)
+	if strings.Contains(s, ";base64,") {
+		s = dataURIBase64Re.ReplaceAllString(s, "data:stripped;base64,")
+	}
+	if strings.Contains(s, `"data"`) {
+		s = jsonBase64FieldRe.ReplaceAllString(s, `"data":""`)
+	}
+	return e.EstimateText(s)
+}
+
+func parseTolerantInt(raw json.RawMessage) int {
+	if !isNonNullJSON(raw) {
+		return 0
+	}
+	var i int
+	if err := json.Unmarshal(raw, &i); err == nil {
+		return i
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f <= math.MaxInt32 {
+		return int(f)
+	}
+	return 0
+}
+
+func isNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func buildClassifierExcerpt(userTurns []string, imageCount, toolCount, estTokens int) string {
@@ -162,11 +291,17 @@ func buildClassifierExcerpt(userTurns []string, imageCount, toolCount, estTokens
 	return b.String()
 }
 
-func truncateMiddle(s string, maxChars int) string {
-	if len(s) <= maxChars {
+// truncateMiddle truncates s on valid UTF-8 rune boundaries so multibyte
+// sequences are never split mid-character.
+func truncateMiddle(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
 		return s
 	}
-	head := maxChars * 2 / 3
-	tail := maxChars - head
-	return s[:head] + "\n...[truncated]...\n" + s[len(s)-tail:]
+	head := maxRunes * 2 / 3
+	tail := maxRunes - head
+	return string(runes[:head]) + "\n...[truncated]...\n" + string(runes[len(runes)-tail:])
 }

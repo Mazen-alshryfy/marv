@@ -1,8 +1,10 @@
 package tokenest
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestInspectBodyMultimodalAndTools(t *testing.T) {
@@ -37,8 +39,72 @@ func TestInspectBodyMultimodalAndTools(t *testing.T) {
 	if ins.Capabilities.RequestedMaxOutput != 1024 {
 		t.Fatalf("expected max_output=1024, got %d", ins.Capabilities.RequestedMaxOutput)
 	}
-	// Excerpt must NOT contain raw base64 image data, and MUST carry metadata marker.
 	if strings.Contains(ins.ClassifierExcerpt, "AAAA") || !strings.Contains(ins.ClassifierExcerpt, "images=1") {
 		t.Fatalf("unexpected classifier excerpt: %q", ins.ClassifierExcerpt)
+	}
+}
+
+func TestInspectBodyAgenticToolTrafficAndNestedImages(t *testing.T) {
+	est := New()
+	bigPayload := strings.Repeat("func handleRequest(ctx context.Context) error { return nil }\n", 8000)
+
+	// 1. Anthropic tool_use + tool_result (including nested screenshot image in tool_result).
+	anthropicBody := []byte(fmt.Sprintf(`{
+		"model": "anthropic/claude-opus-5-5",
+		"max_tokens": 4096.0,
+		"messages": [
+			{"role": "assistant", "content": [
+				{"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {"path": "main.go", "note": %q}}
+			]},
+			{"role": "user", "content": [
+				{"type": "tool_result", "tool_use_id": "tu_1", "content": [
+					{"type": "text", "text": %q},
+					{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "%s"}}
+				]}
+			]}
+		]
+	}`, bigPayload[:10000], bigPayload, strings.Repeat("A", 5000)))
+
+	ins, err := est.InspectBody(anthropicBody)
+	if err != nil {
+		t.Fatalf("InspectBody Anthropic float max_tokens + tool_result: %v", err)
+	}
+	if ins.Capabilities.RequestedMaxOutput != 4096 {
+		t.Fatalf("expected tolerant float max_tokens=4096, got %d", ins.Capabilities.RequestedMaxOutput)
+	}
+	if !ins.Capabilities.HasImages {
+		t.Fatalf("expected nested image inside tool_result to set HasImages=true")
+	}
+	if ins.Capabilities.EstimatedInputTokens < 50000 {
+		t.Fatalf("expected large Anthropic tool_use/tool_result payload to estimate >50k tokens, got %d", ins.Capabilities.EstimatedInputTokens)
+	}
+
+	// 2. OpenAI assistant tool_calls with content: null.
+	openAIBody := []byte(fmt.Sprintf(`{
+		"model": "virtual/coder",
+		"messages": [
+			{"role": "assistant", "content": null, "tool_calls": [
+				{"id": "call_1", "type": "function", "function": {"name": "write_file", "arguments": %q}}
+			]}
+		]
+	}`, bigPayload))
+
+	ins2, err := est.InspectBody(openAIBody)
+	if err != nil {
+		t.Fatalf("InspectBody OpenAI tool_calls: %v", err)
+	}
+	if ins2.Capabilities.EstimatedInputTokens < 50000 {
+		t.Fatalf("expected large OpenAI tool_calls payload to estimate >50k tokens, got %d", ins2.Capabilities.EstimatedInputTokens)
+	}
+}
+
+func TestTruncateMiddlePreservesUTF8(t *testing.T) {
+	multi := strings.Repeat("日本語🚀", 200)
+	got := truncateMiddle(multi, 50)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncateMiddle produced invalid UTF-8: %q", got)
+	}
+	if !strings.Contains(got, "...[truncated]...") {
+		t.Fatalf("expected truncation marker, got %q", got)
 	}
 }
