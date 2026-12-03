@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -619,13 +618,18 @@ func TestDashboardQuantileOverflowIsLowerBound(t *testing.T) {
 
 	// A genuine sub-millisecond result must survive: the old `q > 0` guard
 	// discarded real values, and int64 truncation then rendered them as 0.
+	// Reaching this through extractMetrics keeps the millisecond conversion in
+	// the assertion (a 0.75ms interpolated p50 must report 1ms, not 0ms).
 	fast := &dto.Histogram{SampleCount: u64(1), Bucket: buckets([]float64{0.0015}, []uint64{1})}
 	v, ok, lower = histogramQuantile(fast, 0.5)
 	if !ok || lower || v <= 0 {
 		t.Fatalf("expected the sub-millisecond quantile preserved, got v=%v ok=%v lower=%v", v, ok, lower)
 	}
-	if ms := int64(math.Round(v * 1000)); ms != 1 {
-		t.Fatalf("expected 0.75ms to round to 1ms (truncation reported 0), got %d", ms)
+	if ms := msFromSeconds(v); ms != 1 {
+		t.Fatalf("expected 0.75ms to round to 1ms (truncation reported 0ms), got %dms", ms)
+	}
+	if ms := msFromSeconds(0.9996); ms != 1000 {
+		t.Fatalf("expected 999.6ms to round to 1000ms, got %dms", ms)
 	}
 
 	if _, ok, _ := histogramQuantile(&dto.Histogram{SampleCount: u64(0)}, 0.5); ok {

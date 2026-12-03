@@ -93,7 +93,7 @@ func extractMetrics(tel *telemetry.Collector) *metricsIndex {
 	// as a lower bound so the UI can render "> 10 s" rather than dropping the
 	// column exactly when a model gets slow.
 	setQuantile := func(dst **int64, overflow *bool, seconds float64, lowerBound bool) {
-		ms := int64(math.Round(seconds * 1000))
+		ms := msFromSeconds(seconds)
 		*dst = &ms
 		*overflow = lowerBound
 	}
@@ -180,6 +180,13 @@ func labelValues(m *dto.Metric, names ...string) (string, string, string) {
 // finite upper bound, i.e. a lower bound on the true quantile rather than an
 // estimate. Returning 0/"no data" there is what made latency columns go blank
 // for precisely the slowest models.
+// msFromSeconds converts an interpolated quantile to milliseconds, rounding
+// rather than truncating so a 0.75ms result does not become "0 ms" and a
+// 999.6ms result does not become "999 ms".
+func msFromSeconds(seconds float64) int64 {
+	return int64(math.Round(seconds * 1000))
+}
+
 func histogramQuantile(h *dto.Histogram, q float64) (value float64, ok bool, lowerBound bool) {
 	total := float64(h.GetSampleCount())
 	if total == 0 {
