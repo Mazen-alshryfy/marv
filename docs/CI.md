@@ -1,7 +1,6 @@
 # CI — the workflow suite
 
-Modelled on `mwpastore/bejazzler`'s suite (which is the working reference for
-everything homelab-runner-based), adapted for Go. Agentic workflows are not
+The workflow suite for marv on the homelab runners. Agentic workflows are not
 part of this suite (deferred).
 
 ## Shape
@@ -77,7 +76,7 @@ bypass-merging only the bottom PR of a stack, never the whole stack at once
   **as file paths** via buildx `driver-opts` (`cacert`/`cert`/`key`) — the
   key never enters `GITHUB_ENV`, and cert-manager rotations apply to the
   next build with no workflow involvement. The builder's store *is* the
-  cache — no `cache-from/to` (measured upstream: GHA layer cache costs more
+  cache — no `cache-from/to` (measured: a GHA layer cache costs more
   than it saves on shire).
 - Attestations: `attest: auto` gates on repo visibility, mirroring
   `actions/attest-build-provenance`'s own check (private repo + no GHE Cloud
@@ -102,8 +101,8 @@ bypass-merging only the bottom PR of a stack, never the whole stack at once
 - **Package creation:** a GHCR package that CI creates with its
   `GITHUB_TOKEN` push is linked to the repository and gets Actions access
   automatically — let the first CI push create both packages. A `403` on a
-  *pre-existing* package (created earlier by a hand push under a PAT — how
-  the equivalent chart package came to be on bejazzler) means one click: the
+  *pre-existing* package (created earlier by a hand push under a PAT, the
+  usual way one comes to exist during bring-up) means one click: the
   package's *Manage Actions access* → add this repo → Write. The chart job
   prints these steps into its summary when that failure happens.
 
@@ -124,8 +123,7 @@ affordances guarded by the `preflight` job:
 
 ## Pins
 
-Actions are pinned to full commit SHAs with `# vX.Y.Z` comments — same pins
-as bejazzler. Container images (`golang:1.27-bookworm`, distroless
+Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
 `nonroot`) are digest-pinned in both the workflows and the Dockerfile —
 Renovate's `docker` manager bumps them. Tools (`just` 1.58.0, `helm` 4.2.4)
 are version+sha256 pinned with a matching-version guard; refresh commands are
@@ -140,13 +138,13 @@ stdlib — rationale in the recipe, verification via the Go module checksum
 database. No arm64 pins exist — adding them is a deliberate change, not an
 accident.
 
-## Deliberate differences from bejazzler
+## Deliberately left out
 
 - **No actions/cache**: marv's module graph is tens of MB; measure before
   caching (and container-mode HOME layout on ARC wants a proven setup first).
 - **No `_images.yaml` matrix** (single image, see above).
-- **No agentic-sandbox cache pre-warming** — that exists to feed
-  bejazzler's agent sandboxes; marv has no agentic workflows yet.
+- **No agentic-sandbox cache pre-warming** — marv has no agentic workflows
+  yet.
 - **No migration-bundle or integration-service plumbing** (no DB in v1).
 
 ## Future work

@@ -47,8 +47,7 @@ fmt-check:
 # Run the full test suite with the race detector (needs a C compiler, see
 # header). Output is kept in artifacts/ for the CI summary.
 #
-# The grep at the end is a zero-tests guard, ported from bejazzler's
-# `--zero-tests-policy strict`. `go test ./...` exits 0 when nothing runs --
+# The grep at the end is a zero-tests guard. `go test ./...` exits 0 when nothing runs --
 # every package reporting `[no test files]` is a green build that tested
 # nothing, which reads as coverage and is not. Requiring at least one `ok` /
 # `FAIL` result line makes a silently-empty suite red.
@@ -202,7 +201,7 @@ publish-chart version=("0.0.0-" + `git show -s --format=%ct HEAD` + ".g" + `git 
     #!/usr/bin/env bash
     set -euo pipefail
     # The version names a commit, so the tree being packaged must BE that
-    # commit. Two ways that goes wrong, both seen in practice upstream:
+    # commit. Two ways that goes wrong, both seen in practice:
     # publishing from a branch names a commit CI never built images for, and
     # publishing from a dirty tree stamps content the named commit does not
     # contain. ALLOW_OFFMAIN=1 overrides both, for callers that state why.

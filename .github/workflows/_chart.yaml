@@ -7,7 +7,7 @@
 # *same string* for the same commit -- see the long comment on the
 # `publish-chart` recipe.
 #
-# TWO CHANNELS, one workflow (ported from bejazzler):
+# TWO CHANNELS, one workflow:
 #
 #   continuous (ci.yaml, push to main)  version input EMPTY -> the recipe's
 #                                       default stamp, 0.0.0-<commit-unix-time>.g<short-sha>
@@ -91,7 +91,7 @@ jobs:
       # ------------------------------------------------------------------
       # This is the one checkout in the repository that KEEPS its credentials,
       # and the one that needs full history. Both are forced by the recipe's
-      # own guard rather than by anything here (ported from bejazzler):
+      # own guard rather than by anything here:
       #
       #   * `git fetch -q origin main` runs unconditionally, ahead of the
       #     ALLOW_OFFMAIN branch, under `set -e`. On a private repository a
@@ -241,8 +241,8 @@ jobs:
       # A package that CI creates itself (first push authenticated with
       # GITHUB_TOKEN) is linked to the repository and gets Actions access
       # automatically -- no setup. The 403 case is a package that already
-      # exists because a human pushed to it under a PAT (exactly how
-      # bejazzler's charts/bejazzler came to be during bring-up): such a
+      # exists because a human pushed to it under a PAT (the usual way a
+      # package comes to exist during bring-up): such a
       # package has no Actions access for the repo, and `packages: write`
       # cannot substitute for it. So: let the first CI push create the
       # package, and only if the summary below fires, grant access once.

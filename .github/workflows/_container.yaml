@@ -5,8 +5,8 @@
 # On pull_request the caller passes push: false, so the image is built but
 # nothing is published and no registry credentials are needed.
 #
-# One image means no matrix here and no `_images.yml` beside it: bejazzler
-# hoisted its image list into a job only when a third image made the copies
+# One image means no matrix here and no `_images.yaml` beside it. Hoisting
+# an image list into its own job pays off once several images make the copies
 # in two workflows a maintenance hazard. If marv ever ships a second image,
 # that is the trigger to hoist -- until then a matrix job would cost a runner
 # slot per run to emit a one-element list.
@@ -15,7 +15,7 @@
 # inheriting a platform list. The cluster's buildkitd builder is amd64-only
 # and nothing arm64 is shipped (repo policy, 2026-12).
 #
-# PERMISSIONS ARE SUPPLIED BY THE CALLER, ON PURPOSE (ported from bejazzler).
+# PERMISSIONS ARE SUPPLIED BY THE CALLER, ON PURPOSE.
 # This workflow declares no `permissions:` of its own. Per GitHub's reusable
 # workflow rules, "the GITHUB_TOKEN permissions passed from the caller
 # workflow can be only downgraded (not elevated) by the called workflow" -- so
@@ -173,9 +173,8 @@ jobs:
             org.opencontainers.image.description=${{ inputs.description }}
 
       # No cache-from/cache-to: the cluster builder's own store is the cache
-      # (see "Set up Buildx" above). The GitHub Actions cache it replaced cost
-      # more than it returned on these runners; bejazzler's measurement is in
-      # mwpastore/bejazzler, docs/notes/infra/gha-layer-cache-costs-more-than-it-saves-on-shire.md.
+      # (see "Set up Buildx" above). A GitHub Actions layer cache has been
+      # measured to cost more than it returns on these runners.
       #
       # platform is explicit rather than defaulted so a future arm64 node in
       # the cluster cannot quietly make this a multi-platform build that the
@@ -184,9 +183,8 @@ jobs:
         id: build
         env:
           # The action uploads a build record (.dockerbuild) artifact per
-          # build, kept at the repository default of 90 days; bejazzler
-          # accumulated 843 of them by 2026-09-05. The build summary in the
-          # job log is unaffected.
+          # build, kept at the repository default of 90 days, and they pile
+          # up by the hundred. The build summary in the job log is unaffected.
           DOCKER_BUILD_RECORD_UPLOAD: 'false'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

@@ -76,7 +76,7 @@ jobs:
       - name: Validate reference config
         run: just validate-config
 
-      # Cheap mirror of bejazzler's TRX table: the per-package result lines
+      # A cheap results table: the per-package result lines
       # from the race log, so a reviewer sees WHICH packages ran without
       # opening the log artifact. Never fails the job on a reporting hiccup.
       # `shell: bash` is not cosmetic: inside a container job the ARC runner's

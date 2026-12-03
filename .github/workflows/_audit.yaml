@@ -38,10 +38,8 @@ jobs:
         uses: ./.github/actions/setup-just
 
       # govulncheck exits non-zero when it finds a reachable vulnerability,
-      # so this job can actually go red -- the property that made bejazzler
-      # delay shipping its audit job until the command behind it could fail
-      # (a check that cannot fail is worse than no check, because it reads as
-      # coverage).
+      # so this job can actually go red. That property is the point: a check
+      # that cannot fail is worse than no check, because it reads as coverage.
       - name: Audit dependencies
         id: audit
         run: just audit

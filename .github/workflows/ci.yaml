@@ -2,9 +2,9 @@
 #
 # This file is deliberately thin: it decides *when* things run and *with what
 # inputs*. The actual work lives in the reusable `_*.yaml` workflows so the
-# release pipeline can call exactly the same definitions. Modelled on
-# mwpastore/bejazzler's suite, adapted for Go (module cache small enough to
-# skip actions/cache, no per-image matrix for a single image).
+# release pipeline can call exactly the same definitions. Sized for a small
+# Go module: the module cache is small enough to skip actions/cache, and a
+# single image needs no per-image matrix.
 name: CI
 
 on:
@@ -129,7 +129,7 @@ jobs:
   # the pushed commits belong to, then cancels every not-yet-completed
   # `pull_request` run of this workflow whose head branch, head repository and
   # head SHA all match one of those PRs. The runs API's `pull_requests[]` is
-  # deliberately not consulted -- bejazzler found it empty on #185's own run.
+  # deliberately not consulted -- it has been observed empty on such runs.
   #
   # `push` only, and not the push that deletes the branch: `github.sha` is the
   # zero SHA on a deletion and the commit lookup would 404. No checkout, no
