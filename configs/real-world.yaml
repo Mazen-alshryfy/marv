@@ -7,6 +7,11 @@ providers:
   openrouter:
     type: openrouter
     dialect: openai
+    # OpenRouter documents an Anthropic Messages endpoint at /api/v1/messages, under the same
+    # base URL as its OpenAI API (the default https://openrouter.ai/api), with bearer auth.
+    # Left disabled: it has not been tested against the live endpoint, and its docs do not say
+    # whether non-Anthropic models (all the routes below) work through it. See PR #5.
+    # dialects: [openai, anthropic]
     local: false
     keys:
       - ${env.OPENROUTER_API_KEY}
@@ -41,6 +46,8 @@ providers:
   "strata[yoshi]":
     type: strata
     dialect: openai
+    # Strata serves POST /v1/messages on the same host:port as its OpenAI API (0.2.x docs).
+    dialects: [openai, anthropic]
     local: true
     base_url: http://yoshi.lab.home.arpa:8095
     keys:
@@ -55,6 +62,9 @@ providers:
   "vllm[yoshi]":
     type: vllm
     dialect: openai
+    # vLLM serves POST /v1/messages on the OpenAI server port (v0.11.1 and later; confirmed on
+    # this host at v0.34.0). Its auth middleware accepts only `Authorization: Bearer`.
+    dialects: [openai, anthropic]
     local: true
     base_url: http://yoshi.lab.home.arpa:8000
     keys:
@@ -65,6 +75,8 @@ providers:
   "llamacpp[iapetus]":
     type: llamacpp
     dialect: openai
+    # llama-server serves POST /v1/messages natively (builds from January 2026 onwards).
+    dialects: [openai, anthropic]
     local: true
     base_url: http://iapetus.lab.home.arpa:8095
     # Keyless provider (no keys block)

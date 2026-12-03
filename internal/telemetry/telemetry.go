@@ -31,6 +31,8 @@ type DecisionRecord struct {
 	RouteModel        string        `json:"route_model,omitempty"` // config-bounded identity used for metrics
 	UpstreamProvider  string        `json:"upstream_provider,omitempty"`
 	UpstreamModel     string        `json:"upstream_model,omitempty"`
+	ClientDialect     string        `json:"client_dialect,omitempty"` // wire dialect of the client request
+	UpstreamHost      string        `json:"upstream_host,omitempty"`  // host:port the last attempt was sent to
 	LocalOnly         bool          `json:"local_only"`
 	MatchedRule       string        `json:"matched_rule,omitempty"`
 	UsedTopCatchAll   bool          `json:"used_top_catch_all,omitempty"`
@@ -136,6 +138,7 @@ type Collector struct {
 	clfDur     *prometheus.HistogramVec
 	fbTotal    *prometheus.CounterVec
 	pruneTotal *prometheus.CounterVec
+	dialectNS  *prometheus.CounterVec
 }
 
 func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
@@ -179,7 +182,12 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		Help: "Count of candidate classes pruned before classification.",
 	}, []string{"virtual_model", "reason"})
 
-	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal)
+	dialectNS := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "marv_declared_dialect_unsupported_total",
+		Help: "Upstream 404/405 responses to a request in a non-primary dialect the provider declares natively.",
+	}, []string{"provider", "dialect", "status"})
+
+	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS)
 
 	return &Collector{
 		cfg:        cfg,
@@ -192,7 +200,14 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		clfDur:     clfDur,
 		fbTotal:    fbTotal,
 		pruneTotal: pruneTotal,
+		dialectNS:  dialectNS,
 	}
+}
+
+// RecordDeclaredDialectUnsupported counts an upstream 404/405 answer to a request sent
+// in a dialect the provider declares natively but which is not its primary dialect.
+func (c *Collector) RecordDeclaredDialectUnsupported(provider, dialect string, status int) {
+	c.dialectNS.WithLabelValues(provider, dialect, strconv.Itoa(status)).Inc()
 }
 
 func (c *Collector) MetricsHandler() http.Handler {
@@ -289,6 +304,8 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"route_model", routeModel,
 		"upstream_provider", rec.UpstreamProvider,
 		"upstream_model", rec.UpstreamModel,
+		"client_dialect", rec.ClientDialect,
+		"upstream_host", rec.UpstreamHost,
 		"local_only", rec.LocalOnly,
 		"matched_rule", rec.MatchedRule,
 		"virtual_path", rec.VirtualPath,

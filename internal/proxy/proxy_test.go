@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1319,5 +1320,343 @@ func TestTTFTDeadlineStopReportsWhetherItFired(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("cancel must not run when the deadline is stopped in time")
+	}
+}
+
+func TestNativeMultiDialectProviderPassesThroughWithoutTranslation(t *testing.T) {
+	type seen struct {
+		path, xAPIKey, authz, version, body string
+	}
+	var mu sync.Mutex
+	var got []seen
+	record := func(prefix string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				w.Write([]byte(`{"data":[{"id":"m"}]}`))
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			got = append(got, seen{prefix + r.URL.Path, r.Header.Get("x-api-key"), r.Header.Get("Authorization"), r.Header.Get("anthropic-version"), string(b)})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"model":"m","ok":true}`))
+		}
+	}
+	main := httptest.NewServer(record("main"))
+	defer main.Close()
+	alt := httptest.NewServer(record("alt"))
+	defer alt.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  both:
+    type: llamacpp
+    dialects: [openai, anthropic]
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+  split:
+    type: openai
+    dialects: [openai, anthropic]
+    dialect_base_urls:
+      anthropic: ` + alt.URL + `
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+  single:
+    type: openai
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	defer srv.Close()
+
+	post := func(path, body string) int {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	last := func() seen {
+		mu.Lock()
+		defer mu.Unlock()
+		return got[len(got)-1]
+	}
+
+	// Anthropic request to an openai-primary provider that also serves anthropic natively:
+	// forwarded to /v1/messages byte-for-byte (vendor fields intact) with anthropic-style auth.
+	anthropicBody := `{"model":"both/m","max_tokens":8,"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hi"}]}`
+	if code := post("/v1/messages", anthropicBody); code != http.StatusOK {
+		t.Fatalf("expected 200 for native anthropic passthrough, got %d", code)
+	}
+	s := last()
+	// Both auth styles are sent: openai-primary servers do not all accept x-api-key.
+	if s.path != "main/v1/messages" || s.xAPIKey != "k" || s.authz != "Bearer k" || s.version == "" {
+		t.Fatalf("expected anthropic wire format with both auth headers to main upstream, got %+v", s)
+	}
+	if want := strings.Replace(anthropicBody, `"both/m"`, `"m"`, 1); s.body != want {
+		t.Fatalf("body was not passed through losslessly:\n got %s\nwant %s", s.body, want)
+	}
+
+	// The same provider still serves its primary dialect with bearer auth.
+	if code := post("/v1/chat/completions", `{"model":"both/m","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200 for openai passthrough, got %d", code)
+	}
+	if s = last(); s.path != "main/v1/chat/completions" || s.authz != "Bearer k" || s.xAPIKey != "" {
+		t.Fatalf("expected openai wire format, got %+v", s)
+	}
+
+	// A per-dialect base URL sends only that dialect to the alternate URL.
+	if code := post("/v1/messages", `{"model":"split/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200 via dialect_base_urls, got %d", code)
+	}
+	if s = last(); s.path != "alt/v1/messages" || s.xAPIKey != "k" {
+		t.Fatalf("expected anthropic dialect to use the alternate base URL, got %+v", s)
+	}
+	if code := post("/v1/chat/completions", `{"model":"split/m","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	if s = last(); s.path != "main/v1/chat/completions" {
+		t.Fatalf("expected openai dialect to keep base_url, got %+v", s)
+	}
+
+	// A provider that does not list the dialect is still refused, and nothing is sent upstream.
+	mu.Lock()
+	before := len(got)
+	mu.Unlock()
+	if code := post("/v1/messages", `{"model":"single/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`); code < 400 {
+		t.Fatalf("expected an error for a dialect the provider does not speak, got %d", code)
+	}
+	mu.Lock()
+	after := len(got)
+	mu.Unlock()
+	if after != before {
+		t.Fatalf("request in an unsupported dialect must not reach the upstream")
+	}
+}
+
+func TestNativeMultiDialectURLAuthLocalOnlyAndDiagnostics(t *testing.T) {
+	type seen struct {
+		path, xAPIKey, authz string
+	}
+	var mu sync.Mutex
+	var got []seen
+	record := func(prefix string, status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				if r.URL.Path == "/v1/models" {
+					w.Write([]byte(`{"data":[{"id":"m"}]}`))
+				} else {
+					http.NotFound(w, r)
+				}
+				return
+			}
+			io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			got = append(got, seen{prefix + r.URL.Path, r.Header.Get("x-api-key"), r.Header.Get("Authorization")})
+			mu.Unlock()
+			if status != http.StatusOK {
+				http.Error(w, "404 page not found", status)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"model":"m","ok":true}`))
+		}
+	}
+	main := httptest.NewServer(record("main", http.StatusOK))
+	defer main.Close()
+	alt := httptest.NewServer(record("alt", http.StatusOK))
+	defer alt.Close()
+	missing := httptest.NewServer(record("missing", http.StatusNotFound))
+	defer missing.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  sloppy:
+    type: openai
+    dialects: [openai, anthropic]
+    dialect_base_urls:
+      anthropic: ` + alt.URL + `/anth/v1/
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+  anth:
+    type: anthropic
+    dialects: [anthropic, openai]
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+  beareronly:
+    type: openai
+    dialects: [openai, anthropic]
+    dialect_auth:
+      anthropic: bearer
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+  loc:
+    type: vllm
+    local: true
+    dialects: [openai, anthropic]
+    dialect_base_urls:
+      anthropic: ` + alt.URL + `
+    base_url: ` + main.URL + `
+    passthrough: ["m"]
+  overdeclared:
+    type: openai
+    dialects: [openai, anthropic]
+    base_url: ` + missing.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	tel := telemetry.New(cfg.Telemetry, nil)
+	srv := httptest.NewServer(New(rt, cat, tel).DataHandler())
+	defer srv.Close()
+
+	post := func(path, body string) int {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	last := func() seen {
+		mu.Lock()
+		defer mu.Unlock()
+		return got[len(got)-1]
+	}
+	anthropicReq := func(model string) string {
+		return `{"model":"` + model + `","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`
+	}
+	openaiReq := func(model string) string {
+		return `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`
+	}
+
+	// A per-dialect URL written with a path, a "/v1" suffix and a trailing slash is
+	// normalised like base_url, so the endpoint path is appended exactly once.
+	if code := post("/v1/messages", anthropicReq("sloppy/m")); code != http.StatusOK {
+		t.Fatalf("expected 200 through a normalised dialect URL, got %d", code)
+	}
+	if s := last(); s.path != "alt/anth/v1/messages" {
+		t.Fatalf("expected the dialect URL to be normalised, upstream saw %q", s.path)
+	}
+
+	// An Anthropic-primary provider gets x-api-key only on the Anthropic wire, and a bearer
+	// token only on its OpenAI route.
+	if code := post("/v1/messages", anthropicReq("anth/m")); code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	if s := last(); s.xAPIKey != "k" || s.authz != "" {
+		t.Fatalf("expected x-api-key only for an anthropic-primary provider, got %+v", s)
+	}
+	if code := post("/v1/chat/completions", openaiReq("anth/m")); code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	if s := last(); s.xAPIKey != "" || s.authz != "Bearer k" {
+		t.Fatalf("expected bearer only on the openai route, got %+v", s)
+	}
+
+	// dialect_auth overrides the inferred style.
+	if code := post("/v1/messages", anthropicReq("beareronly/m")); code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	if s := last(); s.xAPIKey != "" || s.authz != "Bearer k" {
+		t.Fatalf("expected dialect_auth: bearer to send only a bearer token, got %+v", s)
+	}
+
+	// A :local-only request in the second dialect is served from the per-dialect URL (same
+	// host, other port), and the decision record says which dialect and host were used.
+	if code := post("/v1/messages", anthropicReq("loc/m:local-only")); code != http.StatusOK {
+		t.Fatalf("expected 200 for local-only on a local multi-dialect provider, got %d", code)
+	}
+	if s := last(); s.path != "alt/v1/messages" {
+		t.Fatalf("expected the local-only request at the dialect URL, upstream saw %q", s.path)
+	}
+	recs := tel.RingBuffer().Recent(1)
+	if len(recs) != 1 {
+		t.Fatalf("expected a decision record")
+	}
+	if rec := recs[0]; !rec.LocalOnly || rec.ClientDialect != "anthropic" || rec.UpstreamHost != strings.TrimPrefix(alt.URL, "http://") {
+		t.Fatalf("decision record should name the dialect and upstream host, got local_only=%v client_dialect=%q upstream_host=%q (want host %q)",
+			rec.LocalOnly, rec.ClientDialect, rec.UpstreamHost, strings.TrimPrefix(alt.URL, "http://"))
+	}
+
+	// A declared second dialect the upstream does not serve is counted (and warned about
+	// once); a 404 on the primary dialect is not, since that is ordinarily an unknown model.
+	unsupported := func() float64 {
+		fams, err := tel.Registry().Gather()
+		if err != nil {
+			t.Fatalf("gather: %v", err)
+		}
+		var total float64
+		for _, f := range fams {
+			if f.GetName() != "marv_declared_dialect_unsupported_total" {
+				continue
+			}
+			for _, m := range f.GetMetric() {
+				labels := map[string]string{}
+				for _, l := range m.GetLabel() {
+					labels[l.GetName()] = l.GetValue()
+				}
+				if labels["provider"] != "overdeclared" || labels["dialect"] != "anthropic" || labels["status"] != "404" {
+					t.Fatalf("unexpected labels %v", labels)
+				}
+				total += m.GetCounter().GetValue()
+			}
+		}
+		return total
+	}
+	if code := post("/v1/chat/completions", openaiReq("overdeclared/m")); code != http.StatusNotFound {
+		t.Fatalf("expected the upstream 404 on the primary dialect, got %d", code)
+	}
+	if n := unsupported(); n != 0 {
+		t.Fatalf("a primary-dialect 404 must not be counted, got %v", n)
+	}
+	for i := 0; i < 2; i++ {
+		if code := post("/v1/messages", anthropicReq("overdeclared/m")); code != http.StatusNotFound {
+			t.Fatalf("expected the upstream 404 to be relayed, got %d", code)
+		}
+	}
+	if n := unsupported(); n != 2 {
+		t.Fatalf("expected 2 declared-dialect-unsupported counts, got %v", n)
 	}
 }

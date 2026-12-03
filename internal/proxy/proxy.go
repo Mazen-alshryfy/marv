@@ -11,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mwpastore/marv/internal/catalog"
@@ -44,6 +47,7 @@ type Server struct {
 	estimator       *tokenest.Estimator
 	telemetry       *telemetry.Collector
 	control         *control.Manager
+	dialectWarned   sync.Map // provider+dialect pairs already warned about
 	streamClient    *http.Client
 	nonStreamClient *http.Client
 	ttftTTL         time.Duration
@@ -55,6 +59,40 @@ type Server struct {
 // SetControlManager attaches the dynamic REST/MCP control plane to the isolated admin listener.
 func (s *Server) SetControlManager(mgr *control.Manager) {
 	s.control = mgr
+}
+
+// upstreamHost returns the host:port of an upstream URL for the decision record.
+func upstreamHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// noteDeclaredDialectUnsupported flags the likely cause when an upstream answers
+// 404/405 to a request in a dialect it is declared to serve natively but which is
+// not its primary one: the `dialects` entry is probably wrong for that server
+// version. It counts every occurrence and warns once per provider and dialect.
+// Primary-dialect 404s are left alone; those are ordinarily an unknown model.
+func (s *Server) noteDeclaredDialectUnsupported(providerID string, p *config.ProviderConfig, dialect, upstreamURL string, status int) {
+	if status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
+		return
+	}
+	if p == nil || p.Dialect == dialect {
+		return
+	}
+	s.telemetry.RecordDeclaredDialectUnsupported(providerID, dialect, status)
+	if _, seen := s.dialectWarned.LoadOrStore(providerID+"\x00"+dialect, struct{}{}); seen {
+		return
+	}
+	slog.Warn("declared_dialect_unsupported",
+		"provider", providerID,
+		"dialect", dialect,
+		"url", upstreamURL,
+		"status", status,
+		"hint", "the provider lists this dialect in `dialects` but the endpoint was not found; check that the server version serves it and that any dialect_base_urls entry is correct (an unknown model can also cause this)",
+	)
 }
 
 func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Server {
@@ -319,6 +357,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		RequestID:        reqID,
 		VirtualKeyID:     auth.VirtualKeyID,
 		RequestedModel:   ins.Model,
+		ClientDialect:    clientDialect,
 		RequestBodyDebug: s.telemetry.SanitizeDebugBody(body, redactDebug, auth.VirtualKey.DebugLogging),
 	}
 	syncDecisionToRecord(&rec, dec)
@@ -385,8 +424,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			return
 		}
 
-		// Phase 1 supports lossless same-dialect passthrough; cross-dialect arrives in Phase 3.
-		if cand.ProviderCfg.Dialect != clientDialect {
+		// Lossless passthrough whenever the provider natively serves the client's dialect
+		// (its primary dialect or any other listed in `dialects`); translation is not yet enabled.
+		if !cand.ProviderCfg.Speaks(clientDialect) {
 			lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) not yet enabled for %s", clientDialect, cand.ProviderCfg.Dialect, cand.CanonicalID)
 			continue
 		}
@@ -441,7 +481,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			rec.Attempts = attempts
 
 			attemptCtx, attemptCancel := s.attemptContext(r.Context(), ins.Stream)
-			upstreamURL := cand.ProviderCfg.BaseURL + endpointPath
+			upstreamURL := cand.ProviderCfg.BaseURLFor(clientDialect) + endpointPath
+			// Record where this attempt is really sent: a provider may serve a second
+			// dialect from a different URL, so the provider ID alone does not say.
+			rec.UpstreamHost = upstreamHost(upstreamURL)
 			upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
 			if err != nil {
 				attemptCancel()
@@ -467,9 +510,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// Inject upstream key (or strip completely for keyless providers).
 			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
 			if upKey != "" {
-				if cand.ProviderCfg.Dialect == "anthropic" {
+				// The header style comes from the provider's dialect_auth entry for the dialect
+				// being spoken, or the inferred default: bearer on the OpenAI wire, x-api-key on
+				// the Anthropic wire, and both when an OpenAI-primary provider serves Anthropic
+				// (such servers commonly accept only bearer auth on every route).
+				style := cand.ProviderCfg.AuthStyleFor(clientDialect)
+				if style == config.AuthStyleXAPIKey || style == config.AuthStyleBoth {
 					upReq.Header.Set("x-api-key", upKey)
-				} else {
+				}
+				if style == config.AuthStyleBearer || style == config.AuthStyleBoth {
 					upReq.Header.Set("Authorization", "Bearer "+upKey)
 				}
 			}
@@ -518,6 +567,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				}
 				break
 			}
+
+			// 404/405 are relayed as-is, so this is the only place a wrongly declared dialect shows up.
+			s.noteDeclaredDialectUnsupported(cand.ProviderID, cand.ProviderCfg, clientDialect, upstreamURL, upResp.StatusCode)
 
 			// Pre-first-byte retryable status check (401/402/408/429/5xx/529).
 			if isRetryableStatus(upResp.StatusCode) {

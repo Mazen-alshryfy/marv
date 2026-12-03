@@ -58,6 +58,53 @@ func Validate(cfg *Config) error {
 		if p.Dialect != "openai" && p.Dialect != "anthropic" {
 			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai' or 'anthropic')", id, p.Dialect))
 		}
+		seenDialects := make(map[string]bool, len(p.Dialects))
+		for _, d := range p.Dialects {
+			if d != "openai" && d != "anthropic" {
+				errs = append(errs, fmt.Errorf("provider %q: unsupported entry %q in dialects (expected 'openai' or 'anthropic')", id, d))
+			}
+			if seenDialects[d] {
+				errs = append(errs, fmt.Errorf("provider %q: duplicate entry %q in dialects", id, d))
+			}
+			seenDialects[d] = true
+		}
+		if len(p.Dialects) == 0 {
+			errs = append(errs, fmt.Errorf("provider %q: dialects must not be empty", id))
+		}
+		if len(p.Dialects) > 0 && p.Dialects[0] != p.Dialect {
+			errs = append(errs, fmt.Errorf("provider %q: dialect %q must be the first entry of dialects %v (the primary dialect is used for discovery and classification)", id, p.Dialect, p.Dialects))
+		}
+		for d, u := range p.DialectBaseURLs {
+			if !seenDialects[d] {
+				errs = append(errs, fmt.Errorf("provider %q: dialect_base_urls has an entry for %q, which is not listed in dialects", id, d))
+			}
+			if d == p.Dialect {
+				// Discovery, health probes and classifier calls use base_url, so an override
+				// here would send primary-dialect inference to a host none of them watch.
+				errs = append(errs, fmt.Errorf("provider %q: dialect_base_urls must not override the primary dialect %q; set base_url instead", id, d))
+			}
+			parsed, err := url.Parse(u)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				errs = append(errs, fmt.Errorf("provider %q: invalid dialect_base_urls[%q] %q (expected http:// or https:// URL)", id, d, u))
+				continue
+			}
+			// A local provider's privacy guarantee rests on base_url being the one vetted host.
+			// Another port on that host is fine; another host needs an explicit opt-out.
+			if p.Local && !p.DialectBaseURLsAllowRemote {
+				if base, berr := url.Parse(p.BaseURL); berr == nil && base.Host != "" &&
+					(parsed.Scheme != base.Scheme || !strings.EqualFold(parsed.Hostname(), base.Hostname())) {
+					errs = append(errs, fmt.Errorf("provider %q: dialect_base_urls[%q] %q must use the same scheme and host as base_url %q because the provider is local (:local-only requests would be sent there); set dialect_base_urls_allow_remote: true to permit it", id, d, u, p.BaseURL))
+				}
+			}
+		}
+		for d, style := range p.DialectAuth {
+			if !seenDialects[d] {
+				errs = append(errs, fmt.Errorf("provider %q: dialect_auth has an entry for %q, which is not listed in dialects", id, d))
+			}
+			if style != AuthStyleBearer && style != AuthStyleXAPIKey && style != AuthStyleBoth {
+				errs = append(errs, fmt.Errorf("provider %q: invalid dialect_auth[%q] %q (expected 'bearer', 'x-api-key' or 'both')", id, d, style))
+			}
+		}
 		if strings.TrimSpace(p.BaseURL) == "" {
 			errs = append(errs, fmt.Errorf("provider %q: base_url is required", id))
 		} else if parsed, err := url.Parse(p.BaseURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {

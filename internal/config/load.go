@@ -169,12 +169,25 @@ func applyDefaults(cfg *Config) {
 		if p == nil {
 			continue
 		}
+		// Canonicalise the dialect declarations so later comparisons are exact: names are
+		// trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
+		for i, d := range p.Dialects {
+			p.Dialects[i] = normalizeDialectName(d)
+		}
+		p.DialectBaseURLs = normalizeDialectMap(p.DialectBaseURLs, NormalizeBaseURL)
+		p.DialectAuth = normalizeDialectMap(p.DialectAuth, normalizeDialectName)
 		if p.Dialect == "" {
-			if p.Type == "anthropic" {
+			switch {
+			case len(p.Dialects) > 0:
+				p.Dialect = p.Dialects[0]
+			case p.Type == "anthropic":
 				p.Dialect = "anthropic"
-			} else {
+			default:
 				p.Dialect = "openai"
 			}
+		}
+		if len(p.Dialects) == 0 {
+			p.Dialects = []string{p.Dialect}
 		}
 		if p.BaseURL == "" {
 			switch p.Type {
@@ -197,6 +210,23 @@ func applyDefaults(cfg *Config) {
 			cfg.Routing.Rules[i].Scope.All = true
 		}
 	}
+}
+
+func normalizeDialectName(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// normalizeDialectMap canonicalises the keys of a per-dialect map and applies
+// normValue to each value. A nil map stays nil.
+func normalizeDialectMap(in map[string]string, normValue func(string) string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[normalizeDialectName(k)] = normValue(v)
+	}
+	return out
 }
 
 // NormalizeBaseURL trims trailing slashes and a single trailing "/v1" segment so
