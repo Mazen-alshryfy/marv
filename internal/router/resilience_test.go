@@ -2,7 +2,10 @@ package router
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -561,5 +564,246 @@ virtual_providers:
 	}
 	if clf.called != 0 {
 		t.Fatalf("drained classifier must never be called even under :local-only")
+	}
+}
+
+func TestClassifierUnparseableAnd4xxDoNotTripLocalProviderBreaker(t *testing.T) {
+	var mode atomic.Int32 // 0=200 chatty, 1=429, 2=401, 3=500, 4=timeout
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"clf"},{"id":"big"}]}`))
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"choices":[{"message":{"content":"I think maybe fast or something?"}}]}`))
+		case 1:
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":"rate limited"}`))
+		case 2:
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"bad key"}`))
+		case 3:
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`{"error":"boom"}`))
+		case 4:
+			time.Sleep(250 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+circuit_breakers:
+  default:
+    consecutive_errors: 2
+    cooldown: 30s
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: ` + srv.URL + `
+    discover: true
+virtual_providers:
+  virtual:
+    models:
+      smart:
+        type: complex
+        classifier:
+          target: local/clf
+        catch_all:
+          target: local/big
+        classes:
+          - name: fast
+            signals: ["short question"]
+            examples: ["hi"]
+            route:
+              target: local/big
+          - name: deep
+            signals: ["complex task"]
+            examples: ["design a distributed consensus protocol"]
+            route:
+              target: local/big
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.RefreshAll(context.Background())
+	clf := NewHTTPClassifier(cat, 80*time.Millisecond)
+	rt, err := New(cfg, cat, clf)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	// 1. Repeated 200 unparseable responses, 429s, and 401s MUST fall back to catch_all
+	// WITHOUT tripping EITHER the classifier model breaker OR the shared local provider breaker!
+	for _, m := range []int32{0, 0, 1, 1, 2, 2} {
+		// Clear catalog cooldown/quarantine between 4xx modes so every iteration actually invokes the classifier.
+		cat.RecordSuccess("local", "clf", 0)
+		mode.Store(m)
+		dec, err := rt.Route(context.Background(), Request{
+			RequestedModel: "virtual/smart",
+			PromptExcerpt:  "hello",
+		})
+		if err != nil || !dec.UsedCatchAll || dec.Candidates[0].CanonicalID != "local/big" {
+			t.Fatalf("mode %d: expected catch_all local/big, got dec=%+v err=%v", m, dec, err)
+		}
+	}
+	localPCfg := cfg.Providers["local"]
+	if ok, reason := rt.Breaker().Allow("local/clf", "local", localPCfg); !ok {
+		t.Fatalf("REGRESSION: unparseable/4xx classifier errors tripped local/clf breaker (%s)", reason)
+	}
+	if ok, reason := rt.Breaker().Allow("local/big", "local", localPCfg); !ok {
+		t.Fatalf("REGRESSION: unparseable/4xx classifier errors tripped shared local provider breaker (%s)", reason)
+	}
+
+	// 2. Repeated classifier timeouts (tight 80ms classifier timeout) trip ONLY local/clf model scope,
+	// NEVER the shared local provider breaker needed by local/big!
+	cat.RecordSuccess("local", "clf", 0)
+	mode.Store(4)
+	for i := 0; i < 2; i++ {
+		dec, err := rt.Route(context.Background(), Request{
+			RequestedModel: "virtual/smart",
+			PromptExcerpt:  "hello",
+		})
+		if err != nil || !dec.UsedCatchAll {
+			t.Fatalf("timeout %d: expected catch_all, got dec=%+v err=%v", i, dec, err)
+		}
+	}
+	if ok, _ := rt.Breaker().Allow("local/clf", "local", localPCfg); ok {
+		t.Fatalf("expected local/clf model breaker to open after 2 consecutive classifier timeouts")
+	}
+	if ok, reason := rt.Breaker().Allow("local/big", "local", localPCfg); !ok {
+		t.Fatalf("REGRESSION: classifier timeout tripped shared local provider breaker blocking local/big (%s)", reason)
+	}
+}
+
+func TestCircuitBreakerGPUPoolSlotsArePerProvider(t *testing.T) {
+	now := time.Now()
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  la:
+    type: llamacpp
+    dialect: openai
+    local: true
+    gpu_pool: gpu0
+    base_url: http://127.0.0.1:1
+  lb:
+    type: llamacpp
+    dialect: openai
+    local: true
+    gpu_pool: gpu0
+    base_url: http://127.0.0.1:2
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.SetProviderSlotsForTest("la", catalog.SlotStats{Total: 2, Busy: 0, UpdatedAt: now})
+	cat.SetProviderSlotsForTest("lb", catalog.SlotStats{Total: 2, Busy: 0, UpdatedAt: now})
+
+	cb := NewCircuitBreaker(config.CircuitBreakersConfig{
+		Default: config.CircuitBreakerPolicy{
+			SlotUtilizationOpen:  0.90,
+			SlotUtilizationClose: 0.70,
+			ConsecutiveErrors:    3,
+			Cooldown:             config.Duration{Duration: 30 * time.Second},
+		},
+	}, cat)
+	cb.now = func() time.Time { return now }
+	laCfg := cfg.Providers["la"]
+	lbCfg := cfg.Providers["lb"]
+
+	// Acquire 2 slots on provider la in gpu_pool "gpu0" -> saturates la (2/2 = 1.0 >= 0.90).
+	if ok, reason := cb.Acquire("la/m1", "la", laCfg); !ok {
+		t.Fatalf("la acquire 1 should succeed: %s", reason)
+	}
+	if ok, reason := cb.Acquire("la/m1", "la", laCfg); !ok {
+		t.Fatalf("la acquire 2 should succeed: %s", reason)
+	}
+	// la is now saturated.
+	if ok, _ := cb.Allow("la/m1", "la", laCfg); ok {
+		t.Fatalf("expected la/m1 saturated at 2/2 slots")
+	}
+	// Sibling provider lb in the SAME gpu_pool "gpu0" has 0/2 slots in-flight -> MUST NOT be saturated!
+	if ok, reason := cb.Allow("lb/m2", "lb", lbCfg); !ok {
+		t.Fatalf("REGRESSION: gpu_pool saturation leaked from provider la onto sibling lb (%s)", reason)
+	}
+	// Release both on la -> la recovers cleanly below 0.70 hysteresis close threshold.
+	cb.Release("la/m1", "la", laCfg, 10*time.Millisecond, 0, OutcomeSuccess, "")
+	cb.Release("la/m1", "la", laCfg, 10*time.Millisecond, 0, OutcomeSuccess, "")
+	if ok, reason := cb.Allow("la/m1", "la", laCfg); !ok {
+		t.Fatalf("expected la/m1 to recover after releasing slots, got %s", reason)
+	}
+}
+
+func TestCircuitBreakerPreTripReleaseDoesNotDecideHalfOpenCanary(t *testing.T) {
+	cb := NewCircuitBreaker(config.CircuitBreakersConfig{
+		Default: config.CircuitBreakerPolicy{
+			ConsecutiveErrors: 2,
+			Cooldown:          config.Duration{Duration: 10 * time.Second},
+		},
+	}, nil)
+	now := time.Now()
+	cb.now = func() time.Time { return now }
+	pCfg := &config.ProviderConfig{Local: false}
+
+	// 1. Pre-trip request acquires while closed.
+	preTripTok, ok, reason, _ := cb.AcquireTokenWithRetryAfter("p/m", "p", pCfg)
+	if !ok {
+		t.Fatalf("pre-trip acquire failed: %s", reason)
+	}
+
+	// 2. Two other requests fail and open the breaker.
+	for i := 0; i < 2; i++ {
+		tok, ok, _, _ := cb.AcquireTokenWithRetryAfter("p/m", "p", pCfg)
+		if !ok {
+			t.Fatalf("fail acquire %d failed", i)
+		}
+		cb.ReleaseWithToken(tok, "p/m", "p", pCfg, 10*time.Millisecond, 0, OutcomeModelError, "500")
+	}
+
+	// 3. Cooldown elapses; canary acquires and transitions scope to half_open.
+	now = now.Add(11 * time.Second)
+	canaryTok, ok, reason, _ := cb.AcquireTokenWithRetryAfter("p/m", "p", pCfg)
+	if !ok || !canaryTok.modelCanary {
+		t.Fatalf("expected half-open canary acquire, got ok=%v tok=%+v reason=%s", ok, canaryTok, reason)
+	}
+
+	// 4. Pre-trip request finishes with OutcomeSuccess -> MUST NOT close the breaker or clear the canary!
+	cb.ReleaseWithToken(preTripTok, "p/m", "p", pCfg, 10*time.Millisecond, 0, OutcomeSuccess, "")
+	if ok, _ := cb.Allow("p/m", "p", pCfg); ok {
+		t.Fatalf("REGRESSION: pre-trip non-canary release closed or cleared half-open canary!")
+	}
+	var foundHalfOpen bool
+	for _, st := range cb.Snapshot() {
+		if st.Scope == "model:p/m" {
+			foundHalfOpen = st.State == BreakerHalfOpen && st.InFlight == 1
+		}
+	}
+	if !foundHalfOpen {
+		t.Fatalf("expected model:p/m to remain half_open with in_flight=1, got %+v", cb.Snapshot())
+	}
+
+	// 5. Real canary finishes with OutcomeSuccess -> NOW closes cleanly with in_flight=0.
+	cb.ReleaseWithToken(canaryTok, "p/m", "p", pCfg, 10*time.Millisecond, 0, OutcomeSuccess, "")
+	if ok, reason := cb.Allow("p/m", "p", pCfg); !ok {
+		t.Fatalf("expected canary success to close breaker, got %s", reason)
+	}
+	for _, st := range cb.Snapshot() {
+		if st.Scope == "model:p/m" && (st.State != BreakerClosed || st.InFlight != 0) {
+			t.Fatalf("expected model:p/m closed with in_flight=0, got %+v", st)
+		}
 	}
 }

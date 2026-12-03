@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +17,17 @@ import (
 )
 
 const BailOutClass = "bail_out"
+
+// ClassifierError wraps a classifier error with its circuit-breaker ReleaseOutcome
+// so parse failures, 4xx/429s, and tight classifier timeouts do not trip shared
+// physical provider breakers.
+type ClassifierError struct {
+	Outcome ReleaseOutcome
+	Err     error
+}
+
+func (e *ClassifierError) Error() string { return e.Err.Error() }
+func (e *ClassifierError) Unwrap() error { return e.Err }
 
 // Classifier selects one of the candidate class names (or BailOutClass) for a request.
 type Classifier interface {
@@ -122,26 +135,53 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 
 	resp, err := c.client.Do(req)
 	if err != nil {
+		// Distinguish parent cancellation (OutcomeAborted), tight 2s classifier timeout
+		// (OutcomeModelError — shouldn't take down other models on a busy local host),
+		// and genuine dial/TCP transport failure (OutcomeTransportError).
+		if errors.Is(err, context.Canceled) {
+			return "", &ClassifierError{Outcome: OutcomeAborted, Err: fmt.Errorf("classifier request canceled: %w", err)}
+		}
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return "", &ClassifierError{Outcome: OutcomeModelError, Err: fmt.Errorf("classifier timeout: %w", err)}
+		}
 		c.catalog.RecordTransportError(target.ProviderID, target.UpstreamModel, keyIdx, err)
-		return "", fmt.Errorf("classifier request failed: %w", err)
+		return "", &ClassifierError{Outcome: OutcomeTransportError, Err: fmt.Errorf("classifier request failed: %w", err)}
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
-		return "", fmt.Errorf("read classifier response: %w", err)
+		if errors.Is(err, context.Canceled) {
+			return "", &ClassifierError{Outcome: OutcomeAborted, Err: fmt.Errorf("read classifier response canceled: %w", err)}
+		}
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return "", &ClassifierError{Outcome: OutcomeModelError, Err: fmt.Errorf("read classifier response timeout: %w", err)}
+		}
+		return "", &ClassifierError{Outcome: OutcomeTransportError, Err: fmt.Errorf("read classifier response: %w", err)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		c.catalog.RecordPassiveFailure(target.ProviderID, target.UpstreamModel, keyIdx, resp.StatusCode, catalog.ParseRetryAfterHeader(resp.Header))
-		return "", fmt.Errorf("classifier HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		outcome := OutcomeModelError
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			// 4xx (including 429/401/402) are handled by catalog/caller and must never trip the breaker.
+			outcome = OutcomeNeutral
+		}
+		return "", &ClassifierError{Outcome: outcome, Err: fmt.Errorf("classifier HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
 	}
 	c.catalog.RecordSuccess(target.ProviderID, target.UpstreamModel, keyIdx)
 
 	rawText, err := extractClassifierText(target.ProviderCfg.Dialect, body)
 	if err != nil {
-		return "", err
+		// Server answered 200 OK; garbled/unparseable text must NOT trip model or provider breakers.
+		return "", &ClassifierError{Outcome: OutcomeNeutral, Err: err}
 	}
-	return parseClassifierChoice(rawText, validNames)
+	choice, err := parseClassifierChoice(rawText, validNames)
+	if err != nil {
+		return "", &ClassifierError{Outcome: OutcomeNeutral, Err: err}
+	}
+	return choice, nil
 }
 
 func buildClassifierPrompt(classes []config.ClassConfig) (string, []string) {

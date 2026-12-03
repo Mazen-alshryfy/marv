@@ -2,8 +2,10 @@ package config
 
 import (
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadRealWorldAndValidFixtures(t *testing.T) {
@@ -276,4 +278,107 @@ func TestParseModelRefAndModifiers(t *testing.T) {
 			t.Fatalf("HasTrailingColonSuffix(%q) = (%q, %v), want (%q, %v)", base, suffix, hasColon, tc.wantSuffix, tc.wantHasColon)
 		}
 	}
+}
+
+func TestConfigCloneDeepCopyReflection(t *testing.T) {
+	var populate func(v reflect.Value, depth int)
+	populate = func(v reflect.Value, depth int) {
+		if depth > 6 {
+			return
+		}
+		if v.Type() == reflect.TypeOf(Duration{}) {
+			v.Set(reflect.ValueOf(Duration{Duration: 42 * time.Second}))
+			return
+		}
+		if v.Type() == reflect.TypeOf(Scope{}) {
+			v.Set(reflect.ValueOf(Scope{All: false, Keys: []string{"k1", "k2"}, explicit: true}))
+			return
+		}
+		switch v.Kind() {
+		case reflect.Bool:
+			v.SetBool(true)
+		case reflect.Int, reflect.Int64:
+			v.SetInt(7)
+		case reflect.Float64:
+			v.SetFloat(0.75)
+		case reflect.String:
+			v.SetString("val")
+		case reflect.Ptr:
+			elem := reflect.New(v.Type().Elem())
+			populate(elem.Elem(), depth+1)
+			v.Set(elem)
+		case reflect.Slice:
+			sl := reflect.MakeSlice(v.Type(), 1, 1)
+			populate(sl.Index(0), depth+1)
+			v.Set(sl)
+		case reflect.Map:
+			m := reflect.MakeMap(v.Type())
+			k := reflect.New(v.Type().Key()).Elem()
+			populate(k, depth+1)
+			val := reflect.New(v.Type().Elem()).Elem()
+			populate(val, depth+1)
+			m.SetMapIndex(k, val)
+			v.Set(m)
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				f := v.Field(i)
+				if f.CanSet() {
+					populate(f, depth+1)
+				}
+			}
+		}
+	}
+
+	orig := &Config{}
+	populate(reflect.ValueOf(orig).Elem(), 0)
+	cloned := orig.Clone()
+
+	if !reflect.DeepEqual(orig, cloned) {
+		t.Fatalf("cloned Config is not DeepEqual to original")
+	}
+
+	var assertNoSharedRefs func(path string, a, b reflect.Value)
+	assertNoSharedRefs = func(path string, a, b reflect.Value) {
+		switch a.Kind() {
+		case reflect.Ptr:
+			if a.IsNil() || b.IsNil() {
+				return
+			}
+			if a.Pointer() == b.Pointer() {
+				t.Errorf("shared pointer at %s (%#x)", path, a.Pointer())
+				return
+			}
+			assertNoSharedRefs(path+"*", a.Elem(), b.Elem())
+		case reflect.Slice:
+			if a.Len() == 0 || b.Len() == 0 {
+				return
+			}
+			if a.Pointer() == b.Pointer() {
+				t.Errorf("shared slice backing array at %s (%#x)", path, a.Pointer())
+				return
+			}
+			for i := 0; i < a.Len(); i++ {
+				assertNoSharedRefs(path+"[]", a.Index(i), b.Index(i))
+			}
+		case reflect.Map:
+			if a.IsNil() || b.IsNil() {
+				return
+			}
+			if a.Pointer() == b.Pointer() {
+				t.Errorf("shared map at %s (%#x)", path, a.Pointer())
+				return
+			}
+			iter := a.MapRange()
+			for iter.Next() {
+				k := iter.Key()
+				assertNoSharedRefs(path+"[k]", iter.Value(), b.MapIndex(k))
+			}
+		case reflect.Struct:
+			for i := 0; i < a.NumField(); i++ {
+				sf := a.Type().Field(i)
+				assertNoSharedRefs(path+"."+sf.Name, a.Field(i), b.Field(i))
+			}
+		}
+	}
+	assertNoSharedRefs("Config", reflect.ValueOf(orig), reflect.ValueOf(cloned))
 }

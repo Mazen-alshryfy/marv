@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gobwas/glob"
@@ -108,7 +109,7 @@ type discoveredModel struct {
 
 // Catalog manages model discovery, aliasing, zero-cost health checks, and capability state.
 type Catalog struct {
-	cfg       *config.Config
+	cfg       atomic.Pointer[config.Config]
 	client    *http.Client
 	logger    *slog.Logger
 	providers map[string]*providerRuntime
@@ -134,12 +135,12 @@ func New(cfg *config.Config, logger *slog.Logger) (*Catalog, error) {
 	}
 
 	cat := &Catalog{
-		cfg:       cfg,
 		client:    httpClient,
 		logger:    logger,
 		providers: make(map[string]*providerRuntime, len(cfg.Providers)),
 		models:    make(map[string]*ModelEntry),
 	}
+	cat.cfg.Store(cfg)
 
 	// Collect all routing-referenced real models per provider (§2.2 auto-enrollment).
 	refByProvider := make(map[string]map[string]struct{})
@@ -333,9 +334,34 @@ func (c *Catalog) SyncConfig(ctx context.Context, cfg *config.Config) {
 		}
 	}
 
-	c.rebuildMu.Lock()
-	c.cfg = cfg
-	c.rebuildMu.Unlock()
+	c.cfg.Store(cfg)
+	c.rebuildEntries()
+}
+
+// ApplyConfig updates routing-referenced model sets and virtual model listings purely
+// in memory (no upstream HTTP probes), safe to invoke inside control-plane critical sections
+// after targets have already been verified outside the lock.
+func (c *Catalog) ApplyConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	refByProvider := make(map[string]map[string]struct{})
+	for _, ref := range cfg.ReferencedRealModels() {
+		if refByProvider[ref.Provider] == nil {
+			refByProvider[ref.Provider] = make(map[string]struct{})
+		}
+		refByProvider[ref.Provider][ref.Model] = struct{}{}
+	}
+	for id, pr := range c.providers {
+		newRefs := refByProvider[id]
+		if newRefs == nil {
+			newRefs = make(map[string]struct{})
+		}
+		pr.mu.Lock()
+		pr.referencedModels = newRefs
+		pr.mu.Unlock()
+	}
+	c.cfg.Store(cfg)
 	c.rebuildEntries()
 }
 
@@ -612,6 +638,7 @@ func (pr *providerRuntime) ensureModelHealthLocked(upstreamModel string) *modelR
 func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus, caps *config.Capabilities) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cfg := c.cfg.Load()
 	e, ok := c.models[canonicalID]
 	if !ok {
 		ref, err := config.ParseModelRef(canonicalID)
@@ -619,8 +646,10 @@ func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus,
 			return
 		}
 		isLocal := false
-		if p, ok := c.cfg.Providers[ref.Provider]; ok {
-			isLocal = p.Local
+		if cfg != nil {
+			if p, ok := cfg.Providers[ref.Provider]; ok && p != nil {
+				isLocal = p.Local
+			}
 		}
 		e = &ModelEntry{
 			ID:         canonicalID,
@@ -632,8 +661,10 @@ func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus,
 		c.models[canonicalID] = e
 	}
 	e.Status = status
-	if p := c.cfg.Providers[e.Provider]; p != nil && p.Local && p.Discover {
-		e.Exposed = true
+	if cfg != nil {
+		if p := cfg.Providers[e.Provider]; p != nil && p.Local && p.Discover {
+			e.Exposed = true
+		}
 	}
 	if caps != nil {
 		e.Capabilities = caps
@@ -1132,18 +1163,20 @@ func (c *Catalog) rebuildEntries() {
 	}
 
 	// Register virtual models as exposed entries.
-	for vpName, vp := range c.cfg.VirtualProviders {
-		if vp == nil {
-			continue
-		}
-		for mName := range vp.Models {
-			canon := vpName + "/" + mName
-			next[canon] = &ModelEntry{
-				ID:       canon,
-				Provider: vpName,
-				Virtual:  true,
-				Exposed:  true,
-				Status:   StatusHealthy,
+	if cfg := c.cfg.Load(); cfg != nil {
+		for vpName, vp := range cfg.VirtualProviders {
+			if vp == nil {
+				continue
+			}
+			for mName := range vp.Models {
+				canon := vpName + "/" + mName
+				next[canon] = &ModelEntry{
+					ID:       canon,
+					Provider: vpName,
+					Virtual:  true,
+					Exposed:  true,
+					Status:   StatusHealthy,
+				}
 			}
 		}
 	}

@@ -1071,3 +1071,125 @@ virtual_providers:
 		t.Fatalf("expected hashed X-Marv-Session-ID to create 1 session")
 	}
 }
+
+func TestSSEPreCommitTTFTTimeoutFallsBackAndMeasuresContentDelta(t *testing.T) {
+	// Primary SSE server: sends HTTP 200 headers immediately, then stalls 300ms before any SSE data: line.
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"stalled"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+			w.Write([]byte("data: {\"id\":\"late\",\"choices\":[{\"delta\":{\"content\":\"too-late\"}}]}\n\n"))
+			w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	defer stalledSrv.Close()
+
+	// Fast fallback SSE server: sends role-only delta at 5ms and first content delta at 110ms.
+	contentDelaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"ok"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		time.Sleep(5 * time.Millisecond)
+		w.Write([]byte("data: {\"id\":\"c1\",\"model\":\"ok\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		time.Sleep(105 * time.Millisecond)
+		w.Write([]byte("data: {\"id\":\"c1\",\"model\":\"ok\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"))
+		w.Write([]byte("data: [DONE]\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	defer contentDelaySrv.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+  timeouts:
+    ttft: 100ms
+    stream_idle: 1s
+providers:
+  p1:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + stalledSrv.URL + `
+    keys: ["k1"]
+    passthrough: ["stalled"]
+  p2:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + contentDelaySrv.URL + `
+    keys: ["k2"]
+    passthrough: ["ok"]
+virtual_providers:
+  virtual:
+    models:
+      stream-fb:
+        type: simple
+        route:
+          target: p1/stalled
+          fallbacks:
+            - target: p2/ok
+              weight: 100
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.RefreshAll(context.Background())
+	rt, _ := router.New(cfg, cat, nil)
+	tel := telemetry.New(cfg.Telemetry, nil)
+	srv := New(rt, cat, tel)
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	defer dataSrv.Close()
+
+	postStream := func(model string) (*http.Response, string) {
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":true}`
+		resp, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", model, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, string(raw)
+	}
+
+	// 1. Primary stalls before first SSE data: event -> pre-commit TTFT timeout MUST fall back
+	// to p2/ok (not commit 200 with empty body)!
+	resp, body := postStream("virtual/stream-fb")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Marv-Model") != "p2/ok" {
+		t.Fatalf("REGRESSION: expected pre-commit TTFT fallback to p2/ok, got status=%d model=%q body=%q", resp.StatusCode, resp.Header.Get("X-Marv-Model"), body)
+	}
+	if !strings.Contains(body, `"content":"hello"`) {
+		t.Fatalf("expected fallback SSE body to contain hello delta, got %q", body)
+	}
+	// Content-bearing TTFT MUST measure the content delta (~110ms), not the 5ms role-only delta!
+	recent := tel.RingBuffer().Recent(1)
+	if len(recent) == 0 || recent[0].TTFTMs < 90 {
+		t.Fatalf("expected content-bearing SSE TTFT >= 90ms (skipping 5ms role-only delta), got %+v", recent)
+	}
+
+	// 2. Single-candidate stalled SSE stream MUST return 502 (NEVER 200 with empty body)!
+	resp2, body2 := postStream("p1/stalled")
+	if resp2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("REGRESSION: expected 502 on stalled single-candidate SSE stream, got status=%d body=%q", resp2.StatusCode, body2)
+	}
+}

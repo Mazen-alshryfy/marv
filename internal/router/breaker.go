@@ -28,8 +28,8 @@ const (
 	// OutcomeAborted records a downstream client disconnect/cancellation; releases the in-flight slot
 	// and half-open canary WITHOUT resetting error streaks or closing/tripping the breaker.
 	OutcomeAborted
-	// OutcomeNeutral records an upstream status owned by the catalog (429/401/402); releases the
-	// in-flight slot and half-open canary WITHOUT feeding the breaker.
+	// OutcomeNeutral records an upstream status owned by the catalog (429/401/402) or non-transport
+	// classifier parse failure; releases the in-flight slot and half-open canary WITHOUT feeding the breaker.
 	OutcomeNeutral
 	// OutcomeModelError records a model-level upstream failure (5xx/529/stream error); feeds only
 	// the model scope so one bad model cannot trip other models on the same provider.
@@ -38,6 +38,15 @@ const (
 	// model scope and (for physical local/gpu_pool providers) the shared provider/pool scope.
 	OutcomeTransportError
 )
+
+// AcquireToken records whether a specific acquired attempt claimed the half-open
+// canary on the model scope and/or shared physical scope. Passing this token back
+// to ReleaseWithToken prevents a pre-trip in-flight request finishing during half-open
+// from falsely deciding the canary verdict.
+type AcquireToken struct {
+	modelCanary  bool
+	sharedCanary bool
+}
 
 // DrainEntry records a manual or agent-initiated temporary drain on a provider or model.
 type DrainEntry struct {
@@ -67,31 +76,40 @@ type scopeEntry struct {
 	openUntil         time.Time
 	halfOpenCanary    bool
 	halfOpenCanaryAt  time.Time
-	saturated         bool
-	lastReleasedAt    time.Time
-	lastSlotPollSeen  time.Time
 }
 
-// CircuitBreaker tracks token-normalized TTFT, error streaks, slot saturation
-// with hysteresis, shared GPU pools, and TTL-bounded admin drains.
+// providerSlotState tracks per-provider in-flight concurrency and slot hysteresis
+// independently of gpu_pool membership so pool-wide in-flight counts are never
+// divided by a single provider's slot count.
+type providerSlotState struct {
+	inFlight         int
+	saturated        bool
+	lastReleasedAt   time.Time
+	lastSlotPollSeen time.Time
+}
+
+// CircuitBreaker tracks token-normalized TTFT, error streaks, per-provider slot
+// saturation with hysteresis, shared GPU pools, and TTL-bounded admin drains.
 type CircuitBreaker struct {
-	mu        sync.Mutex
-	cfg       config.CircuitBreakersConfig
-	catalog   *catalog.Catalog
-	now       func() time.Time
-	canaryTTL time.Duration // optional override for tests; defaults to max(2*cooldown, 2m)
-	scopes    map[string]*scopeEntry
-	drains    map[string]DrainEntry
+	mu            sync.Mutex
+	cfg           config.CircuitBreakersConfig
+	catalog       *catalog.Catalog
+	now           func() time.Time
+	canaryTTL     time.Duration // optional override for tests; defaults to max(2*cooldown, 2m)
+	scopes        map[string]*scopeEntry
+	providerSlots map[string]*providerSlotState
+	drains        map[string]DrainEntry
 }
 
 func NewCircuitBreaker(cfg config.CircuitBreakersConfig, cat *catalog.Catalog) *CircuitBreaker {
 	applyBreakerDefaults(&cfg.Default)
 	return &CircuitBreaker{
-		cfg:     cfg,
-		catalog: cat,
-		now:     time.Now,
-		scopes:  make(map[string]*scopeEntry),
-		drains:  make(map[string]DrainEntry),
+		cfg:           cfg,
+		catalog:       cat,
+		now:           time.Now,
+		scopes:        make(map[string]*scopeEntry),
+		providerSlots: make(map[string]*providerSlotState),
+		drains:        make(map[string]DrainEntry),
 	}
 }
 
@@ -154,14 +172,12 @@ func (cb *CircuitBreaker) canaryDeadline(pol config.CircuitBreakerPolicy) time.D
 	return d
 }
 
-// effectiveTTFTThreshold returns a token-normalized TTFT budget so legitimate
+// EffectiveTTFTBudget returns a token-normalized TTFT budget so legitimate
 // long-context prefills scale smoothly instead of falsely tripping a flat cutoff.
-func effectiveTTFTThreshold(pol config.CircuitBreakerPolicy, estInputTokens int) time.Duration {
-	base := pol.TTFTThreshold.Duration
+func EffectiveTTFTBudget(base, per1k time.Duration, estInputTokens int) time.Duration {
 	if base <= 0 {
 		return 0
 	}
-	per1k := pol.TTFTPer1kTokens.Duration
 	if per1k <= 0 {
 		per1k = 500 * time.Millisecond
 	}
@@ -169,6 +185,10 @@ func effectiveTTFTThreshold(pol config.CircuitBreakerPolicy, estInputTokens int)
 		return base + time.Duration(estInputTokens/1000)*per1k
 	}
 	return base
+}
+
+func effectiveTTFTThreshold(pol config.CircuitBreakerPolicy, estInputTokens int) time.Duration {
+	return EffectiveTTFTBudget(pol.TTFTThreshold.Duration, pol.TTFTPer1kTokens.Duration, estInputTokens)
 }
 
 // sharedScopeKey returns a shared physical fate scope ONLY for providers that share
@@ -199,6 +219,15 @@ func (cb *CircuitBreaker) getOrCreateLocked(scope string) *scopeEntry {
 		cb.scopes[scope] = e
 	}
 	return e
+}
+
+func (cb *CircuitBreaker) getOrCreateProviderSlotLocked(providerID string) *providerSlotState {
+	ps, ok := cb.providerSlots[providerID]
+	if !ok {
+		ps = &providerSlotState{}
+		cb.providerSlots[providerID] = ps
+	}
+	return ps
 }
 
 // Drain marks a provider (`vllm[yoshi]`) or canonical model (`vllm[yoshi]/qwen3.8-27b`) drained.
@@ -276,11 +305,12 @@ func (cb *CircuitBreaker) expireStaleCanaryLocked(e *scopeEntry, pol config.Circ
 	}
 }
 
-// evaluateSlotsLocked computes local slot utilization without double-counting marv's
-// own in-flight requests or trusting stale polls:
-//   - Primary truth: marv's own inFlight on the shared scope (pool: or provider:).
+// evaluateSlotsLocked computes per-provider slot utilization without double-counting
+// marv's own in-flight requests, without mixing pool-wide counts into one provider's
+// slots, and without trusting stale polls:
+//   - Primary truth: marv's own per-provider inFlight against that provider's slots.Total.
 //   - Polled /slots Busy is used only as a floor (max(inFlight, slots.Busy)) when the
-//     poll is both fresh AND strictly newer than the scope's last Release timestamp.
+//     poll is both fresh AND strictly newer than the provider's last Release timestamp.
 //   - Hysteresis latch (saturated) updates only on Acquire/Release or when a brand-new
 //     poll timestamp arrives, keeping repeated Allow calls idempotent.
 func (cb *CircuitBreaker) evaluateSlotsLocked(providerID string, pCfg *config.ProviderConfig, pol config.CircuitBreakerPolicy, now time.Time, onStateChange bool) (bool, string) {
@@ -291,13 +321,9 @@ func (cb *CircuitBreaker) evaluateSlotsLocked(providerID string, pCfg *config.Pr
 	if !ok || slots.Total <= 0 {
 		return false, ""
 	}
-	sharedKey := cb.sharedScopeKey(providerID, pCfg)
-	if sharedKey == "" {
-		sharedKey = "provider:" + providerID
-	}
-	shared := cb.getOrCreateLocked(sharedKey)
+	ps := cb.getOrCreateProviderSlotLocked(providerID)
 
-	effectiveBusy := shared.inFlight
+	effectiveBusy := ps.inFlight
 	freshWindow := 15 * time.Second
 	if pCfg != nil && pCfg.DiscoverInterval.Duration > 0 {
 		freshWindow = pCfg.DiscoverInterval.Duration / 2
@@ -309,7 +335,7 @@ func (cb *CircuitBreaker) evaluateSlotsLocked(providerID string, pCfg *config.Pr
 		}
 	}
 	pollFresh := !slots.UpdatedAt.IsZero() && now.Sub(slots.UpdatedAt) <= freshWindow
-	pollAfterLastRelease := shared.lastReleasedAt.IsZero() || slots.UpdatedAt.After(shared.lastReleasedAt)
+	pollAfterLastRelease := ps.lastReleasedAt.IsZero() || slots.UpdatedAt.After(ps.lastReleasedAt)
 	if pollFresh && pollAfterLastRelease && slots.Busy > effectiveBusy {
 		effectiveBusy = slots.Busy
 	}
@@ -319,24 +345,23 @@ func (cb *CircuitBreaker) evaluateSlotsLocked(providerID string, pCfg *config.Pr
 		util = 1.0
 	}
 
-	newPollObserved := !slots.UpdatedAt.IsZero() && slots.UpdatedAt.After(shared.lastSlotPollSeen)
+	newPollObserved := !slots.UpdatedAt.IsZero() && slots.UpdatedAt.After(ps.lastSlotPollSeen)
 	if onStateChange || newPollObserved {
 		if newPollObserved {
-			shared.lastSlotPollSeen = slots.UpdatedAt
+			ps.lastSlotPollSeen = slots.UpdatedAt
 		}
-		if !shared.saturated && util >= pol.SlotUtilizationOpen {
-			shared.saturated = true
-		} else if shared.saturated && util <= pol.SlotUtilizationClose {
-			shared.saturated = false
+		if !ps.saturated && util >= pol.SlotUtilizationOpen {
+			ps.saturated = true
+		} else if ps.saturated && util <= pol.SlotUtilizationClose {
+			ps.saturated = false
 		}
 	} else {
-		// Read-only Allow path: also respect if poll aged out below close threshold without flipping on repeated polls.
-		if shared.saturated && util <= pol.SlotUtilizationClose {
-			shared.saturated = false
+		if ps.saturated && util <= pol.SlotUtilizationClose {
+			ps.saturated = false
 		}
 	}
 
-	if shared.saturated {
+	if ps.saturated {
 		return true, fmt.Sprintf("slot_saturated(%.0f%% >= %.0f%%)", util*100, pol.SlotUtilizationOpen*100)
 	}
 	return false, ""
@@ -390,13 +415,20 @@ func (cb *CircuitBreaker) checkAllowedLocked(canonicalID, providerID string, pCf
 // Acquire atomically claims an in-flight slot (and Half-Open canary slot if transitioning
 // from Open) using strict two-phase commit: if ANY scope rejects, ZERO scopes are mutated.
 func (cb *CircuitBreaker) Acquire(canonicalID, providerID string, pCfg *config.ProviderConfig) (bool, string) {
-	ok, reason, _ := cb.AcquireWithRetryAfter(canonicalID, providerID, pCfg)
+	_, ok, reason, _ := cb.AcquireTokenWithRetryAfter(canonicalID, providerID, pCfg)
 	return ok, reason
 }
 
 // AcquireWithRetryAfter behaves like Acquire and also returns the remaining cooldown
 // duration when rejected by an open breaker.
 func (cb *CircuitBreaker) AcquireWithRetryAfter(canonicalID, providerID string, pCfg *config.ProviderConfig) (bool, string, time.Duration) {
+	_, ok, reason, retryAfter := cb.AcquireTokenWithRetryAfter(canonicalID, providerID, pCfg)
+	return ok, reason, retryAfter
+}
+
+// AcquireTokenWithRetryAfter atomically claims an in-flight slot and returns an AcquireToken
+// identifying whether this specific attempt holds any Half-Open canary.
+func (cb *CircuitBreaker) AcquireTokenWithRetryAfter(canonicalID, providerID string, pCfg *config.ProviderConfig) (AcquireToken, bool, string, time.Duration) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
@@ -405,30 +437,57 @@ func (cb *CircuitBreaker) AcquireWithRetryAfter(canonicalID, providerID string, 
 
 	// Phase 1: Validate every scope, drain, and slot saturation before mutating anything.
 	if ok, reason, retryAfter := cb.checkAllowedLocked(canonicalID, providerID, pCfg, now); !ok {
-		return false, reason, retryAfter
+		return AcquireToken{}, false, reason, retryAfter
 	}
 
 	// Phase 2: All checks passed — commit Half-Open transitions and inFlight atomically.
-	keys := cb.scopeKeys(canonicalID, providerID, pCfg)
+	var tok AcquireToken
+	modelKey := "model:" + canonicalID
+	sharedKey := cb.sharedScopeKey(providerID, pCfg)
+
+	keys := []string{modelKey}
+	if sharedKey != "" {
+		keys = append(keys, sharedKey)
+	}
 	for _, key := range keys {
 		e := cb.getOrCreateLocked(key)
+		claimedCanary := false
 		if e.state == BreakerOpen {
 			e.state = BreakerHalfOpen
 			e.halfOpenCanary = true
 			e.halfOpenCanaryAt = now
+			claimedCanary = true
 		} else if e.state == BreakerHalfOpen {
 			e.halfOpenCanary = true
 			e.halfOpenCanaryAt = now
+			claimedCanary = true
+		}
+		if claimedCanary {
+			if key == sharedKey {
+				tok.sharedCanary = true
+			} else {
+				tok.modelCanary = true
+			}
 		}
 		e.inFlight++
 	}
-	// Re-evaluate slot saturation hysteresis latch with the updated inFlight count.
+	if providerID != "" {
+		cb.getOrCreateProviderSlotLocked(providerID).inFlight++
+	}
+	// Re-evaluate per-provider slot saturation hysteresis latch with updated inFlight.
 	cb.evaluateSlotsLocked(providerID, pCfg, pol, now, true)
-	return true, "", 0
+	return tok, true, "", 0
 }
 
-// Release records request outcome, streaming TTFT, and updates circuit breaker state.
+// Release records request outcome without a canary token (compatibility helper for tests
+// that record outcomes directly without an AcquireToken).
 func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.ProviderConfig, ttft time.Duration, estInputTokens int, outcome ReleaseOutcome, failReason string) {
+	cb.ReleaseWithToken(AcquireToken{modelCanary: true, sharedCanary: true}, canonicalID, providerID, pCfg, ttft, estInputTokens, outcome, failReason)
+}
+
+// ReleaseWithToken records request outcome, streaming TTFT, and updates circuit breaker state,
+// ensuring only the attempt that actually claimed a Half-Open canary can decide its verdict.
+func (cb *CircuitBreaker) ReleaseWithToken(tok AcquireToken, canonicalID, providerID string, pCfg *config.ProviderConfig, ttft time.Duration, estInputTokens int, outcome ReleaseOutcome, failReason string) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
@@ -436,6 +495,14 @@ func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.P
 	now := cb.now()
 	modelKey := "model:" + canonicalID
 	sharedKey := cb.sharedScopeKey(providerID, pCfg)
+
+	if providerID != "" {
+		ps := cb.getOrCreateProviderSlotLocked(providerID)
+		if ps.inFlight > 0 {
+			ps.inFlight--
+		}
+		ps.lastReleasedAt = now
+	}
 
 	keys := []string{modelKey}
 	if sharedKey != "" {
@@ -448,19 +515,26 @@ func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.P
 		if e.inFlight > 0 {
 			e.inFlight--
 		}
-		e.lastReleasedAt = now
 
-		// Always release any Half-Open canary slot held by this attempt.
-		wasHalfOpen := e.state == BreakerHalfOpen
-		if wasHalfOpen {
+		isCanary := (!isShared && tok.modelCanary) || (isShared && tok.sharedCanary)
+
+		// If the scope is Half-Open and this attempt did NOT claim the canary (e.g. a
+		// pre-trip request finishing during recovery), do NOT clear halfOpenCanary and
+		// do NOT let its outcome close or re-open the half-open scope!
+		if e.state == BreakerHalfOpen && !isCanary {
+			continue
+		}
+
+		wasHalfOpenCanary := e.state == BreakerHalfOpen && isCanary
+		if wasHalfOpenCanary {
 			e.halfOpenCanary = false
 			e.halfOpenCanaryAt = time.Time{}
 		}
 
 		switch outcome {
 		case OutcomeAborted, OutcomeNeutral:
-			// Client disconnect or catalog-owned 429/401/402: do NOT reset consecutive errors,
-			// do NOT close Half-Open, and do NOT increment error streak.
+			// Client disconnect, catalog-owned 429/401/402, or classifier parse error:
+			// do NOT reset consecutive errors, close Half-Open, or increment error streak.
 			continue
 
 		case OutcomeModelError:
@@ -469,7 +543,7 @@ func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.P
 				continue
 			}
 			e.consecutiveErrors++
-			if wasHalfOpen || e.consecutiveErrors >= pol.ConsecutiveErrors {
+			if wasHalfOpenCanary || e.consecutiveErrors >= pol.ConsecutiveErrors {
 				e.state = BreakerOpen
 				e.reason = failReason
 				e.openUntil = now.Add(pol.Cooldown.Duration)
@@ -479,7 +553,7 @@ func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.P
 		case OutcomeTransportError:
 			// Transport failure feeds both model scope and physical shared scope.
 			e.consecutiveErrors++
-			if wasHalfOpen || e.consecutiveErrors >= pol.ConsecutiveErrors {
+			if wasHalfOpenCanary || e.consecutiveErrors >= pol.ConsecutiveErrors {
 				e.state = BreakerOpen
 				e.reason = failReason
 				e.openUntil = now.Add(pol.Cooldown.Duration)
@@ -488,7 +562,7 @@ func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.P
 
 		case OutcomeSuccess:
 			e.consecutiveErrors = 0
-			if wasHalfOpen {
+			if wasHalfOpenCanary {
 				e.state = BreakerClosed
 				e.reason = ""
 				e.slowTTFTStreak = 0
@@ -511,7 +585,7 @@ func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.P
 		}
 	}
 
-	// Update slot saturation hysteresis latch now that inFlight decreased.
+	// Update per-provider slot saturation hysteresis latch now that inFlight decreased.
 	cb.evaluateSlotsLocked(providerID, pCfg, pol, now, true)
 }
 

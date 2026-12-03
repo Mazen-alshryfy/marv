@@ -90,13 +90,13 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				}
 				ttl = d
 			}
-			ent, _, err := m.Drain(DrainRequest{
+			ent, _, err := m.Drain(r.Context(), DrainRequest{
 				Target:          body.Target,
 				TTL:             ttl,
 				Reason:          body.Reason,
 				ExpectedVersion: body.ExpectedVersion,
 				DryRun:          body.DryRun,
-			}, extractActor(r, "rest"))
+			}, "rest", extractClaimedActor(r))
 			if err != nil {
 				status := http.StatusBadRequest
 				if errors.Is(err, ErrVersionConflict) {
@@ -124,11 +124,11 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				expVer = v
 			}
 			dryRun := r.URL.Query().Get("dry_run") == "true"
-			removed, _, err := m.Undrain(DrainRequest{
+			removed, _, err := m.Undrain(r.Context(), DrainRequest{
 				Target:          target,
 				ExpectedVersion: expVer,
 				DryRun:          dryRun,
-			}, extractActor(r, "rest"))
+			}, "rest", extractClaimedActor(r))
 			if err != nil {
 				status := http.StatusBadRequest
 				if errors.Is(err, ErrVersionConflict) {
@@ -146,7 +146,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 				return
 			}
-			st, err := m.UpdateRoute(req, extractActor(r, "rest"))
+			st, err := m.UpdateRoute(r.Context(), req, "rest", extractClaimedActor(r))
 			if err != nil {
 				status := http.StatusBadRequest
 				if errors.Is(err, ErrVersionConflict) {
@@ -166,7 +166,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 				return
 			}
-			st, err := m.Rollback(req, extractActor(r, "rest"))
+			st, err := m.Rollback(r.Context(), req, "rest", extractClaimedActor(r))
 			if err != nil {
 				status := http.StatusBadRequest
 				if errors.Is(err, ErrVersionConflict) {
@@ -182,7 +182,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 	if mcpEnabled {
 		mcpHandler := m.NewMCPHandler()
 		mux.Handle("/mcp", guard(false, func(w http.ResponseWriter, r *http.Request) {
-			r = withActorContext(r, extractActor(r, "mcp"))
+			r = withClaimedActorContext(r, extractClaimedActor(r))
 			mcpHandler.ServeHTTP(w, r)
 		}))
 
@@ -190,7 +190,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 		// so monitoring agents can inspect marv without holding mutation privileges.
 		roMCPHandler := m.NewReadOnlyMCPHandler()
 		mux.Handle("/mcp/readonly", guard(false, func(w http.ResponseWriter, r *http.Request) {
-			r = withActorContext(r, extractActor(r, "mcp-ro"))
+			r = withClaimedActorContext(r, extractClaimedActor(r))
 			roMCPHandler.ServeHTTP(w, r)
 		}))
 	}
@@ -210,12 +210,13 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
-func extractActor(r *http.Request, fallback string) string {
+// extractClaimedActor returns a sanitized caller-asserted X-Marv-Actor claim
+// (not a verified identity; recorded separately from Actor in AuditEntry).
+func extractClaimedActor(r *http.Request) string {
 	raw := strings.TrimSpace(r.Header.Get("X-Marv-Actor"))
 	if raw == "" {
-		return fallback
+		return ""
 	}
-	// Sanitize to bounded printable ASCII so audit logs cannot be forged with newlines/control chars.
 	var b strings.Builder
 	for _, ch := range raw {
 		if b.Len() >= 64 {
@@ -225,11 +226,7 @@ func extractActor(r *http.Request, fallback string) string {
 			b.WriteRune(ch)
 		}
 	}
-	clean := strings.TrimSpace(b.String())
-	if clean == "" {
-		return fallback
-	}
-	return fallback + ":" + clean
+	return strings.TrimSpace(b.String())
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

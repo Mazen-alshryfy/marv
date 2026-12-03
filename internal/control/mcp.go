@@ -12,17 +12,17 @@ import (
 	"github.com/mwpastore/marv/internal/telemetry"
 )
 
-type actorCtxKey struct{}
+type claimedActorCtxKey struct{}
 
-func withActorContext(r *http.Request, actor string) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor))
+func withClaimedActorContext(r *http.Request, claimed string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), claimedActorCtxKey{}, claimed))
 }
 
-func actorFromContext(ctx context.Context, fallback string) string {
-	if v, ok := ctx.Value(actorCtxKey{}).(string); ok && v != "" {
+func claimedActorFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(claimedActorCtxKey{}).(string); ok {
 		return v
 	}
-	return fallback
+	return ""
 }
 
 // DecisionSummary is a sanitized projection of telemetry.DecisionRecord that
@@ -185,13 +185,13 @@ func (m *Manager) NewMCPHandler() http.Handler {
 			}
 			ttl = d
 		}
-		_, st, err := m.Drain(DrainRequest{
+		_, st, err := m.Drain(ctx, DrainRequest{
 			Target:          in.Target,
 			TTL:             ttl,
 			Reason:          in.Reason,
 			ExpectedVersion: in.ExpectedVersion,
 			DryRun:          in.DryRun,
-		}, actorFromContext(ctx, "mcp"))
+		}, "mcp", claimedActorFromContext(ctx))
 		if err != nil {
 			return nil, StateSnapshot{}, err
 		}
@@ -207,11 +207,11 @@ func (m *Manager) NewMCPHandler() http.Handler {
 		Name:        "marv_undrain_target",
 		Description: "Remove an active drain from a provider or model.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in undrainIn) (*mcp.CallToolResult, StateSnapshot, error) {
-		_, st, err := m.Undrain(DrainRequest{
+		_, st, err := m.Undrain(ctx, DrainRequest{
 			Target:          in.Target,
 			ExpectedVersion: in.ExpectedVersion,
 			DryRun:          in.DryRun,
-		}, actorFromContext(ctx, "mcp"))
+		}, "mcp", claimedActorFromContext(ctx))
 		if err != nil {
 			return nil, StateSnapshot{}, err
 		}
@@ -233,7 +233,7 @@ func (m *Manager) NewMCPHandler() http.Handler {
 		Name:        "marv_update_route",
 		Description: "Atomically patch target, fallbacks, or local_fallback on a virtual model route (or clear its override) with full cycle, weight, and catalog validation.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in updateRouteIn) (*mcp.CallToolResult, StateSnapshot, error) {
-		st, err := m.UpdateRoute(UpdateRouteRequest{
+		st, err := m.UpdateRoute(ctx, UpdateRouteRequest{
 			VirtualModel:    in.VirtualModel,
 			ClassName:       in.ClassName,
 			Target:          in.Target,
@@ -243,7 +243,7 @@ func (m *Manager) NewMCPHandler() http.Handler {
 			TTL:             in.TTL,
 			ExpectedVersion: in.ExpectedVersion,
 			DryRun:          in.DryRun,
-		}, actorFromContext(ctx, "mcp"))
+		}, "mcp", claimedActorFromContext(ctx))
 		if err != nil {
 			return nil, StateSnapshot{}, err
 		}
@@ -261,13 +261,13 @@ func (m *Manager) NewMCPHandler() http.Handler {
 		Name:        "marv_rollback",
 		Description: "Roll back in-memory routing overrides to a prior version or explicitly reset to startup config.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in rollbackIn) (*mcp.CallToolResult, StateSnapshot, error) {
-		st, err := m.Rollback(RollbackRequest{
+		st, err := m.Rollback(ctx, RollbackRequest{
 			ToVersion:       in.ToVersion,
 			ResetToStartup:  in.ResetToStartup,
 			ClearDrains:     in.ClearDrains,
 			ExpectedVersion: in.ExpectedVersion,
 			DryRun:          in.DryRun,
-		}, actorFromContext(ctx, "mcp"))
+		}, "mcp", claimedActorFromContext(ctx))
 		if err != nil {
 			return nil, StateSnapshot{}, err
 		}

@@ -777,8 +777,12 @@ func (r *Router) resolveComplex(
 			}
 			break
 		}
+		var clfTok AcquireToken
 		if r.breaker != nil {
-			if ok, reason := r.breaker.Acquire(clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg); !ok {
+			var ok bool
+			var reason string
+			clfTok, ok, reason, _ = r.breaker.AcquireTokenWithRetryAfter(clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg)
+			if !ok {
 				clfErr = fmt.Errorf("classifier blocked %s: %s", clfTarget.CanonicalID, reason)
 				continue
 			}
@@ -789,11 +793,16 @@ func (r *Router) resolveComplex(
 		c, err := r.classifier.Classify(clfCtx, clfTarget, dec.LocalOnly, req.PromptExcerpt, surviving)
 		if r.breaker != nil {
 			if err == nil {
-				r.breaker.Release(clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg, 0, 0, OutcomeSuccess, "")
-			} else if ctx.Err() != nil {
-				r.breaker.Release(clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg, 0, 0, OutcomeAborted, "")
+				r.breaker.ReleaseWithToken(clfTok, clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg, 0, 0, OutcomeSuccess, "")
 			} else {
-				r.breaker.Release(clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg, 0, 0, OutcomeTransportError, "classifier_error")
+				outcome := OutcomeModelError
+				var ce *ClassifierError
+				if errors.As(err, &ce) {
+					outcome = ce.Outcome
+				} else if ctx.Err() != nil {
+					outcome = OutcomeAborted
+				}
+				r.breaker.ReleaseWithToken(clfTok, clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg, 0, 0, outcome, "classifier_error")
 			}
 		}
 		if err == nil {

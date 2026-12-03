@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,49 +56,50 @@ func TestManagerMutationsCycleRejectionCASAndRollback(t *testing.T) {
 	mgr, rt, cfg, _ := setupTestControl(t)
 
 	// 1. Rejects live cycle injection!
-	_, err := mgr.UpdateRoute(UpdateRouteRequest{
+	ctx := context.Background()
+	_, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel: "virtual/code-sub",
 		ClassName:    "deep",
 		Target:       "virtual/router-root",
-	}, "test")
+	}, "test", "")
 	if err == nil || !strings.Contains(err.Error(), "routing cycle detected") {
 		t.Fatalf("expected routing cycle rejected on live mutation, got: %v", err)
 	}
 
 	// 2. Rejects invalid fallback weight sums (!= 100)!
-	_, err = mgr.UpdateRoute(UpdateRouteRequest{
+	_, err = mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel: "virtual/fast",
 		Fallbacks: []config.FallbackTarget{
 			{Target: "llamacpp[yoshi]/qwen3.8-flash", Weight: 40},
 			{Target: "openai/gpt-5-mini", Weight: 40},
 		},
-	}, "test")
+	}, "test", "")
 	if err == nil || !strings.Contains(err.Error(), "weights must sum to 100") {
 		t.Fatalf("expected invalid weight sum rejected, got: %v", err)
 	}
 
 	// 3. Dry-run validates without mutating version or routing state.
 	st0 := mgr.State()
-	stDry, err := mgr.UpdateRoute(UpdateRouteRequest{
+	stDry, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel:    "virtual/fast",
 		Target:          "llamacpp[yoshi]/qwen3.8-flash",
 		ExpectedVersion: st0.Version,
 		DryRun:          true,
-	}, "test")
+	}, "test", "")
 	if err != nil || stDry.Version != st0.Version || len(stDry.Overrides) != 0 {
 		t.Fatalf("expected dry-run no-op, got st=%+v err=%v", stDry, err)
 	}
 
 	// 4. Live apply mutates in-memory routing immediately!
-	st1, err := mgr.UpdateRoute(UpdateRouteRequest{
+	st1, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel:    "virtual/fast",
 		Target:          "llamacpp[yoshi]/qwen3.8-flash",
 		ExpectedVersion: st0.Version,
-	}, "test")
+	}, "test", "")
 	if err != nil || st1.Version != st0.Version+1 {
 		t.Fatalf("expected live apply version bump, got st=%+v err=%v", st1, err)
 	}
-	dec, err := rt.Route(context.Background(), router.Request{
+	dec, err := rt.Route(ctx, router.Request{
 		VirtualKeySecret: cfg.VirtualKeys["dev-full"].Key,
 		RequestedModel:   "virtual/fast",
 	})
@@ -106,18 +108,18 @@ func TestManagerMutationsCycleRejectionCASAndRollback(t *testing.T) {
 	}
 
 	// 5. Stale CAS version returns ErrVersionConflict!
-	_, err = mgr.UpdateRoute(UpdateRouteRequest{
+	_, err = mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel:    "virtual/fast",
 		Target:          "openai/gpt-5-mini",
 		ExpectedVersion: st0.Version, // stale!
-	}, "test")
+	}, "test", "")
 	if !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("expected ErrVersionConflict, got: %v", err)
 	}
 
 	// 6. Drain + explicit Rollback{ResetToStartup: true, ClearDrains: true} restores startup config!
 	_, _ = mgr.DrainTarget("vllm[iapetus]", 5*time.Minute, "gpu hot", "test")
-	stRolled, err := mgr.Rollback(RollbackRequest{ResetToStartup: true, ClearDrains: true}, "test")
+	stRolled, err := mgr.Rollback(ctx, RollbackRequest{ResetToStartup: true, ClearDrains: true}, "test", "")
 	if err != nil || len(stRolled.Overrides) != 0 || len(stRolled.Drains) != 0 {
 		t.Fatalf("expected clean rollback, got st=%+v err=%v", stRolled, err)
 	}
@@ -182,20 +184,21 @@ virtual_providers:
 	}
 
 	// 1. Retargeting to a nonexistent model MUST fail even during dry-run!
-	if _, err := mgr.UpdateRoute(UpdateRouteRequest{
+	ctx := context.Background()
+	if _, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel: "virtual/s",
 		Target:       "cloud/nonexistent-typo",
 		DryRun:       true,
-	}, "test"); err == nil {
+	}, "test", ""); err == nil {
 		t.Fatalf("expected dry-run retarget to nonexistent model to fail")
 	}
 
 	// 2. Retargeting to cloud/other (listed by upstream /v1/models, not tracked at startup)
 	// MUST sync the catalog and route cleanly with zero 503s!
-	if _, err := mgr.UpdateRoute(UpdateRouteRequest{
+	if _, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel: "virtual/s",
 		Target:       "cloud/other",
-	}, "test"); err != nil {
+	}, "test", ""); err != nil {
 		t.Fatalf("retarget to cloud/other failed: %v", err)
 	}
 	entry, ok := cat.Get("cloud/other")
@@ -214,16 +217,17 @@ func TestControlPlaneOverrideMergeClearLocalFallbackAndTTL(t *testing.T) {
 	mgr.now = func() time.Time { return now }
 
 	// 1. Update target first, then update fallbacks only -> MUST merge and preserve target override!
-	if _, err := mgr.UpdateRoute(UpdateRouteRequest{
+	ctx := context.Background()
+	if _, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel: "virtual/fast",
 		Target:       "llamacpp[yoshi]/qwen3.8-flash",
-	}, "test"); err != nil {
+	}, "test", ""); err != nil {
 		t.Fatalf("update 1: %v", err)
 	}
-	st2, err := mgr.UpdateRoute(UpdateRouteRequest{
+	st2, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel: "virtual/fast",
 		Fallbacks:    []config.FallbackTarget{{Target: "openai/gpt-5-mini", Weight: 100}},
-	}, "test")
+	}, "test", "")
 	if err != nil {
 		t.Fatalf("update 2: %v", err)
 	}
@@ -233,29 +237,29 @@ func TestControlPlaneOverrideMergeClearLocalFallbackAndTTL(t *testing.T) {
 
 	// 2. Update local_fallback: cloud rejected, local accepted!
 	badLF := "openai/gpt-5-mini"
-	if _, err := mgr.UpdateRoute(UpdateRouteRequest{
+	if _, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel:  "virtual/fast",
 		LocalFallback: &badLF,
-	}, "test"); err == nil {
+	}, "test", ""); err == nil {
 		t.Fatalf("expected non-local local_fallback rejected")
 	}
 	goodLF := "llamacpp[yoshi]/qwen3.8-flash"
-	if _, err := mgr.UpdateRoute(UpdateRouteRequest{
+	if _, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel:  "virtual/fast",
 		LocalFallback: &goodLF,
-	}, "test"); err != nil {
+	}, "test", ""); err != nil {
 		t.Fatalf("expected valid local_fallback accepted, got %v", err)
 	}
 
 	// 3. Clear single override cleanly without affecting anything else!
-	stCleared, err := mgr.UpdateRoute(UpdateRouteRequest{
+	stCleared, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel:  "virtual/fast",
 		ClearOverride: true,
-	}, "test")
+	}, "test", "")
 	if err != nil || len(stCleared.Overrides) != 0 {
 		t.Fatalf("expected single override cleared, got st=%+v err=%v", stCleared, err)
 	}
-	dec, _ := rt.Route(context.Background(), router.Request{
+	dec, _ := rt.Route(ctx, router.Request{
 		VirtualKeySecret: cfg.VirtualKeys["dev-full"].Key,
 		RequestedModel:   "virtual/fast",
 	})
@@ -264,11 +268,11 @@ func TestControlPlaneOverrideMergeClearLocalFallbackAndTTL(t *testing.T) {
 	}
 
 	// 4. TTL-bounded route override auto-reverts once expired!
-	if _, err := mgr.UpdateRoute(UpdateRouteRequest{
+	if _, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
 		VirtualModel: "virtual/fast",
 		Target:       "llamacpp[yoshi]/qwen3.8-flash",
 		TTL:          "5m",
-	}, "test"); err != nil {
+	}, "test", ""); err != nil {
 		t.Fatalf("ttl update: %v", err)
 	}
 	now = now.Add(6 * time.Minute)
@@ -348,10 +352,10 @@ providers:
 	defer srv.Close()
 
 	// Seed an override so we can prove malformed rollback does NOT wipe it!
-	if _, err := mgr.UpdateRoute(UpdateRouteRequest{
+	if _, err := mgr.UpdateRoute(context.Background(), UpdateRouteRequest{
 		VirtualModel: "virtual/fast",
 		Target:       "llamacpp[yoshi]/qwen3.8-flash",
-	}, "seed"); err != nil {
+	}, "seed", ""); err != nil {
 		t.Fatalf("seed override: %v", err)
 	}
 
@@ -415,8 +419,106 @@ providers:
 	if respDrain.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on valid drain, got %d", respDrain.StatusCode)
 	}
-	if !strings.Contains(auditBuf.String(), "control_audit") || !strings.Contains(auditBuf.String(), "rest:ops-alice") {
-		t.Fatalf("expected structured slog audit entry with actor rest:ops-alice, got: %s", auditBuf.String())
+	if !strings.Contains(auditBuf.String(), "control_audit") || !strings.Contains(auditBuf.String(), `"actor":"rest"`) || !strings.Contains(auditBuf.String(), `"claimed_actor":"ops-alice"`) {
+		t.Fatalf("expected structured slog audit entry distinguishing actor=rest and claimed_actor=ops-alice, got: %s", auditBuf.String())
+	}
+	recentAudit := mgr.AuditLog(1)
+	if len(recentAudit) != 1 || recentAudit[0].Actor != "rest" || recentAudit[0].ClaimedActor != "ops-alice" {
+		t.Fatalf("expected AuditEntry{Actor: rest, ClaimedActor: ops-alice}, got %+v", recentAudit)
+	}
+}
+
+func TestControlPlaneDoesNotHoldMutexAcrossSlowUpstreamAndDrainHistory(t *testing.T) {
+	var slowModels atomic.Bool
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			if slowModels.Load() {
+				time.Sleep(350 * time.Millisecond)
+			}
+			w.Write([]byte(`{"data":[{"id":"m1"},{"id":"other"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upSrv.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+  admin_key: secret-key
+control_plane:
+  rest_enabled: true
+providers:
+  cloud:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + upSrv.URL + `
+    keys: ["k"]
+    passthrough: ["m1"]
+virtual_providers:
+  virtual:
+    models:
+      s:
+        type: simple
+        route:
+          target: cloud/m1
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.RefreshAll(context.Background())
+	slowModels.Store(true)
+
+	rt, _ := router.New(cfg, cat, nil)
+	mgr, err := NewManager(cfg, rt, cat, telemetry.New(cfg.Telemetry, nil))
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+
+	// Start a slow UpdateRoute whose catalog verification hits the 350ms upstream /v1/models.
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() {
+		_, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{
+			VirtualModel: "virtual/s",
+			Target:       "cloud/other",
+			DryRun:       true,
+		}, "rest", "ops-slow")
+		done <- err
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Concurrent State() and provider-level Drain() MUST NOT block on the slow upstream HTTP call!
+	t0 := time.Now()
+	_ = mgr.State()
+	if elapsed := time.Since(t0); elapsed > 150*time.Millisecond {
+		t.Fatalf("REGRESSION: State() blocked for %v while UpdateRoute verified slow upstream", elapsed)
+	}
+
+	t1 := time.Now()
+	_, drainSnap, err := mgr.Drain(ctx, DrainRequest{
+		Target: "cloud",
+		Reason: "urgent outage",
+	}, "rest", "ops-bob")
+	if err != nil {
+		t.Fatalf("concurrent Drain(cloud) failed: %v", err)
+	}
+	if elapsed := time.Since(t1); elapsed > 150*time.Millisecond {
+		t.Fatalf("REGRESSION: Drain(provider) blocked for %v while UpdateRoute verified slow upstream", elapsed)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("slow dry-run UpdateRoute failed: %v", err)
+	}
+
+	// Drain-bumped version MUST be recorded in rollback history so to_version succeeds.
+	if _, err := mgr.Rollback(ctx, RollbackRequest{ToVersion: drainSnap.Version}, "rest", ""); err != nil {
+		t.Fatalf("expected rollback to drain version %d to succeed, got: %v", drainSnap.Version, err)
 	}
 }
 

@@ -32,6 +32,7 @@ const (
 
 var (
 	errStreamIdleTimeout = errors.New("upstream SSE stream idle timeout exceeded")
+	errTTFTTimeout       = errors.New("upstream time-to-first-token timeout exceeded")
 	errModelKeyNotFound  = errors.New("top-level model field not found")
 	errDuplicateJSONKey  = errors.New("duplicate top-level JSON key")
 )
@@ -62,13 +63,15 @@ func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Ser
 		KeepAlive: 30 * time.Second,
 	}).DialContext
 
-	// Streaming requests apply TTFT as ResponseHeaderTimeout (first response byte/header).
+	// Streaming requests enforce a token-scaled pre-commit TTFT deadline across BOTH
+	// response headers AND the first SSE data event before committing status 200 downstream,
+	// so ResponseHeaderTimeout stays 0 here to avoid an unscaled header-only cutoff on large prefills.
 	streamTransport := &http.Transport{
 		DialContext:           dialFn,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: cfg.Server.Timeouts.TTFT.Duration,
+		ResponseHeaderTimeout: 0,
 		DisableCompression:    false,
 	}
 	// Non-streaming requests send headers only after generation completes, so do NOT apply TTFT
@@ -395,8 +398,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// Acquire circuit-breaker slot ONCE per candidate (outside multi-key retry loop so
 		// rotating across 3 rate-limited keys on one request cannot count as 3 breaker errors).
 		breaker := s.router.Breaker()
+		var brkTok router.AcquireToken
 		if breaker != nil {
-			if ok, reason, retryAfter := breaker.AcquireWithRetryAfter(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg); !ok {
+			var ok bool
+			var reason string
+			var retryAfter time.Duration
+			brkTok, ok, reason, retryAfter = breaker.AcquireTokenWithRetryAfter(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg)
+			if !ok {
 				lastErr = fmt.Errorf("circuit breaker blocked %s: %s", cand.CanonicalID, reason)
 				lastBreakerBlocked = true
 				if retryAfter > lastBreakerRetryAfter {
@@ -409,7 +417,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		releaseBreaker := func(ttft time.Duration, outcome router.ReleaseOutcome, failReason string) {
 			if breaker != nil && !released {
 				released = true
-				breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, ttft, ins.Capabilities.EstimatedInputTokens, outcome, failReason)
+				breaker.ReleaseWithToken(brkTok, cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, ttft, ins.Capabilities.EstimatedInputTokens, outcome, failReason)
 			}
 		}
 
@@ -470,8 +478,31 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 
 			attemptStart := time.Now()
+			// For streaming requests, enforce a token-scaled pre-commit TTFT timer spanning
+			// BOTH response headers AND the first SSE event so slow first tokens fail pre-commit
+			// and can fall back cleanly instead of emitting a 200 with an empty body.
+			var ttftTimer *time.Timer
+			ttftTimedOut := make(chan struct{}, 1)
+			if ins.Stream && s.ttftTTL > 0 {
+				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, 500*time.Millisecond, ins.Capabilities.EstimatedInputTokens)
+				ttftTimer = time.AfterFunc(ttftBudget, func() {
+					select {
+					case ttftTimedOut <- struct{}{}:
+					default:
+					}
+					attemptCancel()
+				})
+			}
+			stopTTFTTimer := func() {
+				if ttftTimer != nil {
+					ttftTimer.Stop()
+					ttftTimer = nil
+				}
+			}
+
 			upResp, err := client.Do(upReq)
 			if err != nil {
+				stopTTFTTimer()
 				attemptCancel()
 				// If downstream client disconnected, abort immediately without falling back
 				// and release the breaker as OutcomeAborted (neither success nor failure).
@@ -483,15 +514,24 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					s.telemetry.RecordDecision(rec)
 					return
 				}
-				s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, err)
-				candOutcome = router.OutcomeTransportError
-				candFailReason = "transport_error"
-				lastErr = err
+				select {
+				case <-ttftTimedOut:
+					candOutcome = router.OutcomeModelError
+					candFailReason = "ttft_timeout"
+					lastErr = errTTFTTimeout
+					break
+				default:
+					s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, err)
+					candOutcome = router.OutcomeTransportError
+					candFailReason = "transport_error"
+					lastErr = err
+				}
 				break
 			}
 
 			// Pre-first-byte retryable status check (401/402/408/429/5xx/529).
 			if isRetryableStatus(upResp.StatusCode) {
+				stopTTFTTimer()
 				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
 				retryAfter := catalog.ParseRetryAfterHeader(upResp.Header)
 				respHeaders := upResp.Header.Clone()
@@ -519,19 +559,49 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
-			// Commit boundary reached!
-			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
-				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
-				// Pin sticky session to the candidate that ACTUALLY served this request.
-				s.router.CommitSessionPin(dec, cand.CanonicalID)
-			}
-
-			rec.UpstreamProvider = cand.ProviderID
-			rec.UpstreamModel = cand.UpstreamModel
-			rec.StatusCode = upResp.StatusCode
-
 			isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 			if isSSE {
+				// Hold downstream commit until the first SSE `data:` line arrives within the pre-commit
+				// TTFT deadline so a stalled first token can still fall back cleanly instead of writing
+				// HTTP 200 with an empty body!
+				reader := bufio.NewReaderSize(upResp.Body, 32*1024)
+				initialLines, firstDataTTFT, firstContentTTFT, preErr := readInitialSSEEvent(reader, attemptStart, clientDialect)
+				stopTTFTTimer()
+
+				if preErr != nil {
+					upResp.Body.Close()
+					attemptCancel()
+					if r.Context().Err() != nil {
+						releaseBreaker(0, router.OutcomeAborted, "")
+						rec.StatusCode = 499
+						rec.Error = "client disconnected"
+						rec.DurationMs = time.Since(start).Milliseconds()
+						s.telemetry.RecordDecision(rec)
+						return
+					}
+					select {
+					case <-ttftTimedOut:
+						candOutcome = router.OutcomeModelError
+						candFailReason = "ttft_timeout"
+						lastErr = errTTFTTimeout
+					default:
+						s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, preErr)
+						candOutcome = router.OutcomeModelError
+						candFailReason = "empty_stream"
+						lastErr = preErr
+					}
+					break
+				}
+
+				// First SSE event arrived — commit boundary reached!
+				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+					s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+					s.router.CommitSessionPin(dec, cand.CanonicalID)
+				}
+				rec.UpstreamProvider = cand.ProviderID
+				rec.UpstreamModel = cand.UpstreamModel
+				rec.StatusCode = upResp.StatusCode
+
 				copySafeResponseHeaders(w.Header(), upResp.Header)
 				setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 				w.Header().Set("Cache-Control", "no-cache")
@@ -542,33 +612,43 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
 					rewriteModel = dec.RequestedModel
 				}
-				// Measure true TTFT up to the first SSE `data:` event inside streamSSE.
-				firstTokenTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, upResp.Body, rewriteModel, clientDialect)
+				// Flush buffered initial lines and stream the remainder strictly under stream_idle.
+				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect)
 				upResp.Body.Close()
 				attemptCancel()
 
-				if firstTokenTTFT > 0 {
-					rec.TTFTMs = firstTokenTTFT.Milliseconds()
+				if finalTTFT > 0 {
+					rec.TTFTMs = finalTTFT.Milliseconds()
 				}
 
 				if streamErr != nil {
 					if r.Context().Err() != nil {
-						releaseBreaker(firstTokenTTFT, router.OutcomeAborted, "")
+						releaseBreaker(finalTTFT, router.OutcomeAborted, "")
 						rec.StatusCode = 499
 						rec.Error = "client disconnected mid-stream"
 					} else {
-						releaseBreaker(firstTokenTTFT, router.OutcomeModelError, "stream_error")
+						releaseBreaker(finalTTFT, router.OutcomeModelError, "stream_error")
 						rec.StatusCode = http.StatusBadGateway
 						rec.Error = streamErr.Error()
 						s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, streamErr)
 					}
 				} else {
-					releaseBreaker(firstTokenTTFT, router.OutcomeSuccess, "")
+					releaseBreaker(finalTTFT, router.OutcomeSuccess, "")
 				}
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
 				return
 			}
+
+			// Non-SSE response: stop streaming TTFT timer (if any) and read with strict error + size-cap verification.
+			stopTTFTTimer()
+			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+				s.router.CommitSessionPin(dec, cand.CanonicalID)
+			}
+			rec.UpstreamProvider = cand.ProviderID
+			rec.UpstreamModel = cand.UpstreamModel
+			rec.StatusCode = upResp.StatusCode
 
 			// Non-SSE response: read with strict error + size-cap verification BEFORE writing status 200!
 			respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, maxResponseBodyBytes+1))
@@ -775,36 +855,140 @@ func fallbackReason(status int, err error) string {
 	return "fallback"
 }
 
-// streamSSE forwards an upstream SSE stream, measuring real TTFT up to the first
-// `data:` event, enforcing ttft/stream_idle timeouts, flushing on SSE event boundaries,
-// and optionally rewriting the `model` field in SSE JSON data payloads.
+// readInitialSSEEvent buffers lines until the first `data:` line arrives (before
+// downstream status 200 is committed), enabling pre-commit fallback on TTFT timeouts
+// or empty/broken SSE streams.
+func readInitialSSEEvent(
+	reader *bufio.Reader,
+	attemptStart time.Time,
+	dialect string,
+) (lines [][]byte, firstDataTTFT time.Duration, firstContentTTFT time.Duration, err error) {
+	const maxPreCommitBytes = 256 * 1024
+	totalBytes := 0
+	for {
+		line, rErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			totalBytes += len(line)
+			lines = append(lines, line)
+			trimmed := bytes.TrimSpace(line)
+			if bytes.HasPrefix(trimmed, []byte("data:")) {
+				elapsed := time.Since(attemptStart)
+				if elapsed <= 0 {
+					elapsed = time.Nanosecond
+				}
+				firstDataTTFT = elapsed
+				if isContentBearingSSEData(trimmed, dialect) {
+					firstContentTTFT = elapsed
+				}
+				return lines, firstDataTTFT, firstContentTTFT, nil
+			}
+			if totalBytes > maxPreCommitBytes {
+				return lines, 0, 0, errors.New("upstream SSE exceeded pre-commit buffer before first data event")
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return nil, 0, 0, errors.New("upstream SSE stream closed before first data event")
+			}
+			return nil, 0, 0, rErr
+		}
+	}
+}
+
+// isContentBearingSSEData reports whether an SSE `data:` line carries actual generated
+// content (text, reasoning, or tool call delta) rather than framing/keepalive events
+// (such as Anthropic `message_start`/`ping` or OpenAI role-only opening deltas).
+func isContentBearingSSEData(trimmedLine []byte, dialect string) bool {
+	payload := bytes.TrimSpace(bytes.TrimPrefix(trimmedLine, []byte("data:")))
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return false
+	}
+	if dialect == "anthropic" {
+		var ev struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(payload, &ev) != nil {
+			return false
+		}
+		return ev.Type == "content_block_delta"
+	}
+	var chunk struct {
+		Choices []struct {
+			Text  string `json:"text"`
+			Delta struct {
+				Content          string          `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"`
+				ToolCalls        json.RawMessage `json:"tool_calls"`
+				FunctionCall     json.RawMessage `json:"function_call"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(payload, &chunk) != nil {
+		return false
+	}
+	for _, ch := range chunk.Choices {
+		if ch.Text != "" || ch.Delta.Content != "" || ch.Delta.ReasoningContent != "" || ch.Delta.Reasoning != "" {
+			return true
+		}
+		if len(ch.Delta.ToolCalls) > 0 && string(ch.Delta.ToolCalls) != "null" && string(ch.Delta.ToolCalls) != "[]" {
+			return true
+		}
+		if len(ch.Delta.FunctionCall) > 0 && string(ch.Delta.FunctionCall) != "null" {
+			return true
+		}
+	}
+	return false
+}
+
+// streamSSE forwards buffered initial SSE lines followed by the rest of the upstream
+// SSE stream, enforcing stream_idle timeouts ONLY (never post-commit TTFT), flushing on
+// SSE event boundaries, measuring content-bearing TTFT, and optionally rewriting `model`.
 func (s *Server) streamSSE(
 	ctx context.Context,
 	cancelAttempt context.CancelFunc,
 	attemptStart time.Time,
 	w http.ResponseWriter,
-	body io.Reader,
+	reader *bufio.Reader,
+	initialLines [][]byte,
+	firstDataTTFT time.Duration,
+	firstContentTTFT time.Duration,
 	rewriteModel string,
 	dialect string,
 ) (time.Duration, error) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{}) // disable write deadline for long-running SSE streams
 
-	initialTimeout := s.streamIdleTTL
-	if s.ttftTTL > 0 {
-		rem := s.ttftTTL - time.Since(attemptStart)
-		if rem < time.Millisecond {
-			rem = time.Millisecond
+	pickTTFT := func() time.Duration {
+		if firstContentTTFT > 0 {
+			return firstContentTTFT
 		}
-		if initialTimeout <= 0 || rem < initialTimeout {
-			initialTimeout = rem
+		return firstDataTTFT
+	}
+
+	pendingFlush := false
+	for _, line := range initialLines {
+		if rewriteModel != "" {
+			line = rewriteSSEDataLineModel(line, rewriteModel, dialect)
 		}
+		if _, wErr := w.Write(line); wErr != nil {
+			return pickTTFT(), wErr
+		}
+		pendingFlush = true
+		if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+			_ = rc.Flush()
+			pendingFlush = false
+		}
+	}
+	if pendingFlush {
+		_ = rc.Flush()
+		pendingFlush = false
 	}
 
 	var idleTimer *time.Timer
 	idleTimedOut := make(chan struct{}, 1)
-	if initialTimeout > 0 {
-		idleTimer = time.AfterFunc(initialTimeout, func() {
+	if s.streamIdleTTL > 0 {
+		idleTimer = time.AfterFunc(s.streamIdleTTL, func() {
 			select {
 			case idleTimedOut <- struct{}{}:
 			default:
@@ -814,50 +998,30 @@ func (s *Server) streamSSE(
 		defer idleTimer.Stop()
 	}
 
-	reader := bufio.NewReaderSize(body, 32*1024)
-	pendingFlush := false
-	var firstTokenTTFT time.Duration
-	sawFirstToken := false
-
 	for {
 		if ctx.Err() != nil {
-			return firstTokenTTFT, ctx.Err()
+			return pickTTFT(), ctx.Err()
 		}
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if !sawFirstToken && bytes.HasPrefix(trimmed, []byte("data:")) {
-				sawFirstToken = true
-				firstTokenTTFT = time.Since(attemptStart)
-				if firstTokenTTFT <= 0 {
-					firstTokenTTFT = time.Nanosecond
-				}
-			}
 			if idleTimer != nil {
-				if sawFirstToken && s.streamIdleTTL > 0 {
-					idleTimer.Reset(s.streamIdleTTL)
-				} else if !sawFirstToken && initialTimeout > 0 {
-					// Keep waiting within the TTFT/initial budget until the first data: event arrives.
-					rem := s.streamIdleTTL
-					if s.ttftTTL > 0 {
-						ttftRem := s.ttftTTL - time.Since(attemptStart)
-						if ttftRem < time.Millisecond {
-							ttftRem = time.Millisecond
-						}
-						if rem <= 0 || ttftRem < rem {
-							rem = ttftRem
-						}
+				idleTimer.Reset(s.streamIdleTTL)
+			}
+			if firstContentTTFT == 0 {
+				trimmed := bytes.TrimSpace(line)
+				if bytes.HasPrefix(trimmed, []byte("data:")) && isContentBearingSSEData(trimmed, dialect) {
+					elapsed := time.Since(attemptStart)
+					if elapsed <= 0 {
+						elapsed = time.Nanosecond
 					}
-					if rem > 0 {
-						idleTimer.Reset(rem)
-					}
+					firstContentTTFT = elapsed
 				}
 			}
 			if rewriteModel != "" {
 				line = rewriteSSEDataLineModel(line, rewriteModel, dialect)
 			}
 			if _, wErr := w.Write(line); wErr != nil {
-				return firstTokenTTFT, wErr
+				return pickTTFT(), wErr
 			}
 			pendingFlush = true
 			// Flush at SSE event boundary (blank line: "\n" or "\r\n").
@@ -871,14 +1035,14 @@ func (s *Server) streamSSE(
 				_ = rc.Flush()
 			}
 			if errors.Is(err, io.EOF) {
-				return firstTokenTTFT, nil
+				return pickTTFT(), nil
 			}
 			select {
 			case <-idleTimedOut:
-				return firstTokenTTFT, errStreamIdleTimeout
+				return pickTTFT(), errStreamIdleTimeout
 			default:
 			}
-			return firstTokenTTFT, err
+			return pickTTFT(), err
 		}
 	}
 }
