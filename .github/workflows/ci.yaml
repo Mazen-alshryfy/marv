@@ -66,6 +66,7 @@ jobs:
       containers: ${{ github.event_name != 'pull_request' || steps.filter.outputs.containers == 'true' }}
       deps: ${{ github.event_name != 'pull_request' || steps.filter.outputs.deps == 'true' }}
       chart: ${{ github.event_name != 'pull_request' || steps.filter.outputs.chart == 'true' }}
+      workflows: ${{ github.event_name != 'pull_request' || steps.filter.outputs.workflows == 'true' }}
     steps:
       - name: Filter changed paths
         id: filter
@@ -90,12 +91,26 @@ jobs:
             deps:
               - 'go.mod'
               - 'go.sum'
+              # The audit is the `just audit` recipe: its pins and shape live
+              # in the justfile and _audit.yaml, so a change to either must
+              # not merge with the audit never having run.
+              - 'justfile'
+              - '.github/workflows/_audit.yaml'
             chart:
               - 'charts/**'
               - 'justfile'
+              # The chart job's own definition and the toolchain it installs:
+              # a PR that only bumps the helm pin must run chart-validate,
+              # not meet the publishing path on main as its first execution
+              # -- the same green-by-skip case the `code` filter rules out.
+              - '.github/workflows/_chart.yaml'
+              - '.github/actions/**'
+            workflows:
+              - '.github/**'
+              - 'justfile'
 
   # ------------------------------------------------------------------------
-  # Post-merge cancels pre-merge (ported from bejazzler's #186 fix).
+  # Post-merge cancels pre-merge.
   #
   # Merging a PR fires `push` on main while the PR's own `pull_request` run may
   # still be queued or executing. That run's verdict stopped mattering at the
@@ -214,6 +229,32 @@ jobs:
     permissions:
       contents: read
 
+  # actionlint over the suite, version-pinned via the justfile recipe so the
+  # "linted locally" claim cannot rot. Gated on the workflow/justfile paths:
+  # the lint signal stays separate from build-test's, and a docs-only PR
+  # pays nothing for it.
+  lint:
+    name: Lint workflows
+    needs: changes
+    if: needs.changes.outputs.workflows == 'true'
+    runs-on: shire
+    container:
+      image: golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up just
+        uses: ./.github/actions/setup-just
+
+      - name: Lint workflows
+        run: just lint-workflows
+
   # Audited on a PR only when the dependency graph actually changes. A newly
   # disclosed advisory against an unchanged tree should not block an unrelated
   # PR -- audit.yaml catches those weekly instead. A PR that edits
@@ -310,8 +351,8 @@ jobs:
   # Same trigger discipline as `container-publish`, and one dependency more:
   # the chart is the thing a deployment actually references, so publishing one
   # that names a commit whose images did not push would ship a release that
-  # cannot be installed. The chart's appVersion defaults to `latest` on this
-  # channel (see the justfile recipe), and `latest` only exists once the
+  # cannot be installed. The chart's appVersion is `sha-<full sha>` on this
+  # channel (see the justfile recipe), and that tag only exists once the
   # publish leg above has run -- so this chain is load-bearing, not tidy.
   #
   # NO VERSION IS PASSED. The justfile stamps
@@ -388,6 +429,7 @@ jobs:
     needs:
       - changes
       - build-test
+      - lint
       - audit
       - chart-validate
       - container-validate
