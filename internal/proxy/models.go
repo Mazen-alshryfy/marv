@@ -1,0 +1,211 @@
+package proxy
+
+import (
+	"encoding/json"
+	"net/http"
+	"sort"
+	"strconv"
+
+	"github.com/mwpastore/marv/internal/catalog"
+	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/router"
+)
+
+// marv has no real creation time for a model. The Anthropic Models API
+// documents created_at as possibly "set to an epoch value if the release date
+// is unknown", so every model reports the Unix epoch: stable across requests
+// and restarts, and recognisably a placeholder.
+const (
+	modelCreatedUnix    int64 = 0
+	modelCreatedRFC3339       = "1970-01-01T00:00:00Z"
+)
+
+// maxModelsPageLimit mirrors the Anthropic Models API's upper bound for limit.
+const maxModelsPageLimit = 1000
+
+// modelObject is one entry of GET /v1/models and the body of
+// GET /v1/models/{id}. It is a superset of the OpenAI Model object
+// (id, object, created, owned_by) and the Anthropic ModelInfo object
+// (id, type, display_name, created_at, lifecycle, capabilities,
+// deprecated_at, retires_at, line, max_input_tokens, max_tokens), plus marv's own
+// annotations. Both official SDKs ignore fields they do not declare.
+type modelObject struct {
+	ID string `json:"id"`
+
+	// OpenAI fields.
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	OwnedBy string `json:"owned_by"`
+
+	// Anthropic fields.
+	Type        string `json:"type"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   string `json:"created_at"`
+	Lifecycle   string `json:"lifecycle"`
+	// Always present, nullable in the Anthropic ModelInfo schema. marv knows
+	// none of capabilities (a different shape from marv_capabilities; a
+	// partial object would mislead), deprecated_at, retires_at or line, so
+	// they are always null. The token limits come from the catalog entry.
+	AnthropicCapabilities any     `json:"capabilities"`
+	DeprecatedAt          *string `json:"deprecated_at"`
+	RetiresAt             *string `json:"retires_at"`
+	Line                  *string `json:"line"`
+	MaxInputTokens        *int    `json:"max_input_tokens"`
+	MaxTokens             *int    `json:"max_tokens"`
+
+	// marv annotations.
+	MarvStatus       catalog.HealthStatus `json:"marv_status"`
+	MarvStatusReason string               `json:"marv_status_reason,omitempty"`
+	MarvLocal        bool                 `json:"marv_local"`
+	MarvVirtual      bool                 `json:"marv_virtual"`
+	MarvCapabilities *config.Capabilities `json:"marv_capabilities,omitempty"`
+}
+
+// modelList is the GET /v1/models envelope: the OpenAI list shape
+// (object, data) plus the Anthropic page fields (has_more, first_id, last_id).
+type modelList struct {
+	Object  string        `json:"object"`
+	Data    []modelObject `json:"data"`
+	HasMore bool          `json:"has_more"`
+	FirstID *string       `json:"first_id"`
+	LastID  *string       `json:"last_id"`
+}
+
+// anthropicTokenLimits maps marv capabilities onto Anthropic's
+// max_input_tokens and max_tokens. max_input_tokens is MaxInputTokens, or
+// ContextWindow when only that is known (input can never exceed the window;
+// llama.cpp discovery sets both to n_ctx). max_tokens is MaxOutputTokens.
+// Unknown limits are nil, emitted as JSON null.
+func anthropicTokenLimits(c *config.Capabilities) (maxInput, maxOutput *int) {
+	if c == nil {
+		return nil, nil
+	}
+	maxInput = c.MaxInputTokens
+	if maxInput == nil {
+		maxInput = c.ContextWindow
+	}
+	return maxInput, c.MaxOutputTokens
+}
+
+func newModelObject(e *catalog.ModelEntry) modelObject {
+	maxInput, maxOutput := anthropicTokenLimits(e.Capabilities)
+	return modelObject{
+		ID:               e.ID,
+		Object:           "model",
+		Created:          modelCreatedUnix,
+		OwnedBy:          e.Provider,
+		Type:             "model",
+		DisplayName:      e.ID,
+		CreatedAt:        modelCreatedRFC3339,
+		Lifecycle:        "active",
+		MaxInputTokens:   maxInput,
+		MaxTokens:        maxOutput,
+		MarvStatus:       e.Status,
+		MarvStatusReason: e.StatusReason,
+		MarvLocal:        e.Local,
+		MarvVirtual:      e.Virtual,
+		MarvCapabilities: e.Capabilities,
+	}
+}
+
+// visibleModels returns the exposed catalog entries the key may see, sorted
+// by ID (the order catalog.ListExposed guarantees).
+func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []modelObject {
+	entries := s.catalog.ListExposed()
+	data := make([]modelObject, 0, len(entries))
+	for _, e := range entries {
+		if !auth.AllowsModel(e.ID) {
+			continue
+		}
+		if healthyOnly && e.Status != catalog.StatusHealthy {
+			continue
+		}
+		data = append(data, newModelObject(e))
+	}
+	return data
+}
+
+func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
+	secret := extractAPIKey(r)
+	auth, err := s.router.AuthenticateWithSnapshot(secret)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	q := r.URL.Query()
+	afterID, beforeID := q.Get("after_id"), q.Get("before_id")
+	if afterID != "" && beforeID != "" {
+		writeJSONError(w, http.StatusBadRequest, "after_id and before_id are mutually exclusive")
+		return
+	}
+	limit := 0 // no limit: return the whole list as one page
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > maxModelsPageLimit {
+			writeJSONError(w, http.StatusBadRequest, "limit must be an integer between 1 and "+strconv.Itoa(maxModelsPageLimit))
+			return
+		}
+		limit = n
+	}
+
+	// Exposure, the key's allow-list and healthy_only are applied before
+	// pagination, so cursors only ever walk the list this key may see.
+	data := s.visibleModels(auth, q.Get("healthy_only") == "true")
+	page, hasMore := paginateModels(data, afterID, beforeID, limit)
+
+	out := modelList{Object: "list", Data: page, HasMore: hasMore}
+	if len(page) > 0 {
+		first, last := page[0].ID, page[len(page)-1].ID
+		out.FirstID, out.LastID = &first, &last
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// paginateModels slices data (sorted by ID) with Anthropic-style cursors.
+// Cursors are compared by ID rather than looked up, so a cursor that is not
+// (or is no longer) in the list still resumes at the position it would have
+// occupied. has_more reports whether more items exist in the paging
+// direction: after the page for after_id or no cursor, before it for
+// before_id. limit <= 0 means no limit.
+func paginateModels(data []modelObject, afterID, beforeID string, limit int) ([]modelObject, bool) {
+	start, end := 0, len(data)
+	switch {
+	case beforeID != "":
+		end = sort.Search(len(data), func(i int) bool { return data[i].ID >= beforeID })
+		if limit > 0 && end-limit > 0 {
+			start = end - limit
+		}
+		return data[start:end], start > 0
+	case afterID != "":
+		start = sort.Search(len(data), func(i int) bool { return data[i].ID > afterID })
+	}
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	return data[start:end], end < len(data)
+}
+
+// handleGetModel serves GET /v1/models/{id...}. The wildcard captures the
+// rest of the path, so IDs containing '/' work whether the client sends them
+// raw or percent-encoded. An ID that is not exposed or not allowed for the key
+// gets the same 404, so the endpoint reveals nothing the list does not.
+func (s *Server) handleGetModel(w http.ResponseWriter, r *http.Request) {
+	secret := extractAPIKey(r)
+	auth, err := s.router.AuthenticateWithSnapshot(secret)
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	id := r.PathValue("id")
+	for _, m := range s.visibleModels(auth, false) {
+		if m.ID == id {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(m)
+			return
+		}
+	}
+	writeJSONError(w, http.StatusNotFound, "model not found")
+}
