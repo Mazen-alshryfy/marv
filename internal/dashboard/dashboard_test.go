@@ -66,6 +66,7 @@ type fakeGitHub struct {
 	tokenHits    int      // requests to /login/oauth/access_token (must be on oauthURL)
 	apiHits      []string // paths served by apiURL
 	verifiers    []string
+	redirectURIs []string
 	grantedScope string
 }
 
@@ -74,6 +75,11 @@ type ghLogin struct {
 	// memberships maps an organisation to the membership state GitHub would
 	// report; an absent org answers 404 (not a member).
 	memberships map[string]string
+	// orgErrors optionally forces an HTTP error status (e.g. 403) for a
+	// specific organisation.
+	orgErrors map[string]int
+	avatarURL string
+	htmlURL   string
 }
 
 func newFakeGitHub(t *testing.T, in ghLogin, grantedScope string) *fakeGitHub {
@@ -108,6 +114,7 @@ func newFakeGitHub(t *testing.T, in ghLogin, grantedScope string) *fakeGitHub {
 		}
 		gh.mu.Lock()
 		gh.verifiers = append(gh.verifiers, v)
+		gh.redirectURIs = append(gh.redirectURIs, r.PostFormValue("redirect_uri"))
 		gh.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"access_token":"tok-1","token_type":"bearer","scope":%q}`, gh.grantedScope)
@@ -125,7 +132,15 @@ func newFakeGitHub(t *testing.T, in ghLogin, grantedScope string) *fakeGitHub {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/user" && r.Method == http.MethodGet:
-			fmt.Fprintf(w, `{"login":%q,"avatar_url":"https://avatars.githubusercontent.com/%s.png","html_url":"https://github.com/%s"}`, in.login, in.login, in.login)
+			avatar := in.avatarURL
+			if avatar == "" {
+				avatar = fmt.Sprintf("https://avatars.githubusercontent.com/%s.png", in.login)
+			}
+			htmlURL := in.htmlURL
+			if htmlURL == "" {
+				htmlURL = fmt.Sprintf("https://github.com/%s", in.login)
+			}
+			fmt.Fprintf(w, `{"login":%q,"avatar_url":%q,"html_url":%q}`, in.login, avatar, htmlURL)
 		case r.URL.Path == "/user/orgs":
 			// GitHub requires user or read:org here; marv must not depend on this
 			// endpoint (it is paginated at 30/page).
@@ -138,6 +153,10 @@ func newFakeGitHub(t *testing.T, in ghLogin, grantedScope string) *fakeGitHub {
 			org := strings.TrimPrefix(r.URL.Path, "/user/memberships/orgs/")
 			if unesc, err := url.PathUnescape(org); err == nil {
 				org = unesc
+			}
+			if status, forced := in.orgErrors[org]; forced {
+				http.Error(w, `{"message":"forced org error"}`, status)
+				return
 			}
 			state, ok := in.memberships[org]
 			if !ok {
@@ -590,27 +609,6 @@ func TestDashboardMetricsExtraction(t *testing.T) {
 
 // ---------- auth flow tests ----------
 
-func doWithCookie(t *testing.T, client *http.Client, method, targetURL, cookieName, cookieVal string) (int, http.Header, []byte) {
-	t.Helper()
-	req, err := http.NewRequest(method, targetURL, nil)
-	if err != nil {
-		t.Fatalf("build request: %v", err)
-	}
-	if cookieVal != "" {
-		req.AddCookie(&http.Cookie{Name: cookieName, Value: cookieVal})
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("request %s: %v", targetURL, err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	return resp.StatusCode, resp.Header, body
-}
-
 func TestDashboardAuthFlow(t *testing.T) {
 	gh := newFakeGitHub(t, ghLogin{login: "alice", memberships: map[string]string{"acme": "active"}}, "read:org")
 	fx := setupDash(t, gh, testDashCfg())
@@ -675,9 +673,11 @@ func TestDashboardAuthFlow(t *testing.T) {
 		t.Fatalf("expected session cookie after successful callback")
 	}
 
-	// PKCE: the verifier GitHub received must hash to the challenge we sent.
+	// PKCE & redirect_uri (RFC 6749 §4.1.3): the verifier GitHub received must
+	// hash to the challenge we sent, and redirect_uri must match authorize.
 	gh.mu.Lock()
 	verifiers := append([]string(nil), gh.verifiers...)
+	redirectURIs := append([]string(nil), gh.redirectURIs...)
 	gh.mu.Unlock()
 	if len(verifiers) == 0 {
 		t.Fatalf("fake github never received a code verifier")
@@ -685,6 +685,9 @@ func TestDashboardAuthFlow(t *testing.T) {
 	sum := sha256.Sum256([]byte(verifiers[0]))
 	if base64.RawURLEncoding.EncodeToString(sum[:]) != q.Get("code_challenge") {
 		t.Fatalf("PKCE mismatch: verifier does not hash to challenge")
+	}
+	if len(redirectURIs) == 0 || redirectURIs[0] != fx.dash.redirectURI() {
+		t.Fatalf("token exchange redirect_uri = %v, want %q", redirectURIs, fx.dash.redirectURI())
 	}
 
 	// The token exchange must go to the OAuth web host, never api.github.com
@@ -699,7 +702,7 @@ func TestDashboardAuthFlow(t *testing.T) {
 	}
 
 	// Session grants access to the API and UI.
-	status, _, body := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session)
+	status, _, body := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session)
 	if status != http.StatusOK {
 		t.Fatalf("expected 200 with session, got %d", status)
 	}
@@ -710,7 +713,7 @@ func TestDashboardAuthFlow(t *testing.T) {
 	if len(sv.Providers) != 6 {
 		t.Fatalf("expected 6 providers in API state, got %d", len(sv.Providers))
 	}
-	status, _, html := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/", sessionCookieName, session)
+	status, _, html := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/", sessionCookieName, session)
 	if status != http.StatusOK {
 		t.Fatalf("expected 200 UI with session, got %d", status)
 	}
@@ -718,17 +721,26 @@ func TestDashboardAuthFlow(t *testing.T) {
 		t.Fatalf("expected UI html, got: %s", string(html[:min(200, len(html))]))
 	}
 
-	// Session endpoint returns the public identity.
-	status, _, sessBody := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/session", sessionCookieName, session)
+	// Session endpoint returns only the public identity DTO (never jti/via/org/iat/exp).
+	status, _, sessBody := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/session", sessionCookieName, session)
 	if status != http.StatusOK {
 		t.Fatalf("expected 200 session, got %d", status)
 	}
-	var sessOut sessionPayload
+	var sessMap map[string]any
+	if err := json.Unmarshal(sessBody, &sessMap); err != nil {
+		t.Fatalf("decode session map: %v", err)
+	}
+	for _, forbidden := range []string{"jti", "via", "org", "iat", "exp"} {
+		if _, leaked := sessMap[forbidden]; leaked {
+			t.Fatalf("GET /dashboard/api/session leaked internal field %q: %s", forbidden, sessBody)
+		}
+	}
+	var sessOut SessionView
 	if err := json.Unmarshal(sessBody, &sessOut); err != nil {
 		t.Fatalf("decode session: %v", err)
 	}
-	if sessOut.Login != "alice" || sessOut.Avatar == "" {
-		t.Fatalf("expected session identity alice, got %+v", sessOut)
+	if sessOut.Login != "alice" || !strings.HasPrefix(sessOut.Avatar, "https://") {
+		t.Fatalf("expected session identity alice with https avatar, got %+v", sessOut)
 	}
 
 	// Bad state in the callback is rejected.
@@ -738,7 +750,7 @@ func TestDashboardAuthFlow(t *testing.T) {
 	}
 	resp3.Body.Close()
 	pending2, _ := cookieValue(resp3, pendingCookieName)
-	status, _, _ = doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/auth/callback?state=WRONG&code=good-code", pendingCookieName, pending2)
+	status, _, _ = do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/auth/callback?state=WRONG&code=good-code", pendingCookieName, pending2)
 	if status != http.StatusBadRequest {
 		t.Fatalf("expected 400 for state mismatch, got %d", status)
 	}
@@ -754,7 +766,7 @@ func TestDashboardAuthFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open pending3: %v", err)
 	}
-	status, _, _ = doWithCookie(t, client, http.MethodGet,
+	status, _, _ = do(t, client, http.MethodGet,
 		fx.srv.URL+"/dashboard/auth/callback?state="+url.QueryEscape(pp3.State)+"&code=bad-code",
 		pendingCookieName, pending3)
 	if status != http.StatusBadGateway {
@@ -763,7 +775,7 @@ func TestDashboardAuthFlow(t *testing.T) {
 
 	// Tampered session cookie is rejected.
 	tampered := session[:len(session)-4] + "AAAA"
-	status, _, _ = doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, tampered)
+	status, _, _ = do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, tampered)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for tampered cookie, got %d", status)
 	}
@@ -816,7 +828,7 @@ func TestDashboardAuthDenialAndOrgAllow(t *testing.T) {
 	if status2 != http.StatusFound || session2 == "" {
 		t.Fatalf("expected session for allowed org member, got status=%d session=%q", status2, session2)
 	}
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx2.srv.URL+"/dashboard/api/state", sessionCookieName, session2); st != http.StatusOK {
+	if st, _, _ := do(t, client, http.MethodGet, fx2.srv.URL+"/dashboard/api/state", sessionCookieName, session2); st != http.StatusOK {
 		t.Fatalf("expected 200 with org-allowed session, got %d", st)
 	}
 	if gh2.hitsFor("/user/memberships/orgs/acme") == 0 {
@@ -875,16 +887,24 @@ func loginAndCallbackCapture(t *testing.T, fx *dashFixture, client *http.Client)
 func TestDashboardSessionExpiry(t *testing.T) {
 	gh := newFakeGitHub(t, ghLogin{login: "alice"}, "")
 	cfg := testDashCfg()
-	cfg.SessionTTL = config.Duration{Duration: time.Millisecond}
+	cfg.SessionTTL = config.Duration{Duration: 30 * time.Minute}
 	fx := setupDash(t, gh, cfg)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	fx.dash.setClock(func() time.Time { return now })
+
 	client := noRedirectClient()
 	status, session := loginAndCallbackCapture(t, fx, client)
-	if status != http.StatusFound {
+	if status != http.StatusFound || session == "" {
 		t.Fatalf("expected successful login, got %d", status)
 	}
-	time.Sleep(10 * time.Millisecond)
-	status3, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session)
-	if status3 != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for expired session, got %d", status3)
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusOK {
+		t.Fatalf("expected 200 while within TTL, got %d", st)
+	}
+
+	// Advance clock past session_ttl without sleeping.
+	now = now.Add(30*time.Minute + time.Second)
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired session, got %d", st)
 	}
 }

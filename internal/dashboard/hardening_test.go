@@ -3,8 +3,10 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/control"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
 	dto "github.com/prometheus/client_model/go"
@@ -32,7 +36,7 @@ func TestDashboardLogoutRevokesReplayedCookie(t *testing.T) {
 	if session == "" {
 		t.Fatalf("expected a session cookie")
 	}
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusOK {
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusOK {
 		t.Fatalf("expected 200 before logout, got %d", st)
 	}
 
@@ -44,7 +48,7 @@ func TestDashboardLogoutRevokesReplayedCookie(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for a cookie replayed after logout, got %d", st)
 	}
 }
@@ -62,12 +66,12 @@ func TestDashboardUserSessionStillRevokedByUserListWhenOrgsConfigured(t *testing
 	if session == "" {
 		t.Fatalf("expected a session cookie")
 	}
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusOK {
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusOK {
 		t.Fatalf("expected 200 before the allow-list edit, got %d", st)
 	}
 
 	fx.dash.setConfig(func(c *config.DashboardConfig) { c.AllowedUsers = []string{"someone-else"} })
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after removing alice from allowed_users, got %d", st)
 	}
 }
@@ -87,7 +91,7 @@ func TestDashboardOrgSessionRefusedWhenNoOrgsConfigured(t *testing.T) {
 		t.Fatalf("expected a session cookie for an org member")
 	}
 	fx.dash.setConfig(func(c *config.DashboardConfig) { c.AllowedOrgs = nil })
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, session); st != http.StatusUnauthorized {
 		t.Fatalf("expected 401 once no allowed_orgs are configured, got %d", st)
 	}
 }
@@ -239,12 +243,12 @@ func TestDashboardSessionIssueTimeBoundedByTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, stale); st != http.StatusUnauthorized {
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, stale); st != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for a session older than session_ttl, got %d", st)
 	}
 
 	noSource, _ := fx.dash.cookies.sealSession(sessionPayload{Login: "alice", IAT: now, EXP: now + 3600})
-	if st, _, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, noSource); st != http.StatusUnauthorized {
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, noSource); st != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for a session without via/jti, got %d", st)
 	}
 }
@@ -278,7 +282,7 @@ func TestDashboardRoutesAndSecurityHeaders(t *testing.T) {
 	}
 
 	// An unknown API path must 404 as JSON, not serve HTML with a 200.
-	status, hdr, body := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/typo", sessionCookieName, sess)
+	status, hdr, body := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/typo", sessionCookieName, sess)
 	if status != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown API path, got %d: %s", status, body)
 	}
@@ -287,7 +291,7 @@ func TestDashboardRoutesAndSecurityHeaders(t *testing.T) {
 	}
 
 	// UI shell: CSP with a per-response nonce matching the inline script tag.
-	status, hdr, html := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/", sessionCookieName, sess)
+	status, hdr, html := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/", sessionCookieName, sess)
 	if status != http.StatusOK {
 		t.Fatalf("expected 200 for the UI, got %d", status)
 	}
@@ -313,7 +317,7 @@ func TestDashboardRoutesAndSecurityHeaders(t *testing.T) {
 	}
 
 	// A second response must get a different nonce.
-	if _, hdr2, _ := doWithCookie(t, client, http.MethodGet, fx.srv.URL+"/dashboard/", sessionCookieName, sess); hdr2.Get("Content-Security-Policy") == csp {
+	if _, hdr2, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/", sessionCookieName, sess); hdr2.Get("Content-Security-Policy") == csp {
 		t.Fatalf("the CSP nonce was reused across responses")
 	}
 }
@@ -355,25 +359,52 @@ func TestDashboardUIEscapesUpstreamStrings(t *testing.T) {
 		}
 	}
 
+	// Real rendered string fields from StateView and SessionView.
 	dangerous := []string{
-		"status_reason", "avatar_url", "base_url", "upstream_model", "requested_model",
-		"login", "target", "local_fallback", "pattern", "classifier_model",
+		"id", "name", "status_reason", "avatar", "html_url", "login",
+		"target", "local_fallback", "signals", "examples", "when", "scope",
+		"reason", "virtual_model", "class_name", "match", "as",
+		"provider_type", "type", "dialect", "dialects", "catch_all",
+		"response_model_mode", "escalation_policy", "ttl", "allowed_models",
+		"passthrough",
 	}
-	// DOM/event receivers reuse data field names (e.target) but carry no data.
-	skipRecv := map[string]bool{"e": true, "ev": true, "event": true, "window": true, "document": true, "this": true}
+	// DOM/event/element receivers reuse data field names (e.target, el.id) but
+	// carry no upstream data.
+	skipRecv := map[string]bool{
+		"e": true, "ev": true, "event": true, "window": true, "document": true,
+		"this": true, "active": true, "dataset": true, "tr": true, "btn": true,
+	}
 	for _, field := range dangerous {
 		for _, loc := range regexp.MustCompile(`\b(\w+)\.`+field+`\b`).FindAllStringSubmatchIndex(page, -1) {
 			if skipRecv[page[loc[2]:loc[3]]] {
 				continue
 			}
 			m := loc[:2]
-			before := page[max(0, m[0]-8):m[0]]
-			after := page[m[1]:min(len(page), m[1]+12)]
-			trimmed := strings.TrimRight(before, " \t")
-			escaped := strings.HasSuffix(trimmed, "esc(") || // interpolated through the escape
-				strings.HasPrefix(after, ".map(esc)") || // array form: examples.map(esc)
-				strings.HasSuffix(trimmed, "if (") // truthiness guard, not interpolation
-			if !escaped {
+			before := page[max(0, m[0]-28):m[0]]
+			after := page[m[1]:min(len(page), m[1]+20)]
+			trimmedBefore := strings.TrimRight(before, " \t")
+			trimmedAfter := strings.TrimLeft(after, " \t")
+			safe := strings.HasSuffix(trimmedBefore, "esc(") ||
+				strings.HasSuffix(trimmedBefore, "safeHTTPS(") ||
+				strings.HasSuffix(trimmedBefore, "if (") ||
+				strings.HasSuffix(trimmedBefore, "&&") ||
+				(strings.HasSuffix(trimmedBefore, "(") && strings.HasPrefix(trimmedAfter, "?")) ||
+				strings.HasSuffix(trimmedBefore, "[") || // map lookup: vmByID[m.id]
+				strings.HasSuffix(trimmedBefore, ".has(") || // expanded.has(m.id)
+				strings.HasSuffix(trimmedBefore, ".delete(") ||
+				strings.HasSuffix(trimmedBefore, ".add(") ||
+				strings.HasPrefix(trimmedAfter, ".map(esc)") ||
+				strings.HasPrefix(trimmedAfter, ".toLowerCase()") ||
+				strings.HasPrefix(trimmedAfter, ".length") ||
+				strings.HasPrefix(trimmedAfter, "===") ||
+				strings.HasPrefix(trimmedAfter, "!==") ||
+				strings.HasPrefix(trimmedAfter, "&&") ||
+				strings.HasPrefix(trimmedAfter, "?") ||
+				strings.HasPrefix(trimmedAfter, "] =") ||
+				strings.Contains(trimmedBefore, `routeBlock("class " +`) ||
+				strings.Contains(trimmedBefore, `routeBlock("catch_all",`) ||
+				(strings.Contains(trimmedBefore, "esc(") && strings.HasPrefix(trimmedAfter, "||"))
+			if !safe {
 				line := 1 + strings.Count(page[:m[0]], "\n")
 				t.Fatalf("UI interpolates .%s without escaping at line %d: ...%s%s...",
 					field, line, before, after)
@@ -693,4 +724,417 @@ func cumFor(bounds []float64, value float64) []uint64 {
 		}
 	}
 	return out
+}
+
+// ---------- round 2 regression tests ----------
+
+func TestDashboardMultiOrgSelectiveRevocationAndMaxTTL(t *testing.T) {
+	cfg := testDashCfg()
+	cfg.AllowedUsers = nil
+	cfg.AllowedOrgs = []string{"orgA", "orgB"}
+	cfg.SessionTTL = config.Duration{Duration: 12 * time.Hour}
+
+	ghA := newFakeGitHub(t, ghLogin{login: "alice", memberships: map[string]string{"orgA": "active"}}, "read:org")
+	fx := setupDash(t, ghA, cfg)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	fx.dash.setClock(func() time.Time { return now })
+	client := noRedirectClient()
+
+	stA, sessA := loginAndCallbackCapture(t, fx, client)
+	if stA != http.StatusFound || sessA == "" {
+		t.Fatalf("expected orgA login to succeed, got status=%d", stA)
+	}
+	// Also log in a second user via orgB.
+	ghB := newFakeGitHub(t, ghLogin{login: "bob", memberships: map[string]string{"orgB": "active"}}, "read:org")
+	fx.dash.setGitHubEndpoints(ghB.oauthURL, ghB.apiURL)
+	stB, sessB := loginAndCallbackCapture(t, fx, client)
+	if stB != http.StatusFound || sessB == "" {
+		t.Fatalf("expected orgB login to succeed, got status=%d", stB)
+	}
+
+	// Removing orgA from allowed_orgs while keeping orgB must cut off alice's
+	// orgA session immediately while bob's orgB session continues working.
+	fx.dash.setConfig(func(c *config.DashboardConfig) { c.AllowedOrgs = []string{"orgB"} })
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, sessA); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for orgA session after removing orgA, got %d", st)
+	}
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, sessB); st != http.StatusOK {
+		t.Fatalf("expected 200 for orgB session while orgB remains allowed, got %d", st)
+	}
+
+	// orgSessionMaxTTL (1h) must be enforced on verify against IAT even if a
+	// sealed cookie carries a longer EXP (and session_ttl is 12h).
+	forgedLongOrg, err := fx.dash.cookies.sealSession(sessionPayload{
+		Login: "bob", JTI: "jti-forged-org", Via: "org", Org: "orgB",
+		IAT: now.Add(-61 * time.Minute).Unix(),
+		EXP: now.Add(5 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("seal forged org session: %v", err)
+	}
+	if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, forgedLongOrg); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when org session exceeds orgSessionMaxTTL on verify, got %d", st)
+	}
+}
+
+func TestDashboardCookieSealerFailClosed(t *testing.T) {
+	for _, bad := range []string{"", "   ", "not-valid-base64!!!", "c2hvcnQ="} {
+		if _, err := newCookieSealer(bad); err == nil {
+			t.Fatalf("expected newCookieSealer(%q) to fail closed, got nil error", bad)
+		}
+	}
+
+	// Trimmed and whitespace-padded base64 secrets must derive the exact same key.
+	s1, err := newCookieSealer(testSecret)
+	if err != nil {
+		t.Fatalf("newCookieSealer(trimmed): %v", err)
+	}
+	s2, err := newCookieSealer("  " + testSecret + "\n")
+	if err != nil {
+		t.Fatalf("newCookieSealer(padded): %v", err)
+	}
+	tok, err := s1.sealSession(sessionPayload{Login: "alice", JTI: "j1", Via: "user", IAT: 1, EXP: 2})
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	if got, err := s2.openSession(tok); err != nil || got.Login != "alice" {
+		t.Fatalf("expected trimmed and padded secrets to match, got %+v err=%v", got, err)
+	}
+}
+
+func TestDashboardMetricsStatusZeroAndNoAliasDoubleCounting(t *testing.T) {
+	fx := setupDash(t, nil, testDashCfg())
+
+	// status=0 records transport/dial/TTFT-timeout failures before an HTTP
+	// status was received; it must increment BOTH Requests and Errors.
+	fx.tel.RecordDecision(telemetry.DecisionRecord{
+		Timestamp: time.Now(), RequestID: "r-net-err", VirtualKeyID: "dev-full",
+		RequestedModel: "vllm[iapetus]/qwen3.8-7b", UpstreamProvider: "vllm[iapetus]",
+		UpstreamModel: "qwen3.8-7b", StatusCode: 0, DurationMs: 500,
+	})
+	// Traffic served by an aliased upstream model must appear ONLY on the alias
+	// row, never duplicated onto the absorbed raw upstream row.
+	fx.tel.RecordDecision(telemetry.DecisionRecord{
+		Timestamp: time.Now(), RequestID: "r-alias", VirtualKeyID: "dev-full",
+		RequestedModel: "llamacpp[yoshi]/qwen3.8-vl", UpstreamProvider: "llamacpp[yoshi]",
+		UpstreamModel: "qwen3.8-vl-unsloth-ud", StatusCode: 200, DurationMs: 300,
+	})
+
+	s := fx.dash.buildState()
+	vllm := findModel(t, s, "vllm[iapetus]/qwen3.8-7b")
+	if vllm.Metrics == nil || vllm.Metrics.Requests != 1 || vllm.Metrics.Errors != 1 {
+		t.Fatalf("expected status=0 failure to count as 1 request & 1 error, got %+v", vllm.Metrics)
+	}
+	alias := findModel(t, s, "llamacpp[yoshi]/qwen3.8-vl")
+	if alias.Metrics == nil || alias.Metrics.Requests != 1 {
+		t.Fatalf("expected alias row to carry upstream metrics, got %+v", alias.Metrics)
+	}
+	raw := findModel(t, s, "llamacpp[yoshi]/qwen3.8-vl-unsloth-ud")
+	if raw.Metrics != nil {
+		t.Fatalf("absorbed raw upstream row must not duplicate alias metrics, got %+v", raw.Metrics)
+	}
+}
+
+func TestDashboardSnapshotEdgeCases(t *testing.T) {
+	t.Run("missingCapabilities handles nil caps without panicking", func(t *testing.T) {
+		gaps := missingCapabilities("openai", nil)
+		if len(gaps) != 7 {
+			t.Fatalf("expected 7 missing attrs for nil caps, got %d: %+v", len(gaps), gaps)
+		}
+		llamaGaps := missingCapabilities("llamacpp", nil)
+		if len(llamaGaps) != 7 {
+			t.Fatalf("expected 7 missing attrs for llamacpp nil caps, got %d", len(llamaGaps))
+		}
+	})
+
+	t.Run("0-hit failing alias stays visible and enters Health.Models", func(t *testing.T) {
+		srv := fakeProvider(t, `{"data":[{"id":"unrelated-model"}]}`)
+		cfg := &config.Config{
+			Version: 1,
+			Server: config.ServerConfig{
+				Listen: ":8080", MaxNestingDepth: 3, ResponseModelMode: "requested",
+				AllowAnonymous: true,
+				Timeouts:       config.TimeoutConfig{HealthCheck: config.Duration{Duration: 2 * time.Second}},
+			},
+			Providers: map[string]*config.ProviderConfig{
+				"remote": {
+					Type: "openai-compatible", Dialect: "openai", Dialects: []string{"openai"},
+					Local: false, BaseURL: srv.URL, Keys: []string{"k"},
+					Aliases: []config.AliasRule{{Match: "expected-model*", As: "expected"}},
+				},
+			},
+		}
+		if err := config.Validate(cfg); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		cat, err := catalog.New(cfg, nil)
+		if err != nil {
+			t.Fatalf("catalog: %v", err)
+		}
+		cat.RefreshAll(context.Background())
+		rt, err := router.New(cfg, cat, nil)
+		if err != nil {
+			t.Fatalf("router: %v", err)
+		}
+		dash, err := New(testDashCfg(), cat, rt, nil, nil, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("dashboard: %v", err)
+		}
+		s := dash.buildState()
+		alias := findModel(t, s, "remote/expected")
+		if !alias.Aliased || !alias.Visible || alias.Exposed || alias.Status != "unhealthy" {
+			t.Fatalf("expected 0-hit alias to be aliased+visible+unhealthy, got %+v", alias)
+		}
+		if s.Overview.ModelsFailing != 1 || len(s.Health.Models) != 1 || s.Health.Models[0].ID != "remote/expected" {
+			t.Fatalf("expected 0-hit alias in Health.Models, got overview=%+v health=%+v", s.Overview, s.Health.Models)
+		}
+	})
+
+	t.Run("StatusUnknown provider is excluded from Health.Providers", func(t *testing.T) {
+		cfg := loadFixture(t)
+		cat, err := catalog.New(cfg, nil)
+		if err != nil {
+			t.Fatalf("catalog: %v", err)
+		}
+		// Do NOT call RefreshAll: providers start at StatusUnknown.
+		rt, err := router.New(cfg, cat, nil)
+		if err != nil {
+			t.Fatalf("router: %v", err)
+		}
+		dash, err := New(testDashCfg(), cat, rt, nil, nil, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("dashboard: %v", err)
+		}
+		s := dash.buildState()
+		if len(s.Health.Providers) != 0 {
+			t.Fatalf("unprobed StatusUnknown providers must not appear in Health.Providers, got %+v", s.Health.Providers)
+		}
+	})
+
+	t.Run("buildState purges expired control override before reading router snapshot", func(t *testing.T) {
+		fx := setupDash(t, nil, testDashCfg())
+		st0 := fx.mgr.State()
+		if _, err := fx.mgr.UpdateRoute(context.Background(), control.UpdateRouteRequest{
+			VirtualModel: "virtual/fast", Target: "anthropic/claude-opus-5-5",
+			TTL: "15ms", ExpectedVersion: st0.Version,
+		}, "test", ""); err != nil {
+			t.Fatalf("update route: %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+		s := fx.dash.buildState()
+		if len(s.Health.Overrides) != 0 {
+			t.Fatalf("expected expired override purged, got %+v", s.Health.Overrides)
+		}
+		vm := findVM(t, s, "virtual/fast")
+		if vm.Route.Overridden || vm.Route.Target != "vllm[iapetus]/qwen3.8-7b" {
+			t.Fatalf("expected router snapshot to reflect reverted route after purge, got %+v", vm.Route)
+		}
+	})
+}
+
+type errRoundTripper struct{ err error }
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
+
+type bodyErrRoundTripper struct {
+	status int
+	err    error
+}
+
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+func (f failingReader) Close() error             { return nil }
+
+func (b bodyErrRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: b.status,
+		Body:       failingReader{err: b.err},
+		Header:     make(http.Header),
+	}, nil
+}
+
+func TestDashboardAuthAndRouteHardeningEdgeCases(t *testing.T) {
+	client := noRedirectClient()
+
+	t.Run("deny clears pending cookie", func(t *testing.T) {
+		gh := newFakeGitHub(t, ghLogin{login: "mallory"}, "")
+		fx := setupDash(t, gh, testDashCfg())
+		resp, err := client.Get(fx.srv.URL + "/dashboard/login")
+		if err != nil {
+			t.Fatalf("login: %v", err)
+		}
+		resp.Body.Close()
+		pending, _ := cookieValue(resp, pendingCookieName)
+		req, _ := http.NewRequest(http.MethodGet, fx.srv.URL+"/dashboard/auth/callback?state=WRONG&code=x", nil)
+		req.AddCookie(&http.Cookie{Name: pendingCookieName, Value: pending})
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("callback: %v", err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", res.StatusCode)
+		}
+		cleared := false
+		for _, c := range res.Cookies() {
+			if c.Name == pendingCookieName && c.MaxAge < 0 {
+				cleared = true
+			}
+		}
+		if !cleared {
+			t.Fatalf("expected deny() to clear pending cookie, cookies=%+v", res.Cookies())
+		}
+	})
+
+	t.Run("multi-org fallback succeeds past earlier org 403", func(t *testing.T) {
+		cfg := testDashCfg()
+		cfg.AllowedUsers = nil
+		cfg.AllowedOrgs = []string{"org-unapproved", "org-ok"}
+		gh := newFakeGitHub(t, ghLogin{
+			login:       "carol",
+			orgErrors:   map[string]int{"org-unapproved": http.StatusForbidden},
+			memberships: map[string]string{"org-ok": "active"},
+		}, "read:org")
+		fx := setupDash(t, gh, cfg)
+		st, sess := loginAndCallbackCapture(t, fx, client)
+		if st != http.StatusFound || sess == "" {
+			t.Fatalf("expected login to succeed via org-ok despite 403 on org-unapproved, got status=%d", st)
+		}
+		if st2, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, sess); st2 != http.StatusOK {
+			t.Fatalf("expected 200 with org-ok session, got %d", st2)
+		}
+	})
+
+	t.Run("orgMembershipActive returns read error even on 404 status", func(t *testing.T) {
+		wantErr := errors.New("connection reset")
+		gc := newGitHubClient("c", "s", &http.Client{Transport: bodyErrRoundTripper{status: http.StatusNotFound, err: wantErr}})
+		if _, err := gc.orgMembershipActive(context.Background(), "tok", "acme"); !errors.Is(err, wantErr) {
+			t.Fatalf("expected body read error %v, got %v", wantErr, err)
+		}
+		gc2 := newGitHubClient("c", "s", &http.Client{Transport: errRoundTripper{err: wantErr}})
+		if _, err := gc2.orgMembershipActive(context.Background(), "tok", "acme"); !errors.Is(err, wantErr) {
+			t.Fatalf("expected transport error %v, got %v", wantErr, err)
+		}
+	})
+
+	t.Run("non-https avatar_url and html_url are stripped", func(t *testing.T) {
+		gh := newFakeGitHub(t, ghLogin{
+			login:     "alice",
+			avatarURL: "http://insecure.example/a.png",
+			htmlURL:   "javascript:alert(1)",
+		}, "")
+		fx := setupDash(t, gh, testDashCfg())
+		st, sess := loginAndCallbackCapture(t, fx, client)
+		if st != http.StatusFound || sess == "" {
+			t.Fatalf("expected login success, got %d", st)
+		}
+		st2, _, body := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/session", sessionCookieName, sess)
+		if st2 != http.StatusOK {
+			t.Fatalf("expected 200 session, got %d", st2)
+		}
+		var view SessionView
+		if err := json.Unmarshal(body, &view); err != nil {
+			t.Fatalf("unmarshal session: %v", err)
+		}
+		if view.Avatar != "" || view.HTMLURL != "" {
+			t.Fatalf("expected non-https avatar/html_url stripped, got %+v", view)
+		}
+	})
+
+	t.Run("route hygiene, Allow header, security headers, and logout CSRF protection", func(t *testing.T) {
+		fx := setupDash(t, nil, testDashCfg())
+		sess, err := fx.dash.cookies.sealSession(sessionPayload{
+			Login: "alice", JTI: "jti-route", Via: "user",
+			IAT: time.Now().Unix(), EXP: time.Now().Add(time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("seal: %v", err)
+		}
+
+		// GET /dashboard redirects to /dashboard/ with security headers.
+		st, hdr, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard", sessionCookieName, sess)
+		if st != http.StatusFound || hdr.Get("Location") != "/dashboard/" {
+			t.Fatalf("expected GET /dashboard -> 302 /dashboard/, got %d %q", st, hdr.Get("Location"))
+		}
+		if hdr.Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("expected security headers on /dashboard redirect, got %+v", hdr)
+		}
+
+		// GET /dashboard/bogus returns 404 (not 200 HTML) with security headers.
+		st, hdr, _ = do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/bogus", sessionCookieName, sess)
+		if st != http.StatusNotFound {
+			t.Fatalf("expected 404 for /dashboard/bogus, got %d", st)
+		}
+		if hdr.Get("X-Frame-Options") != "DENY" || hdr.Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected security headers on 404, got %+v", hdr)
+		}
+
+		// PUT /dashboard/logout returns 405 with Allow: POST (not GET, HEAD, POST).
+		st, hdr, _ = do(t, client, http.MethodPut, fx.srv.URL+"/dashboard/logout", sessionCookieName, sess)
+		if st != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405 for PUT /dashboard/logout, got %d", st)
+		}
+		if allow := hdr.Get("Allow"); allow != http.MethodPost {
+			t.Fatalf("expected Allow: POST for PUT /dashboard/logout, got %q", allow)
+		}
+		if hdr.Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("expected security headers on 405, got %+v", hdr)
+		}
+
+		// POST /dashboard/api/state returns 405 with security headers.
+		st, hdr, _ = do(t, client, http.MethodPost, fx.srv.URL+"/dashboard/api/state", sessionCookieName, sess)
+		if st != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405 for POST /dashboard/api/state, got %d", st)
+		}
+		if hdr.Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("expected security headers on API 405, got %+v", hdr)
+		}
+
+		// Cross-site / sibling-subdomain POST /dashboard/logout rejected with 403.
+		for _, tc := range []struct {
+			name   string
+			header string
+			val    string
+		}{
+			{"cross-site Sec-Fetch-Site", "Sec-Fetch-Site", "cross-site"},
+			{"same-site sibling subdomain", "Sec-Fetch-Site", "same-site"},
+			{"foreign Origin", "Origin", "https://evil.example"},
+		} {
+			req, _ := http.NewRequest(http.MethodPost, fx.srv.URL+"/dashboard/logout", nil)
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
+			req.Header.Set(tc.header, tc.val)
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: expected 403 CSRF rejection, got %d", tc.name, res.StatusCode)
+			}
+			if res.Header.Get("X-Frame-Options") != "DENY" {
+				t.Fatalf("%s: expected security headers on 403, got %+v", tc.name, res.Header)
+			}
+		}
+		// Session must still be valid after rejected CSRF logout attempts.
+		if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, sess); st != http.StatusOK {
+			t.Fatalf("rejected CSRF logout must not revoke session, got %d", st)
+		}
+
+		// Same-origin POST /dashboard/logout succeeds and revokes the session.
+		req, _ := http.NewRequest(http.MethodPost, fx.srv.URL+"/dashboard/logout", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("same-origin logout: %v", err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusFound {
+			t.Fatalf("expected 302 on same-origin logout, got %d", res.StatusCode)
+		}
+		if st, _, _ := do(t, client, http.MethodGet, fx.srv.URL+"/dashboard/api/state", sessionCookieName, sess); st != http.StatusUnauthorized {
+			t.Fatalf("expected session revoked after same-origin logout, got %d", st)
+		}
+	})
 }
