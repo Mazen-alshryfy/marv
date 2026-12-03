@@ -807,3 +807,57 @@ func TestCircuitBreakerPreTripReleaseDoesNotDecideHalfOpenCanary(t *testing.T) {
 		}
 	}
 }
+
+func TestCircuitBreakerSupersededCanaryDoesNotDecideVerdict(t *testing.T) {
+	cb := NewCircuitBreaker(config.CircuitBreakersConfig{
+		Default: config.CircuitBreakerPolicy{
+			ConsecutiveErrors: 2,
+			Cooldown:          config.Duration{Duration: 10 * time.Second},
+		},
+	}, nil)
+	now := time.Now()
+	cb.now = func() time.Time { return now }
+	cb.canaryTTL = time.Minute
+	pCfg := &config.ProviderConfig{Local: false}
+
+	for i := 0; i < 2; i++ {
+		tok, _, _, _ := cb.AcquireTokenWithRetryAfter("p/m", "p", pCfg)
+		cb.ReleaseWithToken(tok, "p/m", "p", pCfg, 0, 0, OutcomeModelError, "500")
+	}
+
+	// First canary is a long stream that outlives the canary deadline.
+	now = now.Add(11 * time.Second)
+	first, ok, reason, _ := cb.AcquireTokenWithRetryAfter("p/m", "p", pCfg)
+	if !ok || !first.modelCanary {
+		t.Fatalf("expected first canary, got ok=%v reason=%s", ok, reason)
+	}
+	now = now.Add(2 * time.Minute)
+	second, ok, reason, _ := cb.AcquireTokenWithRetryAfter("p/m", "p", pCfg)
+	if !ok || !second.modelCanary {
+		t.Fatalf("expected a second canary after the deadline lapsed, got ok=%v reason=%s", ok, reason)
+	}
+
+	// The superseded canary finishing must neither close the scope nor free the canary slot.
+	cb.ReleaseWithToken(first, "p/m", "p", pCfg, 0, 0, OutcomeSuccess, "")
+	if ok, _ := cb.Allow("p/m", "p", pCfg); ok {
+		t.Fatalf("superseded canary closed the scope or cleared the current canary's claim")
+	}
+	if st := scopeState(cb, "model:p/m"); st != BreakerHalfOpen {
+		t.Fatalf("expected half_open while the current canary is in flight, got %s", st)
+	}
+
+	// The current canary still decides.
+	cb.ReleaseWithToken(second, "p/m", "p", pCfg, 0, 0, OutcomeSuccess, "")
+	if st := scopeState(cb, "model:p/m"); st != BreakerClosed {
+		t.Fatalf("expected current canary success to close the scope, got %s", st)
+	}
+}
+
+func scopeState(cb *CircuitBreaker, scope string) BreakerState {
+	for _, st := range cb.Snapshot() {
+		if st.Scope == scope {
+			return st.State
+		}
+	}
+	return ""
+}

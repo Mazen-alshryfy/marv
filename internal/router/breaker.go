@@ -46,6 +46,13 @@ const (
 type AcquireToken struct {
 	modelCanary  bool
 	sharedCanary bool
+	// Canary generations claimed on each scope. A scope's generation advances every time a
+	// canary is claimed, so a canary that outlived the canary deadline and was superseded
+	// no longer matches and cannot decide the verdict or clear its successor's claim.
+	modelGen  uint64
+	sharedGen uint64
+	// anyGen marks the token-less Release helper, which matches whatever canary is current.
+	anyGen bool
 }
 
 // DrainEntry records a manual or agent-initiated temporary drain on a provider or model.
@@ -76,6 +83,7 @@ type scopeEntry struct {
 	openUntil         time.Time
 	halfOpenCanary    bool
 	halfOpenCanaryAt  time.Time
+	canaryGen         uint64
 }
 
 // providerSlotState tracks per-provider in-flight concurrency and slot hysteresis
@@ -463,10 +471,13 @@ func (cb *CircuitBreaker) AcquireTokenWithRetryAfter(canonicalID, providerID str
 			claimedCanary = true
 		}
 		if claimedCanary {
+			e.canaryGen++
 			if key == sharedKey {
 				tok.sharedCanary = true
+				tok.sharedGen = e.canaryGen
 			} else {
 				tok.modelCanary = true
+				tok.modelGen = e.canaryGen
 			}
 		}
 		e.inFlight++
@@ -482,7 +493,7 @@ func (cb *CircuitBreaker) AcquireTokenWithRetryAfter(canonicalID, providerID str
 // Release records request outcome without a canary token (compatibility helper for tests
 // that record outcomes directly without an AcquireToken).
 func (cb *CircuitBreaker) Release(canonicalID, providerID string, pCfg *config.ProviderConfig, ttft time.Duration, estInputTokens int, outcome ReleaseOutcome, failReason string) {
-	cb.ReleaseWithToken(AcquireToken{modelCanary: true, sharedCanary: true}, canonicalID, providerID, pCfg, ttft, estInputTokens, outcome, failReason)
+	cb.ReleaseWithToken(AcquireToken{modelCanary: true, sharedCanary: true, anyGen: true}, canonicalID, providerID, pCfg, ttft, estInputTokens, outcome, failReason)
 }
 
 // ReleaseWithToken records request outcome, streaming TTFT, and updates circuit breaker state,
@@ -517,6 +528,14 @@ func (cb *CircuitBreaker) ReleaseWithToken(tok AcquireToken, canonicalID, provid
 		}
 
 		isCanary := (!isShared && tok.modelCanary) || (isShared && tok.sharedCanary)
+		if isCanary && !tok.anyGen {
+			gen := tok.modelGen
+			if isShared {
+				gen = tok.sharedGen
+			}
+			// A canary superseded after the canary deadline is just an ordinary request now.
+			isCanary = gen == e.canaryGen
+		}
 
 		// If the scope is Half-Open and this attempt did NOT claim the canary (e.g. a
 		// pre-trip request finishing during recovery), do NOT clear halfOpenCanary and

@@ -36,12 +36,15 @@ type ServerConfig struct {
 }
 
 type TimeoutConfig struct {
-	Dial        Duration `yaml:"dial"`
-	TTFT        Duration `yaml:"ttft"`
-	NonStream   Duration `yaml:"non_stream"`
-	StreamIdle  Duration `yaml:"stream_idle"`
-	Classifier  Duration `yaml:"classifier"`
-	HealthCheck Duration `yaml:"health_check"`
+	Dial Duration `yaml:"dial"`
+	TTFT Duration `yaml:"ttft"`
+	// TTFTPer1kTokens extends the streaming first-event deadline by this much per 1k
+	// estimated input tokens, so long-context prefills are not cut off by a flat ttft.
+	TTFTPer1kTokens Duration `yaml:"ttft_per_1k_tokens"`
+	NonStream       Duration `yaml:"non_stream"`
+	StreamIdle      Duration `yaml:"stream_idle"`
+	Classifier      Duration `yaml:"classifier"`
+	HealthCheck     Duration `yaml:"health_check"`
 }
 
 type TelemetryConfig struct {

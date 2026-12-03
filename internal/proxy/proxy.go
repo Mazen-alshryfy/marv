@@ -47,6 +47,7 @@ type Server struct {
 	streamClient    *http.Client
 	nonStreamClient *http.Client
 	ttftTTL         time.Duration
+	ttftPer1k       time.Duration
 	nonStreamTTL    time.Duration
 	streamIdleTTL   time.Duration
 }
@@ -104,6 +105,7 @@ func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Ser
 		streamClient:    &http.Client{Transport: streamTransport, CheckRedirect: noRedirect},
 		nonStreamClient: &http.Client{Transport: nonStreamTransport, CheckRedirect: noRedirect},
 		ttftTTL:         cfg.Server.Timeouts.TTFT.Duration,
+		ttftPer1k:       cfg.Server.Timeouts.TTFTPer1kTokens.Duration,
 		nonStreamTTL:    nonStreamTTL,
 		streamIdleTTL:   streamIdleTTL,
 	}
@@ -481,28 +483,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// For streaming requests, enforce a token-scaled pre-commit TTFT timer spanning
 			// BOTH response headers AND the first SSE event so slow first tokens fail pre-commit
 			// and can fall back cleanly instead of emitting a 200 with an empty body.
-			var ttftTimer *time.Timer
-			ttftTimedOut := make(chan struct{}, 1)
+			var ttft *ttftDeadline
 			if ins.Stream && s.ttftTTL > 0 {
-				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, 500*time.Millisecond, ins.Capabilities.EstimatedInputTokens)
-				ttftTimer = time.AfterFunc(ttftBudget, func() {
-					select {
-					case ttftTimedOut <- struct{}{}:
-					default:
-					}
-					attemptCancel()
-				})
+				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, s.ttftPer1k, ins.Capabilities.EstimatedInputTokens)
+				ttft = newTTFTDeadline(ttftBudget, attemptCancel)
 			}
-			stopTTFTTimer := func() {
-				if ttftTimer != nil {
-					ttftTimer.Stop()
-					ttftTimer = nil
-				}
-			}
+			// stopTTFTTimer disarms the deadline and reports whether it had already fired
+			// (in which case the attempt context is cancelled and must not be committed).
+			stopTTFTTimer := func() bool { return ttft.Stop() }
 
 			upResp, err := client.Do(upReq)
 			if err != nil {
-				stopTTFTTimer()
+				ttftFired := stopTTFTTimer()
 				attemptCancel()
 				// If downstream client disconnected, abort immediately without falling back
 				// and release the breaker as OutcomeAborted (neither success nor failure).
@@ -514,13 +506,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					s.telemetry.RecordDecision(rec)
 					return
 				}
-				select {
-				case <-ttftTimedOut:
+				if ttftFired {
 					candOutcome = router.OutcomeModelError
 					candFailReason = "ttft_timeout"
 					lastErr = errTTFTTimeout
-					break
-				default:
+				} else {
 					s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, err)
 					candOutcome = router.OutcomeTransportError
 					candFailReason = "transport_error"
@@ -566,7 +556,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				// HTTP 200 with an empty body!
 				reader := bufio.NewReaderSize(upResp.Body, 32*1024)
 				initialLines, firstDataTTFT, firstContentTTFT, preErr := readInitialSSEEvent(reader, attemptStart, clientDialect)
-				stopTTFTTimer()
+				// If the deadline fired in the instant between the first event arriving and the
+				// timer being disarmed, the attempt context is already cancelled: treat it as a
+				// pre-commit timeout rather than committing a 200 on a dead stream.
+				ttftFired := stopTTFTTimer()
+				if preErr == nil && ttftFired {
+					preErr = errTTFTTimeout
+				}
 
 				if preErr != nil {
 					upResp.Body.Close()
@@ -579,12 +575,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						s.telemetry.RecordDecision(rec)
 						return
 					}
-					select {
-					case <-ttftTimedOut:
+					if ttftFired {
 						candOutcome = router.OutcomeModelError
 						candFailReason = "ttft_timeout"
 						lastErr = errTTFTTimeout
-					default:
+					} else {
 						s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, preErr)
 						candOutcome = router.OutcomeModelError
 						candFailReason = "empty_stream"
@@ -641,7 +636,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 
 			// Non-SSE response: stop streaming TTFT timer (if any) and read with strict error + size-cap verification.
-			stopTTFTTimer()
+			// Nothing has been written downstream yet, so a deadline that fired just as headers
+			// arrived is still a clean pre-commit timeout.
+			if stopTTFTTimer() {
+				upResp.Body.Close()
+				attemptCancel()
+				candOutcome = router.OutcomeModelError
+				candFailReason = "ttft_timeout"
+				lastErr = errTTFTTimeout
+				break
+			}
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 				s.router.CommitSessionPin(dec, cand.CanonicalID)
@@ -753,6 +757,17 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		return
 	}
 
+	if errors.Is(lastErr, errTTFTTimeout) {
+		// The last candidate was alive but too slow to produce a first token: say so with a
+		// 504 so callers can tell "slow upstream" from "broken upstream".
+		rec.StatusCode = http.StatusGatewayTimeout
+		rec.Error = lastErr.Error()
+		rec.DurationMs = time.Since(start).Milliseconds()
+		s.telemetry.RecordDecision(rec)
+		writeJSONError(w, http.StatusGatewayTimeout, "upstream did not produce a first token within the time-to-first-token deadline")
+		return
+	}
+
 	rec.StatusCode = http.StatusBadGateway
 	if lastErr != nil {
 		rec.Error = lastErr.Error()
@@ -853,6 +868,31 @@ func fallbackReason(status int, err error) string {
 		return "transport_error"
 	}
 	return "fallback"
+}
+
+// ttftDeadline cancels an upstream attempt if no first event arrives in time. Stop reports
+// whether the deadline had already fired, so callers never commit a response on an attempt
+// whose context the deadline has cancelled.
+type ttftDeadline struct {
+	timer *time.Timer
+	fired bool
+}
+
+func newTTFTDeadline(budget time.Duration, cancel context.CancelFunc) *ttftDeadline {
+	return &ttftDeadline{timer: time.AfterFunc(budget, cancel)}
+}
+
+// Stop disarms the deadline. It returns true if the deadline fired before it was stopped.
+// It is safe on a nil receiver and reports the same answer when called more than once.
+func (d *ttftDeadline) Stop() bool {
+	if d == nil {
+		return false
+	}
+	if d.timer != nil {
+		d.fired = !d.timer.Stop()
+		d.timer = nil
+	}
+	return d.fired
 }
 
 // readInitialSSEEvent buffers lines until the first `data:` line arrives (before

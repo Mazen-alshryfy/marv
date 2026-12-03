@@ -1187,9 +1187,137 @@ virtual_providers:
 		t.Fatalf("expected content-bearing SSE TTFT >= 90ms (skipping 5ms role-only delta), got %+v", recent)
 	}
 
-	// 2. Single-candidate stalled SSE stream MUST return 502 (NEVER 200 with empty body)!
+	// 2. Single-candidate stalled SSE stream MUST return 504 (NEVER 200 with empty body)!
 	resp2, body2 := postStream("p1/stalled")
-	if resp2.StatusCode != http.StatusBadGateway {
-		t.Fatalf("REGRESSION: expected 502 on stalled single-candidate SSE stream, got status=%d body=%q", resp2.StatusCode, body2)
+	if resp2.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("REGRESSION: expected 504 on stalled single-candidate SSE stream, got status=%d body=%q", resp2.StatusCode, body2)
+	}
+}
+
+// newTTFTTestServer builds a proxy in front of one streaming upstream whose first SSE
+// event is delayed by firstEventDelay, with the given server.timeouts YAML fragment.
+func newTTFTTestServer(t *testing.T, firstEventDelay time.Duration, timeoutsYAML string) *httptest.Server {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"slow"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(firstEventDelay):
+			w.Write([]byte("data: {\"id\":\"c\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"))
+			w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+  timeouts:
+` + timeoutsYAML + `
+providers:
+  p1:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + upstream.URL + `
+    keys: ["k1"]
+    passthrough: ["slow"]
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func postStream(t *testing.T, url, prompt string) (*http.Response, string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{
+		"model":    "p1/slow",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": prompt}},
+	})
+	resp, err := http.Post(url+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp, string(b)
+}
+
+func TestTTFTTimeoutWithNoFallbackReturns504(t *testing.T) {
+	srv := newTTFTTestServer(t, 400*time.Millisecond, "    ttft: 100ms\n    stream_idle: 1s")
+	resp, body := postStream(t, srv.URL, "hi")
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 when the only candidate misses the first-token deadline, got %d: %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "time-to-first-token") {
+		t.Fatalf("expected the error to name the first-token deadline, got %s", body)
+	}
+}
+
+func TestTTFTPer1kTokensAllowanceIsConfigurable(t *testing.T) {
+	// First event arrives at 400ms; the flat ttft is 100ms. A long prompt only survives if the
+	// configured per-1k allowance is applied (the previous hard-coded 500ms would also pass, so
+	// the zero-allowance case below is what proves the knob is read from config).
+	longPrompt := strings.Repeat("lorem ipsum dolor sit amet ", 2000)
+
+	generous := newTTFTTestServer(t, 400*time.Millisecond, "    ttft: 100ms\n    ttft_per_1k_tokens: 500ms\n    stream_idle: 2s")
+	resp, body := postStream(t, generous.URL, longPrompt)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "hello") {
+		t.Fatalf("expected long prompt to succeed with a 500ms/1k allowance, got %d: %s", resp.StatusCode, body)
+	}
+
+	tight := newTTFTTestServer(t, 400*time.Millisecond, "    ttft: 100ms\n    ttft_per_1k_tokens: 1ns\n    stream_idle: 2s")
+	resp, body = postStream(t, tight.URL, longPrompt)
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("expected long prompt to time out with a ~zero per-1k allowance, got %d: %s", resp.StatusCode, body)
+	}
+}
+
+func TestTTFTDeadlineStopReportsWhetherItFired(t *testing.T) {
+	var nilDeadline *ttftDeadline
+	if nilDeadline.Stop() {
+		t.Fatalf("nil deadline must report not fired")
+	}
+
+	cancelled := make(chan struct{})
+	fired := newTTFTDeadline(time.Millisecond, func() { close(cancelled) })
+	<-cancelled
+	if !fired.Stop() {
+		t.Fatalf("Stop must report true once the deadline has fired, so the caller does not commit a cancelled attempt")
+	}
+	if !fired.Stop() {
+		t.Fatalf("Stop must keep reporting true on repeat calls")
+	}
+
+	calls := 0
+	armed := newTTFTDeadline(time.Hour, func() { calls++ })
+	if armed.Stop() || armed.Stop() {
+		t.Fatalf("Stop must report false when disarmed before firing")
+	}
+	if calls != 0 {
+		t.Fatalf("cancel must not run when the deadline is stopped in time")
 	}
 }

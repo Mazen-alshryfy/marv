@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -381,4 +382,22 @@ func TestConfigCloneDeepCopyReflection(t *testing.T) {
 		}
 	}
 	assertNoSharedRefs("Config", reflect.ValueOf(orig), reflect.ValueOf(cloned))
+}
+
+func TestTTFTPer1kTokensDefaultAndOverride(t *testing.T) {
+	base := "version: 1\nserver:\n  allow_anonymous: true\n%s\nproviders:\n  p:\n    type: openai\n    base_url: http://127.0.0.1:1\n"
+	def, err := Load([]byte(fmt.Sprintf(base, "")), LoadOptions{})
+	if err != nil {
+		t.Fatalf("load default: %v", err)
+	}
+	if got := def.Server.Timeouts.TTFTPer1kTokens.Duration; got != 500*time.Millisecond {
+		t.Fatalf("expected default ttft_per_1k_tokens 500ms, got %s", got)
+	}
+	set, err := Load([]byte(fmt.Sprintf(base, "  timeouts:\n    ttft_per_1k_tokens: 2s")), LoadOptions{})
+	if err != nil {
+		t.Fatalf("load override: %v", err)
+	}
+	if got := set.Server.Timeouts.TTFTPer1kTokens.Duration; got != 2*time.Second {
+		t.Fatalf("expected ttft_per_1k_tokens 2s, got %s", got)
+	}
 }

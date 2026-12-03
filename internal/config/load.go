@@ -126,6 +126,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Server.Timeouts.TTFT.Duration == 0 {
 		cfg.Server.Timeouts.TTFT.Duration = 30 * time.Second
 	}
+	if cfg.Server.Timeouts.TTFTPer1kTokens.Duration == 0 {
+		cfg.Server.Timeouts.TTFTPer1kTokens.Duration = 500 * time.Millisecond
+	}
 	if cfg.Server.Timeouts.NonStream.Duration == 0 {
 		cfg.Server.Timeouts.NonStream.Duration = 10 * time.Minute
 	}
