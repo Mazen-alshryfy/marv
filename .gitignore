@@ -33,5 +33,5 @@ go.work.sum
 # .idea/
 # .vscode/
 
-# Build/package outputs (just artifacts recipe var: test logs, packaged charts)
+# Build/package outputs of scripts/ (test logs, packaged charts)
 artifacts/

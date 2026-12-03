@@ -1,4 +1,3 @@
 [tools]
 go = "latest"
-just = "1.58.0"  # CI installs the same pin (.github/actions/setup-just)
-shellcheck = "0.11.0"  # CI installs the same pin (ci.yaml lint job); `just lint-workflows` requires it
+shellcheck = "0.11.0"  # CI installs the same pin (ci.yaml lint job); `scripts/lint.sh` requires it

@@ -1,6 +1,6 @@
 # Reusable: gofmt check + vet + race test suite + reference-config validation.
 #
-# Commands are NOT defined here. The justfile at the repo root is the single
+# Commands are NOT defined here. `scripts/check.sh` is the single
 # definition of how this project is built and tested; this workflow is a
 # caller. A command written in both places is a command that will drift.
 #
@@ -42,9 +42,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up just
-        uses: ./.github/actions/setup-just
-
       # No actions/cache here, deliberately: marv's whole module graph is a
       # few tens of MB, downloaded in seconds, and a restore-keys cache ladder
       # has not been proven against ARC's container-mode HOME layout on this
@@ -54,27 +51,27 @@ jobs:
 
       # Split from test rather than folded in: gofmt reports a whitespace nit
       # with its own diff, and `go vet` covers analyzers `go test`'s built-in
-      # vet subset skips. Both are `just` recipes so a pre-push `just check`
-      # runs the identical commands.
+      # vet subset skips. Each is a task of the one script, so a pre-push
+      # `scripts/check.sh` runs the identical commands.
       - name: Check formatting
-        run: just fmt-check
+        run: scripts/check.sh fmt
 
       - name: Vet
-        run: just vet
+        run: scripts/check.sh vet
 
-      # `just test` carries the zero-tests guard: a suite that discovers
+      # The `test` task carries the zero-tests guard: a suite that discovers
       # nothing exits non-zero instead of green. Race-detected data races
       # also fail here; there is no separate -race job because there is only
       # one platform.
       - name: Test (race)
         id: test
-        run: just test
+        run: scripts/check.sh test
 
-      # The command the old ci.yaml ran, now a recipe the Docker entrypoint
-      # contract can also drift against: if a config edit makes the reference
+      # Loads the reference config the way the container entrypoint would:
+      # if a config edit makes the reference
       # config unloadable, this is red before the image that ships it builds.
       - name: Validate reference config
-        run: just validate-config
+        run: scripts/check.sh config
 
       # A cheap results table: the per-package result lines
       # from the race log, so a reviewer sees WHICH packages ran without
@@ -84,7 +81,7 @@ jobs:
       # pipefail` -- learned live on PR #15, where this step's first line was
       # `set: Illegal option -o pipefail`. Any multi-line run block in a
       # containerised workflow needs the explicit shell; single commands like
-      # `just vet` are shell-agnostic.
+      # `scripts/check.sh vet` are shell-agnostic.
       # `always()`, gated on != 'skipped' rather than == 'success': on a RED
       # run -- when the FAIL lines and the race log are the whole point --
       # a success-only gate skips both the summary and the artifact.

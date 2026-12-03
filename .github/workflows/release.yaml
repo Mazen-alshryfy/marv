@@ -34,7 +34,7 @@ on:
           release channel's stamping. Combining it with push: true is
           refused: without a tag there is no matching image set. On a real
           release the tag supplies this; leaving it empty falls back to the
-          justfile's continuous stamp.
+          script's continuous stamp.
         type: string
         default: ''
 
@@ -88,7 +88,7 @@ jobs:
             echo "push=true"          >> "$GITHUB_OUTPUT"
             # The tag's commit is chosen deliberately by a human cutting a
             # release and may legitimately sit on a maintenance branch, off
-            # main. The trigger already guarantees what the recipe's gate
+            # main. The trigger already guarantees what the script's gate
             # checks, so the gate is overridden here -- and only here.
             echo "allow-offmain=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -106,7 +106,7 @@ jobs:
           echo "push=$push" >> "$GITHUB_OUTPUT"
           # Off-main is packageable only when nothing pushes: a run that
           # publishes nothing cannot put a chart naming an unimagined commit
-          # anywhere, so the recipe's gate guards an accident it cannot
+          # anywhere, so the script's gate guards an accident it cannot
           # cause -- and the release path stays exercisable from any branch.
           offmain=false
           [ "$push" = "true" ] || offmain=true
@@ -143,7 +143,7 @@ jobs:
   # allow-offmain comes from preflight: true on the release trigger (whose
   # commit a human chose deliberately, maintenance branches included) and on
   # dry runs (which package nothing anywhere); false for a dispatched push,
-  # where the recipe's gate must refuse an off-main commit -- see the header.
+  # where the script's gate must refuse an off-main commit -- see the header.
   # ------------------------------------------------------------------------
   chart:
     name: Helm chart

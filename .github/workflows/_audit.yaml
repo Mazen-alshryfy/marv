@@ -1,11 +1,11 @@
 # Reusable: report dependency vulnerabilities that are reachable from marv's
 # code, via govulncheck.
 #
-# The command is `just audit`. That recipe is the single definition: both
-# tool versions (x/vuln and the x/tools bump it needs on the current Go
+# The command is `scripts/audit.sh`. That script is the single definition:
+# both tool versions (x/vuln and the x/tools bump it needs on the current Go
 # toolchain) are pinned there, so CI and a local audit run the same tool, and
 # `go get` verifies them against the Go module checksum database (see the
-# recipe's comment for why the scratch build exists and why the checksum DB
+# script's header for why the scratch build exists and why the checksum DB
 # beats checksum-pinning a release tarball anyway).
 name: "[util] Dependency audit"
 
@@ -34,15 +34,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up just
-        uses: ./.github/actions/setup-just
-
       # govulncheck exits non-zero when it finds a reachable vulnerability,
       # so this job can actually go red. That property is the point: a check
       # that cannot fail is worse than no check, because it reads as coverage.
       - name: Audit dependencies
         id: audit
-        run: just audit
+        run: scripts/audit.sh
 
       - name: Summary
         if: always()

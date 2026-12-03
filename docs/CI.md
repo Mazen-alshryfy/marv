@@ -13,13 +13,17 @@ audit.yaml         weekly advisory sweep               (cron Mon 06:17 UTC, disp
   ├─ _audit.yaml        govulncheck (reachable-vuln call graph)
   ├─ _container.yaml    buildx → cluster buildkitd, GHCR, provenance
   └─ _chart.yaml        helm lint/package/push, two version channels
-.github/actions/setup-just/   pinned `just`, sha256-verified
-justfile           the single definition of every command CI runs (incl. lint-workflows)
+scripts/           the single definition of every command CI runs
+  ├─ check.sh           fmt, vet, test, config (all four with no arguments)
+  ├─ audit.sh           pinned govulncheck scratch build + scan
+  ├─ lint.sh            actionlint, shellcheck, golang digest lockstep
+  └─ publish-chart.sh   chart stamp, off-main gate, package, push
 ```
 
-Commands live in the **justfile**, not in workflows. A command written in both
-places is a command that will drift; `just check` locally runs exactly what
-`_build-test.yaml` runs, and `just lint-workflows` is what the `lint` job runs.
+Commands live in **`scripts/`**, not in workflows. A command written in both
+places is a command that will drift; `scripts/check.sh` locally runs exactly
+what `_build-test.yaml` runs, and `scripts/lint.sh` is what the `lint` job
+runs. Plain bash, no task runner to install.
 
 ## Runners
 
@@ -40,7 +44,7 @@ Everything is `runs-on: shire` — the marv scale set
 `github-actions` manager only reads `jobs.<id>.runs-on`.
 
 **Platform: linux/amd64 only** (repo policy, 2026-12). Builds pin
-`platforms: linux/amd64`; the `just`/`helm` installers carry amd64 checksums
+`platforms: linux/amd64`; the `helm`/`shellcheck` installers carry amd64 checksums
 only and fail loudly on another arch.
 
 Multi-line `run:` blocks inside container jobs must declare `shell: bash`:
@@ -83,8 +87,8 @@ bypass-merging only the bottom PR of a stack, never the whole stack at once
   ⇒ skip rather than red). In-image BuildKit provenance + SBOM ship on every
   push regardless.
 - Chart: `oci://ghcr.io/mwpastore/charts` (package `charts/marv`). Two
-  channels, one recipe: continuous stamps `0.0.0-<commit-unix-time>.g<12-char-sha>`
-  (the justfile is the *only* definition — local and CI agree on the same
+  channels, one script: continuous stamps `0.0.0-<commit-unix-time>.g<12-char-sha>`
+  (`scripts/publish-chart.sh` is the *only* definition — local and CI agree on the same
   string; the fixed `--short=12` matters because git's default abbrev length
   scales with the local object count; the form is load-bearing under
   Masterminds/semver ordering), release passes the tag's semver minus `v`,
@@ -95,7 +99,7 @@ bypass-merging only the bottom PR of a stack, never the whole stack at once
   `pullPolicy: IfNotPresent` a node holding an old `latest` would not pull
   the new one, and a commit-stamped chart would not identify its image.
 - The chart job's checkout is the **only one that keeps credentials**
-  (`fetch-depth: 0`, `persist-credentials: true`) because the recipe's
+  (`fetch-depth: 0`, `persist-credentials: true`) because the script's
   off-main gate runs `git fetch origin main` + `merge-base`. Every other
   checkout: `persist-credentials: false`.
 - **Package creation:** a GHCR package that CI creates with its
@@ -125,16 +129,15 @@ affordances guarded by the `preflight` job:
 
 Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
 `nonroot`) are digest-pinned in both the workflows and the Dockerfile —
-Renovate's `docker` manager bumps them. Tools (`just` 1.58.0, `helm` 4.2.4)
-are version+sha256 pinned with a matching-version guard; refresh commands are
-in the step comments. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
-and version-pinned in `mise.toml`; `just lint-workflows` refuses to run
+Renovate's `docker` manager bumps them. `helm` (4.2.4) is version+sha256 pinned with a matching-version guard; the
+refresh command is in the step comment. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
+and version-pinned in `mise.toml`; `scripts/lint.sh` refuses to run
 without it (actionlint otherwise skips `run:` scripts silently) and also
 fails unless every golang `image:`/`FROM` carries one identical digest.
 `actionlint` (v1.7.12) and `govulncheck` are
-version-pinned in the justfile recipes CI calls; govulncheck additionally
+version-pinned in the scripts CI calls; govulncheck additionally
 pins an x/tools bump because x/vuln v1.1.4's bundled one panics on go1.27
-stdlib — rationale in the recipe, verification via the Go module checksum
+stdlib — rationale in the script, verification via the Go module checksum
 database. No arm64 pins exist — adding them is a deliberate change, not an
 accident.
 

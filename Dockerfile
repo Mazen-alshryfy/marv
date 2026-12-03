@@ -2,7 +2,7 @@
 
 # Digest-pinned bases: the CI job containers (_build-test.yaml, _audit.yaml and
 # ci.yaml's lint job) carry the same golang digest, so tests run against the
-# exact toolchain that builds the shipped binary. `just lint-workflows` fails
+# exact toolchain that builds the shipped binary. `scripts/lint.sh` fails
 # if the four references ever differ; bump them together.
 FROM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
 WORKDIR /src

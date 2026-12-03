@@ -1,7 +1,7 @@
 # actionlint config: `shire` is the marv ARC scale-set label
 # (homelab k8s/gitops/ci-marv/runners.yaml), not a GitHub-hosted one.
-# Run locally with: just lint-workflows (pinned actionlint + shellcheck, the
-# same recipe CI's lint job calls).
+# Run locally with: scripts/lint.sh (pinned actionlint + shellcheck, the same
+# script CI's lint job calls).
 self-hosted-runner:
   labels:
     - shire

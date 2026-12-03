@@ -1,15 +1,14 @@
 # Reusable: lint and package the Helm chart with a real version, and
 # (optionally) push it to GHCR as an OCI artifact.
 #
-# Commands are NOT defined here. `just publish-chart` lints, gates, packages
-# and pushes. The justfile is the single definition of all four, which is what
-# makes the version a local render produces and the version CI produces the
-# *same string* for the same commit -- see the long comment on the
-# `publish-chart` recipe.
+# Commands are NOT defined here. `scripts/publish-chart.sh` lints, gates,
+# packages and pushes. The script is the single definition of all four, which
+# is what makes the version a local render produces and the version CI
+# produces the *same string* for the same commit -- see the script's header.
 #
 # TWO CHANNELS, one workflow:
 #
-#   continuous (ci.yaml, push to main)  version input EMPTY -> the recipe's
+#   continuous (ci.yaml, push to main)  version input EMPTY -> the script's
 #                                       default stamp, 0.0.0-<commit-unix-time>.g<short-sha>
 #   release    (release.yaml, tag)      version input = the tag's semver, so
 #                                       the chart and the images carry the same
@@ -41,9 +40,9 @@ on:
     inputs:
       version:
         description: >-
-          Chart version to stamp. EMPTY (the default) means "let the justfile
+          Chart version to stamp. EMPTY (the default) means "let the script
           decide" -- the continuous channel deliberately passes nothing so that
-          the recipe stays the only place the stamp is defined. A release
+          the script stays the only place the stamp is defined. A release
           caller passes the tag's semver; a leading `v` is stripped so the
           chart version matches the images' docker/metadata-action
           `{{version}}` tag exactly.
@@ -57,7 +56,7 @@ on:
         default: false
       allow-offmain:
         description: >-
-          Set ALLOW_OFFMAIN=1 for the `publish-chart` recipe, skipping its
+          Set ALLOW_OFFMAIN=1 for `scripts/publish-chart.sh`, skipping its
           dirty-tree and is-on-origin/main refusals. Only call sites that
           state their reason inline should ever pass true. Never a way to get
           a stuck run green.
@@ -82,7 +81,7 @@ jobs:
     timeout-minutes: 15
 
     env:
-      # The recipe's gate runs `git fetch origin main`. If the credential
+      # The script's gate runs `git fetch origin main`. If the credential
       # below ever goes missing, git must fail immediately rather than block
       # the job for its timeout waiting on a username it will never be given.
       GIT_TERMINAL_PROMPT: '0'
@@ -90,13 +89,13 @@ jobs:
     steps:
       # ------------------------------------------------------------------
       # This is the one checkout in the repository that KEEPS its credentials,
-      # and the one that needs full history. Both are forced by the recipe's
+      # and the one that needs full history. Both are forced by the script's
       # own guard rather than by anything here:
       #
       #   * `git fetch -q origin main` runs unconditionally, ahead of the
       #     ALLOW_OFFMAIN branch, under `set -e`. On a private repository a
       #     credential-less fetch does not merely fail to update the ref -- it
-      #     aborts the recipe before the gate is even evaluated.
+      #     aborts the script before the gate is even evaluated.
       #     `persist-credentials: false` would therefore turn the gate into an
       #     unconditional refusal, which reads like the gate working and is
       #     not.
@@ -114,12 +113,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
-      - name: Set up just
-        uses: ./.github/actions/setup-just
-
       # ------------------------------------------------------------------
-      # Helm, pinned by version AND SHA-256, installed the same way and for
-      # the same reasons as `just` in the composite action: a pinned install
+      # Helm, pinned by version AND SHA-256: a pinned install
       # beats the runner's drifting default, and an installer action would add
       # third-party code to the chain without verifying anything. The runner
       # image may ship a helm, but its version is whatever the image happens
@@ -165,7 +160,7 @@ jobs:
 
       # ------------------------------------------------------------------
       # Which channel this run is, decided in one place so the summary and the
-      # recipe invocation cannot disagree.
+      # script invocation cannot disagree.
       #
       # The `v` strip matters: docker/metadata-action's `{{version}}` already
       # drops it, so a chart stamped `v1.2.3` next to images tagged `1.2.3`
@@ -180,7 +175,7 @@ jobs:
           if [ -z "${RAW}" ]; then
             echo "version=" >> "$GITHUB_OUTPUT"
             echo "channel=continuous" >> "$GITHUB_OUTPUT"
-            echo "No version passed: the justfile stamps the continuous channel's default."
+            echo "No version passed: the script stamps the continuous channel's default."
             exit 0
           fi
           version="${RAW#v}"
@@ -213,10 +208,10 @@ jobs:
           printf '%s' "${GHCR_TOKEN}" | helm registry login ghcr.io -u "${GHCR_USER}" --password-stdin
 
       # ------------------------------------------------------------------
-      # The whole of the work, in one recipe call: lint, gate, package, push.
+      # The whole of the work, in one script call: lint, gate, package, push.
       #
       # CHART_PUSH and ALLOW_OFFMAIN are read from the environment by the
-      # recipe, which is why they are set here rather than passed as arguments
+      # script, which is why they are set here rather than passed as arguments
       # -- ALLOW_OFFMAIN predates this workflow family and CHART_PUSH follows
       # its convention.
       # ------------------------------------------------------------------
@@ -229,9 +224,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${CHART_VERSION}" ]; then
-            just publish-chart "${CHART_VERSION}"
+            scripts/publish-chart.sh "${CHART_VERSION}"
           else
-            just publish-chart
+            scripts/publish-chart.sh
           fi
 
       # ------------------------------------------------------------------
@@ -279,8 +274,8 @@ jobs:
           HELM_VERSION: ${{ inputs.helm-version }}
         run: |
           set -euo pipefail
-          # Read the version off the artifact the recipe actually produced
-          # rather than recomputing it: on the continuous channel the justfile
+          # Read the version off the artifact the script actually produced
+          # rather than recomputing it: on the continuous channel the script
           # is the only thing that knows the stamp, and a summary that
           # recomputed it could quietly disagree.
           chart=""
@@ -299,7 +294,7 @@ jobs:
             echo "### Helm chart"
             echo
             echo "- channel: \`${CHANNEL:-unknown}\`"
-            echo "- version requested by the caller: \`${REQUESTED:-<justfile default>}\`"
+            echo "- version requested by the caller: \`${REQUESTED:-<script default>}\`"
             echo "- version packaged: \`${packaged}\`"
             echo "- pushed: \`${PUSHED}\` to \`oci://ghcr.io/mwpastore/charts\`"
             echo "- ALLOW_OFFMAIN: \`${OFFMAIN}\`"
