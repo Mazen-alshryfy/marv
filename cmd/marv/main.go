@@ -16,6 +16,7 @@ import (
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/control"
 	"github.com/mwpastore/marv/internal/proxy"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
@@ -79,7 +80,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	rt.SetLogger(logger)
 
 	tel := telemetry.New(cfg.Telemetry, logger)
+	mgr, err := control.NewManager(cfg, rt, cat, tel)
+	if err != nil {
+		logger.Error("failed to initialize control plane", "error", err)
+		os.Exit(1)
+	}
 	srv := proxy.New(rt, cat, tel)
+	srv.SetControlManager(mgr)
 
 	// Perform initial discovery & health check sweep before serving readyz=200.
 	initCtx, cancelInit := context.WithTimeout(ctx, 10*time.Second)

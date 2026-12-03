@@ -59,6 +59,7 @@ type Request struct {
 	RequestedModel   string
 	// Dialect is the incoming API dialect ("openai" or "anthropic"), or empty to disable dialect pruning.
 	Dialect       string
+	SessionID     string
 	Headers       map[string]string
 	Capabilities  catalog.RequestCapabilities
 	PromptExcerpt string
@@ -117,6 +118,9 @@ type Decision struct {
 	LocalOnly         bool             `json:"local_only"`
 	MatchedRule       string           `json:"matched_rule,omitempty"`
 	UsedTopCatchAll   bool             `json:"used_top_catch_all,omitempty"`
+	SessionHit        bool             `json:"session_hit,omitempty"`
+	SessionEscalated  bool             `json:"session_escalated,omitempty"`
+	EscalationReason  string           `json:"escalation_reason,omitempty"`
 	VirtualPath       []string         `json:"virtual_path,omitempty"`
 	PrunedClasses     []PrunedClass    `json:"pruned_classes,omitempty"`
 	Hops              []RouteHop       `json:"hops,omitempty"`
@@ -129,6 +133,10 @@ type Decision struct {
 	Candidates        []ResolvedTarget `json:"-"`
 	Plan              []PlanStep       `json:"-"`
 	snapshot          *Snapshot
+
+	// internal tracking for sticky pin updates
+	chosenVM         string
+	chosenClassIndex int
 }
 
 // Snapshot is an immutable compiled routing table swapped atomically via atomic.Pointer.
@@ -158,6 +166,8 @@ type Router struct {
 	classifier Classifier
 	logger     *slog.Logger
 	celWarned  sync.Map
+	sessions   SessionStore
+	breaker    *CircuitBreaker
 	randFloat  func() float64 // injectable for deterministic weighted tests
 }
 
@@ -173,6 +183,8 @@ func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, err
 		catalog:    cat,
 		classifier: clf,
 		logger:     slog.Default(),
+		sessions:   NewMemorySessionStore(cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration),
+		breaker:    NewCircuitBreaker(cfg.CircuitBreakers, cat),
 		randFloat:  rand.Float64,
 	}
 	r.snap.Store(s)
@@ -184,6 +196,16 @@ func (r *Router) SetLogger(logger *slog.Logger) {
 	if logger != nil {
 		r.logger = logger
 	}
+}
+
+// Breaker returns the router's live circuit-breaker & drain controller.
+func (r *Router) Breaker() *CircuitBreaker {
+	return r.breaker
+}
+
+// Sessions returns the router's sticky session store.
+func (r *Router) Sessions() SessionStore {
+	return r.sessions
 }
 
 // Snapshot returns the current immutable routing snapshot (lock-free).
@@ -326,6 +348,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		LocalOnly:         localOnly,
 		ResponseModelMode: s.Cfg.Server.ResponseModelMode,
 		snapshot:          s,
+		chosenClassIndex:  -1,
 	}
 
 	// 2b. Fail-closed modifier check (§2.7): if baseModel has a trailing `:suffix`
@@ -344,6 +367,45 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	// 3. Enforce per-key allowed_models policy (matched against baseModel prior to rule/catch_all rewriting).
 	if !auth.AllowsModel(baseModel) {
 		return dec, fmt.Errorf("%w: %q", ErrModelNotAllowed, baseModel)
+	}
+
+	// 3.5 Sticky session lookup (strictly scoped by VirtualKey + BaseModel + LocalOnly + SessionID).
+	var sessKey SessionKey
+	var prevPin *SessionPin
+	sessionsActive := s.Cfg.Sessions.Enabled && req.SessionID != "" && r.sessions != nil
+	if sessionsActive {
+		sessKey = SessionKey{
+			VirtualKeyID: cvk.id,
+			BaseModel:    baseModel,
+			LocalOnly:    localOnly,
+			SessionID:    req.SessionID,
+		}
+		if pin, ok := r.sessions.Get(sessKey); ok {
+			if pinOK, reason := r.validateStickyPin(s, pin, req, localOnly); pinOK {
+				rt, err := r.resolveRealTarget(s, pin.TargetID, localOnly, false)
+				if err == nil {
+					dec.SessionHit = true
+					dec.ClassifierChoice = pin.ClassName
+					if pin.VirtualModelID != "" {
+						dec.VirtualPath = []string{pin.VirtualModelID}
+						dec.RouteModel = pin.VirtualModelID
+					} else {
+						dec.RouteModel = rt.CanonicalID
+					}
+					dec.Plan = []PlanStep{{Target: &rt}}
+					dec.Candidates = []ResolvedTarget{rt}
+					// Refresh session TTL on hit.
+					pin.UpdatedAt = time.Now()
+					r.sessions.Set(sessKey, pin)
+					return dec, nil
+				}
+			} else {
+				dec.SessionEscalated = true
+				dec.EscalationReason = reason
+				pCopy := pin
+				prevPin = &pCopy
+			}
+		}
 	}
 
 	// 4. Evaluate top-level CEL routing rules (first match wins).
@@ -395,7 +457,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 
 	// 6. Resolve target (real or virtual DAG) with visited-set and max_nesting_depth guard.
 	visited := make(map[string]bool)
-	plan, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false)
+	plan, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false, prevPin)
 	if err != nil {
 		return dec, err
 	}
@@ -413,6 +475,17 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 
 	dec.Plan = plan
 	dec.Candidates = concreteCandidates(plan)
+
+	// Record sticky pin when sessions are enabled and we resolved through a virtual model.
+	if sessionsActive && len(dec.Candidates) > 0 && len(dec.VirtualPath) > 0 {
+		r.sessions.Set(sessKey, SessionPin{
+			TargetID:       dec.Candidates[0].CanonicalID,
+			VirtualModelID: dec.chosenVM,
+			ClassName:      dec.ClassifierChoice,
+			ClassIndex:     dec.chosenClassIndex,
+			UpdatedAt:      time.Now(),
+		})
+	}
 	return dec, nil
 }
 
@@ -427,7 +500,7 @@ func (r *Router) ResolveDeferred(ctx context.Context, req Request, dec *Decision
 		s = r.snap.Load()
 	}
 	visited := copyVisited(df.Visited)
-	steps, err := r.resolveTarget(ctx, s, df.TargetID, req, dec, visited, df.Depth, df.IsCatchAll)
+	steps, err := r.resolveTarget(ctx, s, df.TargetID, req, dec, visited, df.Depth, df.IsCatchAll, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -469,6 +542,25 @@ func copyVisited(in map[string]bool) map[string]bool {
 	return out
 }
 
+func (r *Router) validateStickyPin(s *Snapshot, pin SessionPin, req Request, localOnly bool) (bool, string) {
+	if pin.TargetID == "" {
+		return false, "empty_pin"
+	}
+	if localOnly && !r.isTargetLocal(s, pin.TargetID) {
+		return false, "local_only_privacy"
+	}
+	if !r.isTargetDialectCompatible(s, pin.TargetID, req.Dialect) {
+		return false, "dialect_mismatch"
+	}
+	if !r.isTargetAvailable(s, pin.TargetID) {
+		return false, "target_unavailable_or_saturated"
+	}
+	if err := r.checkTargetCapabilities(pin.TargetID, req.Capabilities); err != nil {
+		return false, "capability_escalation:" + err.Error()
+	}
+	return true, ""
+}
+
 func (r *Router) resolveTarget(
 	ctx context.Context,
 	s *Snapshot,
@@ -478,6 +570,7 @@ func (r *Router) resolveTarget(
 	visited map[string]bool,
 	depth int,
 	isCatchAll bool,
+	prevPin *SessionPin,
 ) ([]PlanStep, error) {
 	if vm, isVM := s.VirtualModels[targetID]; isVM {
 		if visited[targetID] {
@@ -500,9 +593,9 @@ func (r *Router) resolveTarget(
 				VirtualModel:      targetID,
 				ResponseModelMode: vm.ResponseModelMode,
 			})
-			return r.resolveRouteSpec(ctx, s, vm.Route, req, dec, visited, depth+1, isCatchAll, req.Dialect)
+			return r.resolveRouteSpec(ctx, s, vm.Route, req, dec, visited, depth+1, isCatchAll, req.Dialect, prevPin)
 		case "complex":
-			return r.resolveComplex(ctx, s, targetID, vm, req, dec, visited, depth)
+			return r.resolveComplex(ctx, s, targetID, vm, req, dec, visited, depth, prevPin)
 		default:
 			return nil, fmt.Errorf("unknown virtual model type %q", vm.Type)
 		}
@@ -534,6 +627,7 @@ func (r *Router) resolveComplex(
 	dec *Decision,
 	visited map[string]bool,
 	depth int,
+	prevPin *SessionPin,
 ) ([]PlanStep, error) {
 	hop := RouteHop{
 		VirtualModel:      vmID,
@@ -542,19 +636,39 @@ func (r *Router) resolveComplex(
 
 	// 1. Resolve classifier targets (honoring :local-only + local_fallback -> fail closed if none!).
 	// Classifiers speak both OpenAI and Anthropic natively, so do NOT filter by request dialect.
-	clfPlan, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, true, "")
+	clfPlan, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, true, "", nil)
 	clfCandidates := concreteCandidates(clfPlan)
 	clfAvailable := err == nil && len(clfCandidates) > 0
 	if dec.LocalOnly && !clfAvailable {
 		return nil, fmt.Errorf("%w: complex model %q has no healthy local classifier", ErrLocalOnlyViolation, vmID)
 	}
 
+	// High-water-mark floor: if escalating within the same complex virtual model under
+	// high_water_mark policy, never downgrade to a lower-index class than previously reached.
+	minClassIdx := -1
+	if prevPin != nil && prevPin.VirtualModelID == vmID && s.Cfg.Sessions.EscalationPolicy == "high_water_mark" {
+		minClassIdx = prevPin.ClassIndex
+	}
+
 	// 2. Pre-classification candidate pruning (spec v0.3):
 	//    - Capabilities (fail-open): checked on class PRIMARY target ONLY.
-	//    - Health + dialect: class survives if primary is usable OR at least one fallback is usable+capable.
+	//    - Health + dialect + circuit breaker: class survives if primary is usable OR at least one fallback is usable+capable.
 	//    - :local-only: non-local targets pruned first (promoting local_fallback if present).
+	type indexedClass struct {
+		idx int
+		cfg config.ClassConfig
+	}
+	var survivingIdx []indexedClass
 	var surviving []config.ClassConfig
-	for _, cls := range vm.Classes {
+	for i, cls := range vm.Classes {
+		if minClassIdx >= 0 && i < minClassIdx {
+			dec.PrunedClasses = append(dec.PrunedClasses, PrunedClass{
+				VirtualModel: vmID,
+				Class:        cls.Name,
+				Reason:       "high_water_mark",
+			})
+			continue
+		}
 		ok, reason := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1)
 		if !ok {
 			dec.PrunedClasses = append(dec.PrunedClasses, PrunedClass{
@@ -564,6 +678,7 @@ func (r *Router) resolveComplex(
 			})
 			continue
 		}
+		survivingIdx = append(survivingIdx, indexedClass{idx: i, cfg: cls})
 		surviving = append(surviving, cls)
 	}
 
@@ -575,14 +690,14 @@ func (r *Router) resolveComplex(
 		hop.UsedCatchAll = true
 		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect, nil)
 	}
 
 	if !clfAvailable {
 		hop.UsedCatchAll = true
 		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect, nil)
 	}
 
 	// Try all healthy classifier candidates in order before bailing out to catch_all.
@@ -626,26 +741,28 @@ func (r *Router) resolveComplex(
 		hop.UsedCatchAll = true
 		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect, nil)
 	}
 
 	hop.ClassifierChoice = choice
 	dec.ClassifierChoice = choice
 	dec.Hops = append(dec.Hops, hop)
 
-	for _, cls := range surviving {
-		if cls.Name == choice {
-			steps, err := r.resolveRouteSpec(ctx, s, cls.Route, req, dec, visited, depth+1, false, req.Dialect)
+	for _, ic := range survivingIdx {
+		if ic.cfg.Name == choice {
+			dec.chosenVM = vmID
+			dec.chosenClassIndex = ic.idx
+			steps, err := r.resolveRouteSpec(ctx, s, ic.cfg.Route, req, dec, visited, depth+1, false, req.Dialect, prevPin)
 			if err != nil || len(steps) == 0 {
 				dec.UsedCatchAll = true
-				return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
+				return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect, nil)
 			}
 			return steps, nil
 		}
 	}
 
 	dec.UsedCatchAll = true
-	return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
+	return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect, nil)
 }
 
 func (r *Router) classEligibleForClassification(
@@ -681,8 +798,9 @@ func (r *Router) classEligibleForClassification(
 		return false, "capability:" + err.Error()
 	}
 
-	// Rule B: Dialect & Health checked on PRIMARY OR at least one healthy+capable+compatible fallback.
-	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) && r.isTargetHealthy(pruned.Target) {
+	// Rule B: Dialect & Availability (health + circuit breaker + drains) checked on PRIMARY
+	// OR at least one healthy+capable+compatible fallback.
+	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) && r.isTargetAvailable(s, pruned.Target) {
 		return true, ""
 	}
 	if r.hasHealthyCapableFallback(s, pruned, req, localOnly) {
@@ -691,7 +809,7 @@ func (r *Router) classEligibleForClassification(
 	if !r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) {
 		return false, "dialect_mismatch"
 	}
-	return false, "unhealthy"
+	return false, "unhealthy_or_circuit_open"
 }
 
 func (r *Router) virtualModelReachable(
@@ -712,7 +830,7 @@ func (r *Router) virtualModelReachable(
 	if vm.Type == "complex" {
 		if localOnly {
 			clf := pruneRouteForLocalOnly(s, vm.Classifier, true)
-			if clf == nil || clf.Target == "" || !r.hasAnyHealthyTarget(s, clf, "") {
+			if clf == nil || clf.Target == "" || !r.hasAnyAvailableTarget(s, clf, "") {
 				return false
 			}
 		}
@@ -721,14 +839,15 @@ func (r *Router) virtualModelReachable(
 				return true
 			}
 		}
+		// Catch-all is never capability-checked, only local-only & availability checked.
 		ca := pruneRouteForLocalOnly(s, vm.CatchAll, localOnly)
-		return ca != nil && ca.Target != "" && r.hasAnyHealthyTarget(s, ca, req.Dialect)
+		return ca != nil && ca.Target != "" && r.hasAnyAvailableTarget(s, ca, req.Dialect)
 	}
 	pruned := pruneRouteForLocalOnly(s, vm.Route, localOnly)
-	return pruned != nil && pruned.Target != "" && r.hasAnyHealthyTarget(s, pruned, req.Dialect)
+	return pruned != nil && pruned.Target != "" && r.hasAnyAvailableTarget(s, pruned, req.Dialect)
 }
 
-func (r *Router) hasAnyHealthyTarget(s *Snapshot, pruned *prunedRoute, dialect string) bool {
+func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, dialect string) bool {
 	if pruned == nil {
 		return false
 	}
@@ -739,7 +858,7 @@ func (r *Router) hasAnyHealthyTarget(s *Snapshot, pruned *prunedRoute, dialect s
 		if _, isVM := s.VirtualModels[t]; isVM {
 			return true
 		}
-		return r.isTargetDialectCompatible(s, t, dialect) && r.isTargetHealthy(t)
+		return r.isTargetDialectCompatible(s, t, dialect) && r.isTargetAvailable(s, t)
 	}
 	if check(pruned.Target) || check(pruned.PriorityFallback) {
 		return true
@@ -766,7 +885,7 @@ func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req 
 		if !r.isTargetDialectCompatible(s, target, req.Dialect) {
 			return false
 		}
-		if !r.isTargetHealthy(target) {
+		if !r.isTargetAvailable(s, target) {
 			return false
 		}
 		if err := r.checkTargetCapabilities(target, req.Capabilities); err != nil {
@@ -799,6 +918,7 @@ func (r *Router) resolveRouteSpec(
 	depth int,
 	isCatchAll bool,
 	dialect string,
+	prevPin *SessionPin,
 ) ([]PlanStep, error) {
 	pruned := pruneRouteForLocalOnly(s, route, dec.LocalOnly)
 	if pruned == nil || pruned.Target == "" {
@@ -823,7 +943,7 @@ func (r *Router) resolveRouteSpec(
 			return
 		}
 		capOK := isCatchAll || r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities) == nil
-		if capOK && r.isTargetHealthy(rt.CanonicalID) {
+		if capOK && r.isTargetAvailable(s, rt.CanonicalID) {
 			seenReal[target] = struct{}{}
 			out = append(out, PlanStep{Target: &rt})
 		}
@@ -831,7 +951,7 @@ func (r *Router) resolveRouteSpec(
 
 	// 1. Primary target (resolved eagerly because it is the active route).
 	if _, isVM := s.VirtualModels[pruned.Target]; isVM {
-		steps, err := r.resolveTarget(ctx, s, pruned.Target, req, dec, visited, depth, isCatchAll)
+		steps, err := r.resolveTarget(ctx, s, pruned.Target, req, dec, visited, depth, isCatchAll, prevPin)
 		if err == nil {
 			for _, st := range steps {
 				if st.Target != nil {
@@ -848,7 +968,7 @@ func (r *Router) resolveRouteSpec(
 	if pruned.PriorityFallback != "" {
 		if _, isVM := s.VirtualModels[pruned.PriorityFallback]; isVM {
 			if len(out) == 0 {
-				if steps, err := r.resolveTarget(ctx, s, pruned.PriorityFallback, req, dec, visited, depth, isCatchAll); err == nil {
+				if steps, err := r.resolveTarget(ctx, s, pruned.PriorityFallback, req, dec, visited, depth, isCatchAll, prevPin); err == nil {
 					out = append(out, steps...)
 				}
 			} else {
@@ -875,7 +995,7 @@ func (r *Router) resolveRouteSpec(
 		if dialect != "" && !r.isTargetDialectCompatible(s, fb.Target, dialect) {
 			continue
 		}
-		if !r.isTargetHealthy(fb.Target) {
+		if !r.isTargetAvailable(s, fb.Target) {
 			continue
 		}
 		if !isCatchAll && r.checkTargetCapabilities(fb.Target, req.Capabilities) != nil {
@@ -889,7 +1009,7 @@ func (r *Router) resolveRouteSpec(
 		if _, isVM := s.VirtualModels[fb.Target]; isVM {
 			if len(out) == 0 {
 				// Primary produced no candidate, so resolve this fallback VM now.
-				if steps, err := r.resolveTarget(ctx, s, fb.Target, req, dec, visited, depth, isCatchAll); err == nil {
+				if steps, err := r.resolveTarget(ctx, s, fb.Target, req, dec, visited, depth, isCatchAll, prevPin); err == nil {
 					for _, st := range steps {
 						if st.Target != nil {
 							seenReal[st.Target.CanonicalID] = struct{}{}
@@ -1064,6 +1184,21 @@ func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, dialect s
 	return ok && p.Dialect == dialect
 }
 
+func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {
+	if !r.isTargetHealthy(canonicalID) {
+		return false
+	}
+	if r.breaker != nil {
+		if ref, err := config.ParseModelRef(canonicalID); err == nil {
+			pCfg := s.Cfg.Providers[ref.Provider]
+			if ok, _ := r.breaker.Allow(canonicalID, ref.Provider, pCfg); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (r *Router) isTargetHealthy(canonicalID string) bool {
 	entry, ok := r.catalog.Get(canonicalID)
 	if !ok {
@@ -1134,6 +1269,12 @@ func (d *Decision) FormatRouteHeader() string {
 	}
 	if d.UsedCatchAll {
 		parts = append(parts, "catch_all=true")
+	}
+	if d.SessionHit {
+		parts = append(parts, "sticky=true")
+	}
+	if d.SessionEscalated {
+		parts = append(parts, "escalated=true")
 	}
 	if d.LocalOnly {
 		parts = append(parts, "local_only=true")

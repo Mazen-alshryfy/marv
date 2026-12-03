@@ -19,6 +19,7 @@ import (
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/control"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
 	"github.com/mwpastore/marv/internal/tokenest"
@@ -40,10 +41,16 @@ type Server struct {
 	catalog         *catalog.Catalog
 	estimator       *tokenest.Estimator
 	telemetry       *telemetry.Collector
+	control         *control.Manager
 	streamClient    *http.Client
 	nonStreamClient *http.Client
 	nonStreamTTL    time.Duration
 	streamIdleTTL   time.Duration
+}
+
+// SetControlManager attaches the dynamic REST/MCP control plane to the isolated admin listener.
+func (s *Server) SetControlManager(mgr *control.Manager) {
+	s.control = mgr
 }
 
 func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Server {
@@ -141,6 +148,9 @@ func (s *Server) AdminHandler() http.Handler {
 			"models": s.catalog.ListExposed(),
 		})
 	}))
+	if s.control != nil {
+		s.control.RegisterRoutes(mux, s.withAdminAuth)
+	}
 	return mux
 }
 
@@ -261,10 +271,19 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		}
 	}
 
+	sessionID := headers["x-marv-session-id"]
+	if sessionID == "" {
+		sessionID = headers["x-session-id"]
+	}
+	if sessionID == "" {
+		sessionID = ins.SessionHint
+	}
+
 	routeReq := router.Request{
 		Auth:           auth,
 		RequestedModel: ins.Model,
 		Dialect:        clientDialect,
+		SessionID:      sessionID,
 		Headers:        headers,
 		Capabilities:   ins.Capabilities,
 		PromptExcerpt:  ins.ClassifierExcerpt,
@@ -374,14 +393,26 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 		}
 
+		breaker := s.router.Breaker()
+
 		for keyTry := 0; keyTry < maxKeyTries; keyTry++ {
 			attempts++
 			rec.Attempts = attempts
+
+			if breaker != nil {
+				if ok, reason := breaker.Acquire(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg); !ok {
+					lastErr = fmt.Errorf("circuit breaker blocked %s: %s", cand.CanonicalID, reason)
+					break
+				}
+			}
 
 			attemptCtx, attemptCancel := s.attemptContext(r.Context(), ins.Stream)
 			upstreamURL := cand.ProviderCfg.BaseURL + endpointPath
 			upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
 			if err != nil {
+				if breaker != nil {
+					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, true, "request_build_error")
+				}
 				attemptCancel()
 				lastErr = err
 				break
@@ -418,6 +449,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			attemptStart := time.Now()
 			upResp, err := client.Do(upReq)
 			if err != nil {
+				if breaker != nil {
+					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, r.Context().Err() == nil, "transport_error")
+				}
 				attemptCancel()
 				// If downstream client disconnected, abort immediately without falling back.
 				if r.Context().Err() != nil {
@@ -440,6 +474,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				upResp.Body.Close()
 				attemptCancel()
 
+				if breaker != nil {
+					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, true, strconv.Itoa(upResp.StatusCode))
+				}
 				s.catalog.RecordPassiveFailure(cand.ProviderID, cand.UpstreamModel, keyIdx, upResp.StatusCode, retryAfter)
 				lastRespStatus = upResp.StatusCode
 				lastRespBody = errBody
@@ -454,6 +491,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 
 			// Commit boundary reached!
+			ttft := time.Since(attemptStart)
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 			}
@@ -461,7 +499,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel
 			rec.StatusCode = upResp.StatusCode
-			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
+			rec.TTFTMs = ttft.Milliseconds()
 
 			isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 			if isSSE {
@@ -480,6 +518,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				attemptCancel()
 
 				if streamErr != nil {
+					if breaker != nil {
+						breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, ttft, ins.Capabilities.EstimatedInputTokens, r.Context().Err() == nil, "stream_error")
+					}
 					if r.Context().Err() != nil {
 						rec.StatusCode = 499
 						rec.Error = "client disconnected mid-stream"
@@ -488,6 +529,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						rec.Error = streamErr.Error()
 						s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, streamErr)
 					}
+				} else if breaker != nil {
+					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, ttft, ins.Capabilities.EstimatedInputTokens, false, "")
 				}
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
@@ -500,6 +543,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			attemptCancel()
 
 			if readErr != nil || len(respBody) > maxResponseBodyBytes {
+				if breaker != nil {
+					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, r.Context().Err() == nil, "truncated_response")
+				}
 				if r.Context().Err() != nil {
 					rec.StatusCode = 499
 					rec.Error = "client disconnected"
@@ -519,7 +565,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
 				return
 			}
-
+			if breaker != nil {
+				// Non-streaming ttft is total generation latency, so pass 0 for TTFT breaker evaluation.
+				breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, false, "")
+			}
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
 				if patched, err := rewriteJSONModel(respBody, dec.RequestedModel); err == nil {
 					respBody = patched

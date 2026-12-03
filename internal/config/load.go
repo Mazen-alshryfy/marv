@@ -212,23 +212,8 @@ func NormalizeBaseURL(raw string) string {
 // schema but not yet active in this build, so operators are warned at startup.
 func (c *Config) UnimplementedWarnings() []string {
 	var warnings []string
-	if c.Sessions.Enabled {
-		warnings = append(warnings, "sessions.enabled is configured but sticky sessions are not yet active in this build")
-	}
-	cb := c.CircuitBreakers.Default
-	if cb.TTFTThreshold.Duration > 0 || cb.SlotUtilizationOpen > 0 || cb.SlotUtilizationClose > 0 || cb.ConsecutiveErrors > 0 || cb.Cooldown.Duration > 0 || len(c.CircuitBreakers.Pools) > 0 {
-		warnings = append(warnings, "circuit_breakers is configured but circuit breakers are not yet active in this build")
-	}
-	if c.ControlPlane.RestEnabled || c.ControlPlane.MCPEnabled {
-		warnings = append(warnings, "control_plane is configured but dynamic REST/MCP mutations are not yet active in this build")
-	}
 	if c.Telemetry.OTLP.Enabled {
 		warnings = append(warnings, "telemetry.otlp.enabled is configured but OTLP export is not yet implemented")
-	}
-	for id, p := range c.Providers {
-		if p != nil && p.GPUPool != "" {
-			warnings = append(warnings, fmt.Sprintf("providers.%s.gpu_pool is configured but GPU pool circuit breakers are not yet active in this build", id))
-		}
 	}
 	return warnings
 }

@@ -2,6 +2,8 @@ package tokenest
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -29,6 +31,9 @@ type Inspection struct {
 	Capabilities catalog.RequestCapabilities
 	// ClassifierExcerpt is a bounded, text-only projection safe to feed to small classifiers.
 	ClassifierExcerpt string
+	// SessionHint is extracted from prompt_cache_key, metadata.session_id, or a hash of the first user turn.
+	SessionHint string
+	UserTurns   int
 }
 
 // Estimator wraps infinigence/tokenestimate (zero-alloc linear regression over character classes,
@@ -157,6 +162,31 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	}
 	ins.Capabilities.EstimatedInputTokens = estTokens + imageCount*defaultImageTokenBudget
 	ins.ClassifierExcerpt = buildClassifierExcerpt(userTurns, imageCount, len(tools)+len(functions), ins.Capabilities.EstimatedInputTokens)
+	ins.UserTurns = len(userTurns)
+
+	// Session hint hierarchy: explicit prompt_cache_key -> metadata.session_id -> prefix hash of first user turn.
+	var promptCacheKey string
+	if rawPCK, ok := top["prompt_cache_key"]; ok && isNonNullJSON(rawPCK) {
+		_ = json.Unmarshal(rawPCK, &promptCacheKey)
+	}
+	var metaSessionID string
+	if rawMeta, ok := top["metadata"]; ok && isNonNullJSON(rawMeta) {
+		var meta map[string]any
+		if json.Unmarshal(rawMeta, &meta) == nil {
+			if sid, ok := meta["session_id"].(string); ok {
+				metaSessionID = sid
+			}
+		}
+	}
+	if promptCacheKey != "" {
+		ins.SessionHint = "pck:" + promptCacheKey
+	} else if metaSessionID != "" {
+		ins.SessionHint = "meta:" + metaSessionID
+	} else if len(userTurns) > 0 {
+		h := sha256.Sum256([]byte(userTurns[0]))
+		ins.SessionHint = "turn0:" + hex.EncodeToString(h[:8])
+	}
+
 	return ins, nil
 }
 
