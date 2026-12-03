@@ -147,7 +147,7 @@
 - When tripped, spill over to fallback (or trigger a bounded re-classification excluding the saturated target).
 
 ### 2.10 Observability, Logging & Metrics
-- **No Web UI (for now)**: Config file at startup + telemetry as primary output.
+- **No Web UI in the core spec**: Config file at startup + telemetry as primary output. The opt-in read-only admin dashboard (§2.13) is an additive inspection surface on the isolated admin listener; it changes no routing/privacy semantics.
 - **Structured Logging & Routing Decisions**: Record structured JSON logs (`log/slog`) covering every routing decision (rule match, virtual model traversal, pruning reasons, classifier outcome/latency, fallback/circuit-breaker triggers, final upstream target).
 - **Debug Body Logging (Memory-Safe & Redacted)**: Optional capture of request/response bodies in debug mode, strictly scrubbing auth headers (`Authorization`, `x-api-key`), stripping/truncating base64 image blobs, and excluding `:local-only` bodies from external export.
 - **Bounded Local Retention**: Fixed **byte-capped** in-memory ring buffer so RAM remains strictly bounded even under multimodal traffic.
@@ -163,6 +163,21 @@
 
 ### 2.12 Packaging & Deployment
 - Produce multi-arch **Docker/OCI images** (`CGO_ENABLED=0` static Go binary on `distroless/static:nonroot`) and **Helm charts** (stateless `Deployment` in v1 with `ConfigMap` + `Secret` env vars + `/healthz`/`/readyz`/`/metrics` + Alloy annotations).
+
+### 2.13 Read-Only Admin Dashboard (GitHub SSO)
+- **Opt-in & isolated**: `dashboard.enabled` (default `false`). The dashboard is mounted on the **isolated admin listener** under `/dashboard/` — never on the data plane, never through the control-plane admin key. It is strictly **read-only** (no mutation endpoints) and exposes **no secrets**: upstream API keys, virtual key secrets, and request/response bodies are never surfaced.
+- **Authentication — GitHub SSO**:
+  - GitHub OAuth **authorization-code flow with PKCE** (S256) + one-time `state` nonce sealed in a short-lived (10 min) `HttpOnly` pending-auth cookie (CSRF-safe callback).
+  - Successful login sets a **stateless `HttpOnly` session cookie**: an AES-256-GCM sealed payload (login, avatar, `exp`) keyed from `dashboard.session_secret` (>= 16 chars, from env) — survives pod restarts, needs no shared state.
+  - **Fail-closed allow-list**: at least one of `dashboard.allowed_users` (GitHub logins, case-insensitive) or `dashboard.allowed_orgs` (membership via GitHub API at login) is required; a rotated `allowed_users` revokes user-based cookies at their next request. No allow-list entry ⇒ 403.
+  - `dashboard.base_url` (canonical origin) drives the OAuth redirect URI and the `Secure` cookie flag; otherwise the request `Host` is used (direct/localhost deployments).
+- **Views** (single embedded SPA, no build step, no external assets; 10 s auto-refresh):
+  - **Global routing rules**: ordered CEL `routing.rules` (scope/when/target), top-level `catch_all`, `max_nesting_depth`, `response_model_mode`, sticky-session config, and virtual-key policies (allowed_models globs, flags — secrets excluded).
+  - **Providers & discovered models**: provider cards (type/dialect/local/discover, key count, aliases, passthrough, slots, probe status) and a model table with badges — `LOCAL` (local models **and** virtual models that can route fully local), `VIRTUAL`, health (`FAILED`/`RATE-LIMITED`/`AMBIGUOUS`/`UNKNOWN`), and visibility-class markers (`ALIASED`/`PASSTHROUGH`/`HEALTH-CHECKED`). **Default visibility**: local-discovered, aliased, passthrough, and routing-referenced (health-checked) models; everything else (e.g. discovered-but-never-surfaced upstream models) is hidden behind a “show all” toggle.
+  - **Health failures**: failing providers/models with reasons + last-checked, circuit-breaker scopes/states, active drains, live route overrides.
+  - **Capability gaps**: models with unknown (nil) capability attributes, classified **auto-discoverable** (llama.cpp/strata `/props`: vision, `n_ctx`; vLLM `max_model_len`) vs **manual-config-only** (`tools`, `structured_outputs`, `reasoning`, `max_output_tokens`, …).
+  - **Metrics**: per-model requests/errors, duration p50/p95, TTFT p50/p99 (interpolated from the Prometheus histograms), fallback counts; plus overview counters (versions, sessions, ring buffer).
+  - **Rendered routing rules**: clicking a virtual model expands its effective routing (base config + live control-plane overrides, flagged) — target, weighted fallbacks, `local_fallback`, classifier, classes (signals/examples), and catch_all — plus its fully-local capability.
 
 ---
 

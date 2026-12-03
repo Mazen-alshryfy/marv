@@ -1,0 +1,72 @@
+# Mock Config 2: Read-only SSO Admin Dashboard (Valid)
+# Based on valid-full-dsl.yaml; exercises the opt-in dashboard section.
+
+version: 1
+
+server:
+  listen: ":8080"
+  admin_listen: "127.0.0.1:9090"
+  admin_key: ${env.MARV_ADMIN_KEY}
+  max_nesting_depth: 3
+  response_model_mode: requested
+  timeouts:
+    dial: 5s
+    ttft: 30s
+    stream_idle: 60s
+    classifier: 2s
+    health_check: 3s
+
+telemetry:
+  log_level: info
+  ring_buffer_max_bytes: 67108864
+  debug_body_max_bytes: 65536
+
+dashboard:
+  enabled: true
+  base_url: https://marv.example.com
+  session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}
+  session_ttl: 8h
+  github:
+    client_id: ${env.MARV_GITHUB_CLIENT_ID}
+    client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
+  allowed_users:
+    - mwp
+  allowed_orgs:
+    - mwpastore
+
+providers:
+  openai:
+    type: openai
+    dialect: openai
+    local: false
+    keys:
+      - ${env.OPENAI_API_KEY}
+    passthrough:
+      - "gpt-5*"
+
+  "llamacpp[yoshi]":
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://yoshi.lab.home.arpa:8095
+    discover: true
+    aliases:
+      - match: "qwen3.8-flash*"
+        as: "qwen3.8-flash"
+
+virtual_keys:
+  dev-full:
+    name: Developer Full Access
+    key: ${env.DEV_FULL_KEY}
+
+routing:
+  catch_all: virtual/fast
+
+virtual_providers:
+  virtual:
+    models:
+      fast:
+        type: simple
+        route:
+          target: llamacpp[yoshi]/qwen3.8-flash
+          local_fallback: llamacpp[yoshi]/qwen3.8-flash

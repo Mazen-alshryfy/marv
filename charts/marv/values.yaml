@@ -15,6 +15,22 @@ service:
   # configure server.admin_key: ${env.MARV_ADMIN_KEY} (required for non-loopback).
   exposeAdmin: false
 
+# Read-only SSO admin dashboard, served on the ADMIN listener under /dashboard/
+# (GitHub OAuth + allow-list; never exposes keys or request bodies). Configure
+# the marv config:
+#   dashboard:
+#     enabled: true
+#     base_url: https://marv.example.com        # must match the GitHub app redirect URI
+#     session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}
+#     github:
+#       client_id: ${env.MARV_GITHUB_CLIENT_ID}
+#       client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
+#     allowed_users: [mwp]                      # or allowed_orgs: [mwpastore]
+# Put the env vars in a Secret listed under envFromSecrets. The admin Service
+# port is exposed automatically when dashboard.enabled is true.
+dashboard:
+  enabled: false
+
 # Secret name containing provider and virtual API key env vars (e.g. ANTHROPIC_API_KEY).
 envFromSecrets: []
 

@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>marv — admin dashboard</title>
+<style>
+:root {
+  --bg: #0d1117; --panel: #161b22; --panel2: #1c2129; --border: #30363d;
+  --fg: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950;
+  --warn: #d29922; --err: #f85149; --violet: #bc8cff; --cyan: #39c5cf;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 14px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; }
+header { display: flex; align-items: center; gap: 14px; padding: 10px 18px;
+  background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+header h1 small { color: var(--muted); font-weight: 400; }
+.header-right { margin-left: auto; display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12.5px; }
+.user { display: flex; align-items: center; gap: 7px; }
+.user img { width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border); }
+button { background: var(--panel2); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 10px; font-size: 12.5px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+main { padding: 16px 18px 60px; max-width: 1400px; margin: 0 auto; }
+nav { display: flex; gap: 6px; margin-bottom: 16px; flex-wrap: wrap; }
+nav button { padding: 6px 14px; }
+nav button.active { background: #1f6feb33; border-color: var(--accent); color: var(--accent); }
+.tab { display: none; }
+.tab.active { display: block; }
+h2 { font-size: 15px; margin: 22px 0 10px; }
+h2:first-child { margin-top: 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+.card .num { font-size: 22px; font-weight: 650; }
+.card .lbl { color: var(--muted); font-size: 12px; }
+.card.ok .num { color: var(--ok); } .card.warn .num { color: var(--warn); }
+.card.err .num { color: var(--err); } .card.info .num { color: var(--accent); }
+table { width: 100%; border-collapse: collapse; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { background: var(--panel2); color: var(--muted); font-size: 12px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .04em; position: sticky; top: 0; }
+tr:last-child td { border-bottom: none; }
+tr.expandable { cursor: pointer; }
+tr.expandable:hover td { background: #1f6feb14; }
+tr.hidden-row td { opacity: .55; }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px;
+  font-weight: 600; letter-spacing: .03em; margin-right: 4px; border: 1px solid transparent; white-space: nowrap; }
+.badge.local { color: var(--ok); border-color: var(--ok); background: #3fb9501a; }
+.badge.virtual { color: var(--violet); border-color: var(--violet); background: #bc8cff1a; }
+.badge.failing { color: var(--err); border-color: var(--err); background: #f851491a; }
+.badge.rate { color: var(--warn); border-color: var(--warn); background: #d299221a; }
+.badge.unknown { color: var(--muted); border-color: var(--border); background: #8b949e14; }
+.badge.amb { color: var(--warn); border-color: var(--warn); background: #d299221a; }
+.badge.meta { color: var(--cyan); border-color: var(--cyan); background: #39c5cf14; }
+.badge.open { color: var(--err); border-color: var(--err); background: #f8514922; }
+.badge.closed { color: var(--ok); border-color: var(--ok); background: #3fb9501a; }
+.badge.half { color: var(--warn); border-color: var(--warn); background: #d299221a; }
+.badge.over { color: var(--warn); border-color: var(--warn); background: #d299221a; }
+.reason { color: var(--muted); font-size: 12.5px; }
+.expand { background: #0d111766; border-left: 3px solid var(--accent); }
+.expand td { padding: 12px 16px; }
+.route-block { margin: 6px 0 6px 0; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 6px; padding: 8px 12px; }
+.route-block .title { color: var(--accent); font-weight: 600; font-size: 12.5px; text-transform: uppercase; letter-spacing: .04em; }
+.route-block ul { margin: 4px 0 0; padding-left: 22px; }
+.route-block li { margin: 2px 0; }
+.signals { color: var(--muted); font-size: 12.5px; }
+.toolbar { display: flex; gap: 14px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+.toolbar label { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+input[type=search] { background: var(--panel); border: 1px solid var(--border); color: var(--fg);
+  border-radius: 6px; padding: 5px 10px; font-size: 13px; width: 260px; }
+.empty { color: var(--muted); padding: 14px; background: var(--panel); border: 1px dashed var(--border);
+  border-radius: 8px; text-align: center; }
+.legend { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+#status-bar { color: var(--muted); font-size: 12px; }
+#status-bar.error { color: var(--err); }
+.prov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; margin-bottom: 18px; }
+.prov { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; font-size: 13px; }
+.prov .id { font-weight: 650; font-size: 14px; }
+.prov .kv { color: var(--muted); font-size: 12px; margin-top: 3px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>marv <small>· admin dashboard (read-only)</small></h1>
+  <div class="header-right">
+    <span id="status-bar">loading…</span>
+    <span class="user" id="user"></span>
+    <button onclick="logout()">log out</button>
+  </div>
+</header>
+<main>
+  <nav id="tabs">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="routing">Routing rules</button>
+    <button data-tab="models">Providers &amp; models</button>
+    <button data-tab="health">Health</button>
+    <button data-tab="gaps">Capability gaps</button>
+    <button data-tab="metrics">Metrics</button>
+  </nav>
+  <section id="tab-overview" class="tab active"></section>
+  <section id="tab-routing" class="tab"></section>
+  <section id="tab-models" class="tab"></section>
+  <section id="tab-health" class="tab"></section>
+  <section id="tab-gaps" class="tab"></section>
+  <section id="tab-metrics" class="tab"></section>
+</main>
+<script>
+"use strict";
+let SESSION = {login: "?", avatar: "", html_url: ""};
+let STATE = null;
+let showHidden = false;
+let modelQuery = "";
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => (
+  {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function ago(t) {
+  if (!t) return "—";
+  const s = Math.max(0, (Date.now() - new Date(t).getTime()) / 1000);
+  if (s < 60) return Math.floor(s) + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+}
+function fmtNum(n) { return n == null ? "—" : Number(n).toLocaleString(); }
+
+function statusBadge(status) {
+  switch (status) {
+    case "healthy": return "";
+    case "unhealthy": return '<span class="badge failing">FAILED</span>';
+    case "rate_limited": return '<span class="badge rate">RATE-LIMITED</span>';
+    case "ambiguous": return '<span class="badge amb">AMBIGUOUS</span>';
+    case "unknown": return '<span class="badge unknown">UNKNOWN</span>';
+    default: return '<span class="badge unknown">' + esc(status) + "</span>";
+  }
+}
+
+function modelBadges(m) {
+  let b = "";
+  if (m.virtual) b += '<span class="badge virtual">VIRTUAL</span>';
+  if (m.local || m.fully_local) b += '<span class="badge local">LOCAL</span>';
+  b += statusBadge(m.status);
+  if (m.aliased) b += '<span class="badge meta">ALIASED</span>';
+  if (m.passthrough) b += '<span class="badge meta">PASSTHROUGH</span>';
+  if (m.referenced) b += '<span class="badge meta">HEALTH-CHECKED</span>';
+  if (!m.virtual && !m.exposed) b += '<span class="badge unknown">NOT EXPOSED</span>';
+  return b || '<span class="badge unknown">—</span>';
+}
+
+function capsCompact(c) {
+  if (!c) return "";
+  const items = [];
+  const b = (v, on, off) => v === null || v === undefined ? "" : (v ? on : off);
+  if (b(c.vision, "vision", "no-vision")) items.push(c.vision ? "vision" : "no vision");
+  if (b(c.tools, "tools", "no-tools")) items.push(c.tools ? "tools" : "no tools");
+  if (b(c.structured_outputs, "so", "no-so")) items.push(c.structured_outputs ? "structured" : "no structured");
+  if (b(c.reasoning, "reason", "no-reason")) items.push(c.reasoning ? "reasoning" : "no reasoning");
+  if (c.context_window) items.push("ctx " + c.context_window.toLocaleString());
+  if (c.max_output_tokens) items.push("maxout " + c.max_output_tokens.toLocaleString());
+  return items.length ? '<span class="reason">' + esc(items.join(" · ")) + "</span>" : '<span class="reason">unknown</span>';
+}
+
+function routeBlock(title, r) {
+  if (!r) return "";
+  let h = '<div class="route-block"><div class="title">' + esc(title);
+  if (r.overridden) h += ' <span class="badge over">LIVE OVERRIDE</span>';
+  h += "</div><ul>";
+  h += "<li><b>target</b> <code>" + esc(r.target) + "</code></li>";
+  for (const fb of (r.fallbacks || [])) h += "<li>fallback <b>" + fb.weight + "%</b> <code>" + esc(fb.target) + "</code></li>";
+  if (r.local_fallback) h += "<li><b>local_fallback</b> <code>" + esc(r.local_fallback) + "</code></li>";
+  return h + "</ul></div>";
+}
+
+function vmDetail(vm) {
+  let h = '<div class="mono" style="color:var(--muted);margin-bottom:10px">rendered routing rules:</div>';
+  for (const line of (vm.summary || [])) h += '<div class="mono">&nbsp;&nbsp;' + esc(line) + "</div>";
+  h += '<div style="margin-top:10px">';
+  if (vm.type === "simple") {
+    h += routeBlock("route", vm.route);
+  } else {
+    h += routeBlock("classifier", vm.classifier);
+    for (const cls of (vm.classes || [])) {
+      h += routeBlock("class " + cls.name, cls.route);
+      if (cls.signals && cls.signals.length)
+        h += '<div class="signals">signals: ' + cls.signals.map(esc).join("; ") + "</div>";
+      if (cls.examples && cls.examples.length)
+        h += '<div class="signals">examples: ' + cls.examples.map(esc).join(" — ") + "</div>";
+    }
+    h += routeBlock("catch_all", vm.catch_all);
+  }
+  return h + "</div>";
+}
+
+function renderOverview() {
+  const o = STATE.overview;
+  const h = STATE.health;
+  const provFails = h.providers.length;
+  const modelFails = h.models.length;
+  let html = '<div class="cards">';
+  html += card("Providers", o.providers_healthy + " / " + o.providers_total, provFails ? "err" : "ok");
+  html += card("Models (visible / total)", o.visible_models + " / " + o.models_total, modelFails ? "warn" : "ok");
+  html += card("Failing models", modelFails, modelFails ? "err" : "ok");
+  html += card("Failing providers", provFails, provFails ? "err" : "ok");
+  html += card("Circuit breakers open", o.breakers_open, o.breakers_open ? "err" : "ok");
+  html += card("Active drains", o.drains, o.drains ? "warn" : "ok");
+  html += card("Sticky sessions", o.active_sessions, "info");
+  html += card("Config version", o.version, "info");
+  html += card("Ring buffer", (o.ring_buffer_bytes / 1048576).toFixed(1) + " MiB", "info");
+  html += "</div>";
+  if (provFails || modelFails || o.breakers_open || o.drains) {
+    html += "<h2>Needs attention</h2><div>" + renderHealthSummary() + "</div>";
+  } else {
+    html += '<div class="empty" style="margin-top:14px">all providers and models healthy — nothing needs attention</div>';
+  }
+  return html;
+}
+function card(lbl, num, cls) {
+  return '<div class="card ' + cls + '"><div class="num">' + num + '</div><div class="lbl">' + lbl + "</div></div>";
+}
+
+function renderHealthSummary() {
+  const h = STATE.health;
+  let html = "";
+  if (h.providers.length) {
+    html += "<table><tr><th>Provider</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>";
+    for (const p of h.providers) html += "<tr><td><code>" + esc(p.id) + "</code></td><td>" + statusBadge(p.status) +
+      '</td><td class="reason">' + esc(p.status_reason || "—") + "</td><td>" + ago(p.last_checked) + "</td></tr>";
+    html += "</table>";
+  }
+  if (h.models.length) {
+    html += '<table style="margin-top:10px"><tr><th>Model</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>';
+    for (const m of h.models) html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + statusBadge(m.status) +
+      '</td><td class="reason">' + esc(m.status_reason || "—") + "</td><td>" + ago(m.last_checked) + "</td></tr>";
+    html += "</table>";
+  }
+  if (h.drains.length) {
+    html += '<table style="margin-top:10px"><tr><th>Drained</th><th>Reason</th><th>Created</th><th>Expires</th></tr>';
+    for (const d of h.drains) html += "<tr><td><code>" + esc(d.target) + "</code></td><td>" + esc(d.reason || "—") +
+      "<td>" + ago(d.created_at) + "</td><td>" + (d.expires_at ? ago(d.expires_at) : "indefinite") + "</td></tr>";
+    html += "</table>";
+  }
+  return html || '<div class="empty">nothing failing</div>';
+}
+
+function renderRouting() {
+  const r = STATE.routing;
+  let html = "<h2>Global routing rules (first match wins)</h2>";
+  if (r.rules.length) {
+    html += '<table><tr><th>#</th><th>Name</th><th>Scope</th><th>When (CEL)</th><th>Target</th></tr>';
+    for (const rule of r.rules) {
+      html += "<tr><td>" + rule.order + '</td><td>' + esc(rule.name) + "</td><td>" + esc(rule.scope) +
+        '</td><td class="mono">' + esc(rule.when) + '</td><td><code>' + esc(rule.target) + "</code></td></tr>";
+    }
+    html += "</table>";
+  } else html += '<div class="empty">no routing.rules configured</div>';
+  html += '<p class="reason">top-level catch_all: ' +
+    (r.catch_all ? '<code>' + esc(r.catch_all) + "</code>" : '<i>none — unknown models are rejected</i>') +
+    " · max_nesting_depth: " + r.max_nesting_depth +
+    " · response_model_mode: " + esc(r.response_model_mode) + "</p>";
+  const s = r.sessions;
+  html += '<p class="reason">sticky sessions: ' + (s.enabled ? "enabled (" + s.ttl + " ttl, max " + s.max_entries + ", " +
+    s.escalation_policy + ")" : "disabled") + "</p>";
+  html += "<h2>Virtual keys (policy only — secrets are never shown)</h2>";
+  if (r.virtual_keys.length) {
+    html += '<table><tr><th>ID</th><th>Name</th><th>Allowed models</th><th>Flags</th></tr>';
+    for (const k of r.virtual_keys) {
+      const flags = [k.force_local_only ? "force local-only" : "", k.debug_logging ? "debug logging" : ""]
+        .filter(Boolean).join(", ");
+      html += "<tr><td><code>" + esc(k.id) + "</code></td><td>" + esc(k.name) +
+        '</td><td class="mono">' + (k.allowed_models && k.allowed_models.length ? k.allowed_models.map(esc).join(", ") : "all models") +
+        "</td><td>" + esc(flags) + "</td></tr>";
+    }
+    html += "</table>";
+  } else html += '<div class="empty">no virtual keys (anonymous access)</div>';
+  return html;
+}
+
+function renderModels() {
+  let html = '<div class="toolbar"><label>show all models (including hidden/discovered-not-surfaced)</label>' +
+    '<input type="checkbox" id="show-hidden" ' + (showHidden ? "checked" : "") + ">" +
+    '<label>filter: <input type="search" id="model-q" value="' + esc(modelQuery) + '"></label>' +
+    '<span class="reason">' + STATE.overview.visible_models + " visible / " + STATE.overview.hidden_models + " hidden</span></div>";
+
+  html += '<div class="prov-grid">';
+  for (const p of STATE.providers) {
+    html += '<div class="prov"><div class="id"><code>' + esc(p.id) + "</code> " + statusBadge(p.status) + "</div>";
+    html += '<div class="kv">' + esc(p.type) + " · dialect " + esc(p.dialect) +
+      (p.local ? " · <span style='color:var(--ok)'>local</span>" : "") +
+      (p.discover ? " · discover" : "") + " · " + p.discovered_count + " discovered</div>";
+    html += '<div class="kv">keys: ' + p.keys + (p.slots ? " · slots " + p.slots.busy + "/" + p.slots.total : "") +
+      " · probed " + ago(p.last_checked) + "</div>";
+    if (p.aliases && p.aliases.length)
+      html += '<div class="kv">aliases: ' + p.aliases.map(a => esc(a.match) + " → " + esc(a.as)).join("; ") + "</div>";
+    if (p.passthrough && p.passthrough.length)
+      html += '<div class="kv">passthrough: ' + p.passthrough.map(esc).join(", ") + "</div>";
+    if (p.status_reason) html += '<div class="reason">' + esc(p.status_reason) + "</div>";
+    html += "</div>";
+  }
+  html += "</div>";
+
+  const vmByID = {};
+  for (const vm of STATE.virtual_models) vmByID[vm.id] = vm;
+
+  const rows = STATE.models.filter(m => {
+    if (!showHidden && !m.visible) return false;
+    if (modelQuery && !m.id.toLowerCase().includes(modelQuery.toLowerCase())) return false;
+    return true;
+  });
+  html += '<table id="model-table"><tr><th>Model</th><th>Badges</th><th>Capabilities</th>' +
+    '<th>Status</th><th>Requests / errors</th><th>Last checked</th></tr>';
+  if (!rows.length) html += '<tr><td colspan="6" class="reason">no models match</td></tr>';
+  for (const m of rows) {
+    const cls = (m.id && vmByID[m.id]) ? "expandable" : "";
+    const hidden = !m.visible ? "hidden-row" : "";
+    const mm = m.metrics;
+    html += '<tr class="' + cls + " " + hidden + '" data-id="' + esc(m.id) + '">';
+    html += "<td><code>" + esc(m.id) + "</code>" + ((m.id && vmByID[m.id]) ? ' <span class="reason">▸ expand</span>' : "") + "</td>";
+    html += "<td>" + modelBadges(m) + "</td>";
+    html += "<td>" + (m.virtual ? '<span class="reason">routes fail-open (no caps tracking)</span>' : capsCompact(m.capabilities)) + "</td>";
+    html += "<td>" + (m.status === "healthy"
+      ? (m.visible ? '<span class="reason">ok</span>' : '<span class="reason">' + esc(m.status_reason || "hidden") + "</span>")
+      : esc(m.status_reason || m.status)) + "</td>";
+    html += "<td>" + (mm ? fmtNum(mm.requests) + " / " + fmtNum(mm.errors) : "—") + "</td>";
+    html += "<td>" + ago(m.last_checked) + "</td></tr>";
+    if (m.id && vmByID[m.id]) {
+      html += '<tr class="expand" id="vmx-' + hashId(m.id) + '" style="display:none"><td colspan="6">' +
+        vmDetail(vmByID[m.id]) + "</td></tr>";
+    }
+  }
+  html += "</table>";
+  html += '<div class="legend">LOCAL = data stays on-prem (real local models, and virtual models that can route fully local) · ' +
+    'VIRTUAL = composable virtual model · ALIASED / PASSTHROUGH / HEALTH-CHECKED = why the model is listed · click a virtual model to expand its rendered routing rules.</div>';
+  return html;
+}
+
+function renderHealth() {
+  const h = STATE.health;
+  let html = "<h2>Failing providers</h2>";
+  if (h.providers.length) {
+    html += '<table><tr><th>Provider</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>';
+    for (const p of h.providers) html += "<tr><td><code>" + esc(p.id) + "</code></td><td>" + statusBadge(p.status) +
+      '</td><td class="reason">' + esc(p.status_reason || "—") + "</td><td>" + ago(p.last_checked) + "</td></tr>";
+    html += "</table>";
+  } else html += '<div class="empty">all providers healthy</div>';
+  html += "<h2>Failing / degraded models</h2>";
+  if (h.models.length) {
+    html += '<table><tr><th>Model</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>';
+    for (const m of h.models) html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + statusBadge(m.status) +
+      '</td><td class="reason">' + esc(m.status_reason || "—") + "</td><td>" + ago(m.last_checked) + "</td></tr>";
+    html += "</table>";
+  } else html += '<div class="empty">no failing or degraded models</div>';
+  html += "<h2>Circuit breakers</h2>";
+  if (h.breakers.length) {
+    html += '<table><tr><th>Scope</th><th>State</th><th>Reason</th><th>In-flight</th><th>Consec. errors</th><th>Slow-TTFT streak</th><th>Open until</th></tr>';
+    for (const b of h.breakers) html += "<tr><td><code>" + esc(b.scope) + "</code></td><td>" +
+      '<span class="badge ' + (b.state === "open" ? "open" : b.state === "half_open" ? "half" : "closed") + '">' +
+      esc(b.state) + "</span></td><td class='reason'>" + esc(b.reason || "—") + "</td><td>" + b.in_flight +
+      "</td><td>" + b.consecutive_errors + "</td><td>" + b.slow_ttft_streak + "</td><td>" + (b.open_until ? ago(b.open_until) : "—") + "</td></tr>";
+    html += "</table>";
+  } else html += '<div class="empty">no breaker activity</div>';
+  html += "<h2>Active drains &amp; live route overrides</h2>";
+  if (h.drains.length) {
+    html += '<table><tr><th>Drained</th><th>Reason</th><th>Created</th><th>Expires</th></tr>';
+    for (const d of h.drains) html += "<tr><td><code>" + esc(d.target) + "</code></td><td>" + esc(d.reason || "—") +
+      "<td>" + ago(d.created_at) + "</td><td>" + (d.expires_at ? ago(d.expires_at) : "indefinite") + "</td></tr>";
+    html += "</table>";
+  } else html += '<div class="empty">no drains</div>';
+  if (h.overrides.length) {
+    html += '<table style="margin-top:10px"><tr><th>Virtual model</th><th>Class</th><th>Override target</th><th>Updated</th><th>Expires</th></tr>';
+    for (const o of h.overrides) html += "<tr><td><code>" + esc(o.virtual_model) + "</code></td><td>" +
+      esc(o.class_name || "(route)") + "</td><td><code>" + esc(o.target || "—") + "</code></td><td>" + ago(o.updated_at) +
+      "</td><td>" + (o.expires_at ? ago(o.expires_at) : "permanent") + "</td></tr>";
+    html += "</table>";
+  }
+  return html;
+}
+
+function renderGaps() {
+  const g = STATE.capability_gaps;
+  let html = "<h2>Missing capability attributes</h2>";
+  html += '<p class="reason">Models with unknown (nil) capability attributes. Capability checks fail open on unknowns, ' +
+    "but limits that are silently unknown (e.g. context window) can surface as runtime overflows instead of clean routing. " +
+    "Define them in <code>providers.&lt;id&gt;.default_capabilities</code> or per-model under <code>providers.&lt;id&gt;.models</code>.</p>";
+  if (!g.length) return html + '<div class="empty">no unknown attributes on any listed model</div>';
+  html += '<table><tr><th>Model</th><th>Provider type</th><th>Unknown attributes</th></tr>';
+  for (const m of g) {
+    html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + esc(m.provider_type) + "</td><td>";
+    for (const a of m.missing_attrs) {
+      html += a.discoverable
+        ? '<span class="badge meta" title="marv auto-discovers this when the server reports it">' + esc(a.name) + " auto*</span> "
+        : '<span class="badge unknown" title="never auto-discovered; define manually in config">' + esc(a.name) + " manual</span> ";
+    }
+    html += "</td></tr>";
+  }
+  html += "</table>";
+  html += '<div class="legend"><b>manual</b> = never auto-discovered — only config. <b>auto*</b> = marv discovers it from ' +
+    "this server type when the server reports it (llama.cpp/strata <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
+    "if still unknown the server likely does not report it, so define it manually. Virtual models are not listed (they route fail-open).</div>";
+  return html;
+}
+
+function renderMetrics() {
+  const rows = STATE.models.filter(m => m.metrics);
+  let html = "<h2>Per-model live metrics (Prometheus-backed, lifetime of this process)</h2>";
+  if (!rows.length) return html + '<div class="empty">no traffic recorded yet</div>';
+  html += '<table><tr><th>Model</th><th>Requests</th><th>Errors (4xx/5xx)</th><th>Duration p50</th><th>Duration p95</th>' +
+    '<th>TTFT p50</th><th>TTFT p99</th><th>Fallbacks from here</th></tr>';
+  for (const m of rows) {
+    const mm = m.metrics;
+    html += "<tr><td><code>" + esc(m.id) + "</code> " + modelBadges(m) + "</td><td>" + fmtNum(mm.requests) +
+      "</td><td>" + fmtNum(mm.errors) + "</td><td>" + fmtMs(mm.p50_ms) + "</td><td>" + fmtMs(mm.p95_ms) +
+      "</td><td>" + fmtMs(mm.ttft_p50_ms) + "</td><td>" + fmtMs(mm.ttft_p99_ms) + "</td><td>" + fmtNum(mm.fallbacks) + "</td></tr>";
+  }
+  html += "</table>";
+  html += '<p class="reason">Quantiles are interpolated from Prometheus histogram buckets. TTFT is only recorded when marv ' +
+    "measured a first-token/first-byte; duration covers end-to-end request time attributed to the upstream model.</p>";
+  return html;
+}
+function fmtMs(v) { return v == null ? "—" : v >= 1000 ? (v / 1000).toFixed(2) + " s" : v + " ms"; }
+
+function hashId(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return "h" + (h >>> 0).toString(36); }
+
+function render() {
+  if (!STATE) return;
+  document.getElementById("tab-overview").innerHTML = renderOverview();
+  document.getElementById("tab-routing").innerHTML = renderRouting();
+  document.getElementById("tab-models").innerHTML = renderModels();
+  document.getElementById("tab-health").innerHTML = renderHealth();
+  document.getElementById("tab-gaps").innerHTML = renderGaps();
+  document.getElementById("tab-metrics").innerHTML = renderMetrics();
+  const sb = document.getElementById("status-bar");
+  sb.textContent = "v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
+  sb.classList.remove("error");
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/dashboard/api/state", { headers: { "Accept": "application/json" } });
+    if (res.status === 401) { location.href = "/dashboard/login"; return; }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    STATE = await res.json();
+    render();
+  } catch (e) {
+    const sb = document.getElementById("status-bar");
+    sb.textContent = "refresh failed: " + e.message;
+    sb.classList.add("error");
+  }
+}
+
+function logout() {
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/dashboard/logout";
+  document.body.appendChild(form);
+  form.submit();
+}
+
+async function loadSession() {
+  try {
+    const res = await fetch("/dashboard/api/session", { headers: { "Accept": "application/json" } });
+    if (res.ok) SESSION = await res.json();
+  } catch (e) { /* header stays at "?" */ }
+  document.getElementById("user").innerHTML =
+    (SESSION.avatar ? '<img src="' + esc(SESSION.avatar) + '" alt="">' : "") +
+    "<a href='" + esc(SESSION.html_url || "#") + "' target='_blank' rel='noopener'>" + esc(SESSION.login) + "</a>";
+}
+loadSession();
+
+document.getElementById("tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-tab]");
+  if (!btn) return;
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("active", b === btn));
+  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+});
+
+document.getElementById("tab-models").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr.expandable");
+  if (tr) {
+    const id = tr.dataset.id;
+    const x = document.getElementById("vmx-" + hashId(id));
+    if (x) x.style.display = x.style.display === "none" ? "" : "none";
+  }
+});
+document.getElementById("tab-models").addEventListener("change", (e) => {
+  if (e.target.id === "show-hidden") { showHidden = e.target.checked; refresh(); }
+});
+document.getElementById("tab-models").addEventListener("input", (e) => {
+  if (e.target.id !== "model-q") return;
+  modelQuery = e.target.value;
+  const el = document.getElementById("tab-models");
+  el.innerHTML = renderModels();
+  const q = document.getElementById("model-q");
+  if (q) { q.focus(); }
+});
+
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>

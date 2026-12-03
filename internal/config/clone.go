@@ -12,6 +12,13 @@ func (c *Config) Clone() *Config {
 	out.ControlPlane.RestEnabled = cloneBoolPtr(c.ControlPlane.RestEnabled)
 	out.ControlPlane.MCPEnabled = cloneBoolPtr(c.ControlPlane.MCPEnabled)
 
+	if c.Dashboard.AllowedUsers != nil {
+		out.Dashboard.AllowedUsers = append([]string(nil), c.Dashboard.AllowedUsers...)
+	}
+	if c.Dashboard.AllowedOrgs != nil {
+		out.Dashboard.AllowedOrgs = append([]string(nil), c.Dashboard.AllowedOrgs...)
+	}
+
 	if c.CircuitBreakers.Pools != nil {
 		out.CircuitBreakers.Pools = make(map[string]CircuitBreakerPolicy, len(c.CircuitBreakers.Pools))
 		for k, v := range c.CircuitBreakers.Pools {

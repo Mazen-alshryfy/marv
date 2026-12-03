@@ -20,6 +20,7 @@
 - **One Model List for Both SDKs**: `GET /v1/models` returns a single superset that the OpenAI and Anthropic SDKs both read. Each model carries the OpenAI fields (`id`, `object`, `created`, `owned_by`), the Anthropic fields (`type`, `display_name`, `created_at`, `lifecycle`, `max_input_tokens` and `max_tokens` from the model's known limits, and `capabilities`, `deprecated_at`, `retires_at` and `line`, which are always `null`) and marv's `marv_status`, `marv_status_reason`, `marv_local`, `marv_virtual` and `marv_capabilities`; the envelope carries `object: "list"` plus `has_more`, `first_id` and `last_id`. marv has no creation dates, so `created` is `0` and `created_at` is `1970-01-01T00:00:00Z`; `display_name` is the model ID. Without `limit` the whole list comes back as one page. Models come back in ID order, not newest first as Anthropic returns them. Anthropic paging (`limit` 1–1000, `after_id` or `before_id`) walks that order, after the key's `allowed_models` and `healthy_only=true` have been applied; a `limit` outside 1–1000, or both cursors together, is a `400`. `GET /v1/models/{id}` returns one model (the ID may be sent raw or percent-encoded) and gives `404` for any model the list would not show that key.
 - **Streaming First-Token Deadline**: For streaming requests, `server.timeouts.ttft` (default `30s`, plus `server.timeouts.ttft_per_1k_tokens`, default `500ms`, per 1k estimated input tokens) bounds the wait for the first upstream SSE `data:` event. marv holds its own response until that event arrives, so a slow target can still fall back; if every candidate times out the client gets `504`. Upstream SSE comment keepalives do not extend the deadline, repeated timeouts open that model's circuit breaker for the cooldown, and clients see no response headers until the first event. Raise `ttft` for reasoning models that stay silent for longer than the default.
 - **Observability & Packaging**: Structured `slog` JSON routing decisions, byte-capped in-memory ring buffer, Prometheus `/metrics` (Alloy-ready), multi-stage static `Dockerfile` (`distroless/nonroot`), and stateless Helm chart (`charts/marv/`).
+- **Read-Only Admin Dashboard (GitHub SSO)**: An opt-in, read-only web dashboard on the isolated admin listener (`/dashboard/`) gated by GitHub OAuth SSO (authorization code + PKCE) and an explicit `allowed_users`/`allowed_orgs` allow-list. It shows global routing rules, providers & discovered models (local/aliased/passthrough/health-checked models first, others hidden by default), failing provider/model health checks, missing discoverable capability attributes, live per-model metrics, and `LOCAL`/`VIRTUAL` badges (including virtual models that can route fully local). Clicking a virtual model expands a rendered summary of its routing rules (targets, weighted fallbacks, `local_fallback`, classes, live control-plane overrides). The dashboard is strictly read-only and never exposes API keys, virtual key secrets, or request/response bodies.
 
 ## Quick Start
 
@@ -35,6 +36,27 @@ go run ./cmd/marv -validate -allow-missing-env -config configs/real-world.yaml
 # Run marv
 go run ./cmd/marv -config configs/real-world.yaml
 ```
+
+## Read-Only Admin Dashboard
+
+Opt-in (default off). Served on the isolated admin listener under `/dashboard/`, gated by GitHub SSO + allow-list:
+
+```yaml
+dashboard:
+  enabled: true
+  base_url: https://marv.example.com        # canonical origin; must match the GitHub OAuth app's callback URL
+  session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}   # >= 16 chars; seals the stateless session cookie
+  session_ttl: 12h
+  github:
+    client_id: ${env.MARV_GITHUB_CLIENT_ID}
+    client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
+  allowed_users: [mwp]          # GitHub logins (case-insensitive); at least one of users/orgs is required
+  allowed_orgs: [mwpastore]     # or org membership via the GitHub API
+```
+
+Create a GitHub OAuth app (no scopes needed) with callback URL `<base_url>/dashboard/auth/callback`. The admin listener must be reachable (e.g. `server.admin_listen: ":9090"` behind TLS; set `base_url` to the public origin so the `Secure` cookie flag and redirect URI are proxy-correct). In the Helm chart, set `dashboard.enabled: true` (the admin Service port is then exposed) and add the env vars to a Secret under `envFromSecrets`.
+
+The UI is a single embedded page (no build step, no external assets) with: overview cards, global routing rules (CEL `when`/scope/target, catch-all, virtual-key policy), providers & models (badges for `LOCAL`, `VIRTUAL`, health; hidden-by-default discovered-but-unsurfaced models behind a toggle), failing health checks + breakers/drains, missing capability attributes (auto-discoverable vs manual-config), and per-model live metrics (requests/errors, duration p50/p95, TTFT p50/p99, fallbacks). Virtual models expand to a rendered routing-rule summary (targets, weighted fallbacks, `local_fallback`, class signals/examples, live overrides).
 
 ## Documentation
 

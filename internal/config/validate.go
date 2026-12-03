@@ -36,6 +36,9 @@ func Validate(cfg *Config) error {
 	if cfg.ControlPlane.IsAnyEnabled() && strings.TrimSpace(cfg.Server.AdminKey) == "" {
 		errs = append(errs, fmt.Errorf("server.admin_key is required whenever control_plane (rest_enabled or mcp_enabled) is enabled"))
 	}
+	if err := validateDashboard(cfg.Dashboard); err != nil {
+		errs = append(errs, err)
+	}
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
 	}
@@ -324,6 +327,45 @@ func Validate(cfg *Config) error {
 		errs = append(errs, err)
 	}
 
+	return errors.Join(errs...)
+}
+
+// validateDashboard checks the opt-in read-only SSO admin dashboard config.
+// All checks fail closed: an enabled dashboard requires GitHub OAuth credentials,
+// a session-encryption secret, and at least one explicit allow-list entry.
+func validateDashboard(d DashboardConfig) error {
+	var errs []error
+
+	if strings.TrimSpace(d.BaseURL) != "" {
+		parsed, err := url.Parse(d.BaseURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			errs = append(errs, fmt.Errorf("dashboard.base_url must be an absolute http:// or https:// URL, got %q", d.BaseURL))
+		}
+	}
+	if len(d.AllowedUsers)+len(d.AllowedOrgs) == 0 && d.Enabled {
+		errs = append(errs, errors.New("dashboard.enabled requires at least one entry in dashboard.allowed_users or dashboard.allowed_orgs"))
+	}
+	for i, u := range d.AllowedUsers {
+		if strings.TrimSpace(u) == "" {
+			errs = append(errs, fmt.Errorf("dashboard.allowed_users[%d] must not be empty", i))
+		}
+	}
+	for i, o := range d.AllowedOrgs {
+		if strings.TrimSpace(o) == "" {
+			errs = append(errs, fmt.Errorf("dashboard.allowed_orgs[%d] must not be empty", i))
+		}
+	}
+	if d.Enabled {
+		if strings.TrimSpace(d.GitHub.ClientID) == "" {
+			errs = append(errs, errors.New("dashboard.github.client_id is required when dashboard.enabled"))
+		}
+		if strings.TrimSpace(d.GitHub.ClientSecret) == "" {
+			errs = append(errs, errors.New("dashboard.github.client_secret is required when dashboard.enabled"))
+		}
+		if len(d.SessionSecret) < 16 {
+			errs = append(errs, fmt.Errorf("dashboard.session_secret must be at least 16 characters long when dashboard.enabled (got %d)", len(d.SessionSecret)))
+		}
+	}
 	return errors.Join(errs...)
 }
 

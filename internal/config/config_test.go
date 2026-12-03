@@ -15,6 +15,7 @@ func TestLoadRealWorldAndValidFixtures(t *testing.T) {
 		filepath.Join("..", "..", "configs", "testdata", "valid-full-dsl.yaml"),
 		filepath.Join("..", "..", "configs", "testdata", "valid-local-only-privacy.yaml"),
 		filepath.Join("..", "..", "configs", "testdata", "valid-pruning-and-fallback.yaml"),
+		filepath.Join("..", "..", "configs", "testdata", "valid-dashboard.yaml"),
 	}
 
 	for _, path := range validFiles {
@@ -67,6 +68,103 @@ func TestRealWorldConfigDetails(t *testing.T) {
 	if iapetus == nil || !iapetus.Local || len(iapetus.Keys) != 0 {
 		t.Fatalf("expected keyless local provider llamacpp[iapetus], got %+v", iapetus)
 	}
+}
+
+const dashboardTestBase = `version: 1
+providers:
+  p:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: https://api.example.com
+    keys:
+      - k
+virtual_keys:
+  k:
+    name: K
+    key: s3cret-key
+routing:
+  catch_all: p/model
+`
+
+func TestDashboardValidation(t *testing.T) {
+	t.Run("valid enabled dashboard", func(t *testing.T) {
+		yamlStr := dashboardTestBase + `dashboard:
+  enabled: true
+  base_url: https://marv.example.com
+  session_secret: long-enough-session-secret
+  github:
+    client_id: client-1
+    client_secret: shhh
+  allowed_users:
+    - mwp
+`
+		cfg, err := Load([]byte(yamlStr), LoadOptions{})
+		if err != nil {
+			t.Fatalf("expected valid dashboard config, got: %v", err)
+		}
+		if cfg.Dashboard.SessionTTL.Duration != 12*time.Hour {
+			t.Fatalf("expected default session_ttl 12h, got %s", cfg.Dashboard.SessionTTL.Duration)
+		}
+	})
+
+	t.Run("enabled without allow-list fails closed", func(t *testing.T) {
+		yamlStr := dashboardTestBase + `dashboard:
+  enabled: true
+  session_secret: long-enough-session-secret
+  github:
+    client_id: client-1
+    client_secret: shhh
+`
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err == nil ||
+			!strings.Contains(err.Error(), "allowed_users or dashboard.allowed_orgs") {
+			t.Fatalf("expected allow-list requirement error, got: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"missing client_id", `allowed_users: [mwp]`, "client_id"},
+		{"missing client_secret", `github:
+    client_id: client-1
+  allowed_users: [mwp]`, "client_secret"},
+		{"short session secret", `github:
+    client_id: client-1
+    client_secret: shhh
+  allowed_users: [mwp]`, "session_secret"},
+		{"bad base_url", `base_url: not-a-url
+  session_secret: long-enough-session-secret
+  github:
+    client_id: c
+    client_secret: s
+  allowed_users: [mwp]`, "dashboard.base_url"},
+		{"empty allowed user", `session_secret: long-enough-session-secret
+  github:
+    client_id: c
+    client_secret: s
+  allowed_users: [" "]`, "allowed_users"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			yamlStr := dashboardTestBase + "dashboard:\n  enabled: true\n  " + tc.extra + "\n"
+			if _, err := Load([]byte(yamlStr), LoadOptions{}); err == nil ||
+				!strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	t.Run("disabled dashboard needs no credentials", func(t *testing.T) {
+		yamlStr := dashboardTestBase + `dashboard:
+  enabled: false
+`
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err != nil {
+			t.Fatalf("expected disabled dashboard to validate, got: %v", err)
+		}
+	})
 }
 
 func TestInvalidFixturesRejected(t *testing.T) {

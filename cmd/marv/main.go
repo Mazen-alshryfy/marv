@@ -17,6 +17,7 @@ import (
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/control"
+	"github.com/mwpastore/marv/internal/dashboard"
 	"github.com/mwpastore/marv/internal/proxy"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
@@ -86,6 +87,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	srv := proxy.New(rt, cat, tel)
 	srv.SetControlManager(mgr)
+
+	if cfg.Dashboard.Enabled {
+		dash, err := dashboard.New(cfg.Dashboard, cat, rt, tel, mgr, logger)
+		if err != nil {
+			return fmt.Errorf("initialize admin dashboard: %w", err)
+		}
+		srv.SetDashboard(dash)
+		logger.Info("admin dashboard enabled", "base_url", cfg.Dashboard.BaseURL, "session_ttl", cfg.Dashboard.SessionTTL.Duration.String())
+	}
 
 	// Perform initial discovery & health check sweep before serving readyz=200.
 	initCtx, cancelInit := context.WithTimeout(ctx, 10*time.Second)

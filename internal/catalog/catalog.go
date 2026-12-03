@@ -43,12 +43,12 @@ const (
 
 // ModelEntry represents the live discovered/configured state of a real or virtual model.
 type ModelEntry struct {
-	ID           string               `json:"id"`            // Canonical `<provider>/<model>`
-	Provider     string               `json:"provider"`      // Real or virtual provider ID
-	UpstreamID   string               `json:"upstream_id"`   // Raw upstream model ID (may differ when aliased)
+	ID           string               `json:"id"`          // Canonical `<provider>/<model>`
+	Provider     string               `json:"provider"`    // Real or virtual provider ID
+	UpstreamID   string               `json:"upstream_id"` // Raw upstream model ID (may differ when aliased)
 	Local        bool                 `json:"local"`
 	Virtual      bool                 `json:"virtual"`
-	Exposed      bool                 `json:"exposed"`       // Visible in downstream /v1/models
+	Exposed      bool                 `json:"exposed"` // Visible in downstream /v1/models
 	Status       HealthStatus         `json:"status"`
 	StatusReason string               `json:"status_reason,omitempty"`
 	Capabilities *config.Capabilities `json:"capabilities,omitempty"`
@@ -449,6 +449,57 @@ func (c *Catalog) applyPassiveOverlay(e *ModelEntry, now time.Time) {
 		e.Status = mh.status
 		e.StatusReason = mh.reason
 	}
+}
+
+// ListAll returns snapshot copies of EVERY catalog entry (exposed and not, e.g.
+// routing-referenced models that are not exposed downstream) sorted by ID,
+// with the same passive health overlays ListExposed applies.
+func (c *Catalog) ListAll() []*ModelEntry {
+	now := time.Now()
+	c.mu.RLock()
+	out := make([]*ModelEntry, 0, len(c.models))
+	for _, e := range c.models {
+		cp := *e
+		out = append(out, &cp)
+	}
+	c.mu.RUnlock()
+
+	for _, e := range out {
+		c.applyPassiveOverlay(e, now)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// ProviderHealth returns the provider-level health status, reason, and last
+// successful/attempted probe time, or ok=false when the provider is unknown.
+func (c *Catalog) ProviderHealth(providerID string) (HealthStatus, string, time.Time, bool) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return StatusUnknown, "", time.Time{}, false
+	}
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+	return pr.status, pr.statusReason, pr.lastChecked, true
+}
+
+// DiscoveredModelIDs returns the raw upstream model IDs currently listed on a
+// provider's /v1/models (sorted), or ok=false when the provider is unknown.
+// Model IDs are not secrets; the raw set is needed by read-only inspection
+// surfaces that must distinguish "discovered but not surfaced downstream" models.
+func (c *Catalog) DiscoveredModelIDs(providerID string) ([]string, bool) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return nil, false
+	}
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+	out := make([]string, 0, len(pr.discovered))
+	for uid := range pr.discovered {
+		out = append(out, uid)
+	}
+	sort.Strings(out)
+	return out, true
 }
 
 // ProviderSlots returns the latest slot utilization for a local provider, if known.
