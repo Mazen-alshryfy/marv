@@ -468,10 +468,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// Inject upstream key (or strip completely for keyless providers).
 			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
 			if upKey != "" {
-				// Authenticate in the style of the dialect being spoken on this request, which
-				// for a multi-dialect provider is not necessarily its primary dialect.
+				// Authenticate in the style of the dialect being spoken on this request. When a
+				// provider whose primary dialect is OpenAI also serves Anthropic natively, send the
+				// bearer token as well: such servers and gateways commonly document bearer auth for
+				// every route and do not all accept x-api-key.
 				if clientDialect == "anthropic" {
 					upReq.Header.Set("x-api-key", upKey)
+					if cand.ProviderCfg.Dialect != "anthropic" {
+						upReq.Header.Set("Authorization", "Bearer "+upKey)
+					}
 				} else {
 					upReq.Header.Set("Authorization", "Bearer "+upKey)
 				}

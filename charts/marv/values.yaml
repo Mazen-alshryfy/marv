@@ -32,6 +32,8 @@ config: |
     local-stub:
       type: llamacpp
       dialect: openai
+      # Uncomment if your llama-server build serves /v1/messages (January 2026 onwards):
+      # dialects: [openai, anthropic]
       local: true
       base_url: http://127.0.0.1:8081
       discover: false

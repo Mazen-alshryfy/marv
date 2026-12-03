@@ -19,6 +19,7 @@ providers:
   local-box:
     type: llamacpp
     dialect: openai
+    dialects: [openai, anthropic]
     local: true
     base_url: http://local-box.lan:8095
     discover: true

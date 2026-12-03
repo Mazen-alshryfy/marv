@@ -107,6 +107,7 @@ providers:
   "vllm[iapetus]":
     type: vllm
     dialect: openai
+    dialects: [openai, anthropic]
     local: true
     base_url: http://iapetus.lab.home.arpa:8000
     discover: true

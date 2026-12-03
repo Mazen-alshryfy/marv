@@ -1411,8 +1411,9 @@ providers:
 		t.Fatalf("expected 200 for native anthropic passthrough, got %d", code)
 	}
 	s := last()
-	if s.path != "main/v1/messages" || s.xAPIKey != "k" || s.authz != "" || s.version == "" {
-		t.Fatalf("expected anthropic wire format to main upstream, got %+v", s)
+	// Both auth styles are sent: openai-primary servers do not all accept x-api-key.
+	if s.path != "main/v1/messages" || s.xAPIKey != "k" || s.authz != "Bearer k" || s.version == "" {
+		t.Fatalf("expected anthropic wire format with both auth headers to main upstream, got %+v", s)
 	}
 	if want := strings.Replace(anthropicBody, `"both/m"`, `"m"`, 1); s.body != want {
 		t.Fatalf("body was not passed through losslessly:\n got %s\nwant %s", s.body, want)
