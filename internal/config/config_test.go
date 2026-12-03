@@ -23,6 +23,9 @@ func TestLoadRealWorldAndValidFixtures(t *testing.T) {
 			if cfg.Version != 1 {
 				t.Fatalf("expected version 1, got %d", cfg.Version)
 			}
+			if !cfg.HasPlaceholderEnv {
+				t.Fatalf("expected HasPlaceholderEnv=true when AllowMissingEnv substituted env vars")
+			}
 		})
 	}
 }
@@ -34,7 +37,6 @@ func TestRealWorldConfigDetails(t *testing.T) {
 		t.Fatalf("load real-world.yaml: %v", err)
 	}
 
-	// Verify YAML anchor splatting on virtual/coder.classifier.
 	coder := cfg.VirtualProviders["virtual"].Models["coder"]
 	if coder == nil || coder.Classifier == nil {
 		t.Fatalf("expected virtual/coder classifier")
@@ -46,7 +48,6 @@ func TestRealWorldConfigDetails(t *testing.T) {
 		t.Fatalf("unexpected classifier local_fallback: %q", coder.Classifier.LocalFallback)
 	}
 
-	// Verify openrouter/moonshotai/kimi-k3.1-pro is auto-enrolled in referenced real models.
 	refs := cfg.ReferencedRealModels()
 	foundKimi := false
 	for _, r := range refs {
@@ -59,7 +60,6 @@ func TestRealWorldConfigDetails(t *testing.T) {
 		t.Fatalf("expected openrouter/moonshotai/kimi-k3.1-pro in ReferencedRealModels(), got %v", refs)
 	}
 
-	// Verify keyless provider llamacpp[iapetus].
 	iapetus := cfg.Providers["llamacpp[iapetus]"]
 	if iapetus == nil || !iapetus.Local || len(iapetus.Keys) != 0 {
 		t.Fatalf("expected keyless local provider llamacpp[iapetus], got %+v", iapetus)
@@ -71,30 +71,13 @@ func TestInvalidFixturesRejected(t *testing.T) {
 		file    string
 		wantErr string
 	}{
-		{
-			file:    "invalid-cycle-direct.yaml",
-			wantErr: "routing cycle detected",
-		},
-		{
-			file:    "invalid-weights-sum.yaml",
-			wantErr: "weights must sum to 100",
-		},
-		{
-			file:    "invalid-nonlocal-local-fallback.yaml",
-			wantErr: "local=false",
-		},
-		{
-			file:    "invalid-nesting-depth.yaml",
-			wantErr: "max_nesting_depth",
-		},
-		{
-			file:    "invalid-missing-catchall.yaml",
-			wantErr: "catch_all",
-		},
-		{
-			file:    "invalid-simple-as-target.yaml",
-			wantErr: "simple virtual model",
-		},
+		{file: "invalid-cycle-direct.yaml", wantErr: "routing cycle detected"},
+		{file: "invalid-weights-sum.yaml", wantErr: "weights must sum to 100"},
+		{file: "invalid-nonlocal-local-fallback.yaml", wantErr: "local=false"},
+		{file: "invalid-nesting-depth.yaml", wantErr: "max_nesting_depth"},
+		{file: "invalid-missing-catchall.yaml", wantErr: "catch_all"},
+		{file: "invalid-simple-as-target.yaml", wantErr: "simple virtual model"},
+		{file: "invalid-unknown-field.yaml", wantErr: "force_local_onyl"},
 	}
 
 	for _, tc := range cases {
@@ -111,46 +94,178 @@ func TestInvalidFixturesRejected(t *testing.T) {
 	}
 }
 
-func TestMissingEnvFailsStrictLoad(t *testing.T) {
-	path := filepath.Join("..", "..", "configs", "real-world.yaml")
-	_, err := LoadFile(path, LoadOptions{
+func TestMissingAndEmptyEnvRejected(t *testing.T) {
+	raw := `
+version: 1
+providers:
+  openai:
+    type: openai
+    dialect: openai
+    keys: ["${env.OPENAI_KEY}"]
+virtual_keys:
+  k1: { name: test, key: "${env.VK_KEY}" }
+`
+	// Missing env var fails.
+	_, err := Load([]byte(raw), LoadOptions{
 		LookupEnv: func(string) (string, bool) { return "", false },
 	})
-	if err == nil || !strings.Contains(err.Error(), "missing required environment variable") {
+	if err == nil || !strings.Contains(err.Error(), "missing or empty") {
 		t.Fatalf("expected missing env error, got: %v", err)
 	}
+
+	// Present-but-empty env var ALSO fails (cannot silently turn provider keyless or disable admin auth).
+	_, err = Load([]byte(raw), LoadOptions{
+		LookupEnv: func(k string) (string, bool) {
+			if k == "OPENAI_KEY" {
+				return "", true
+			}
+			return "vk-secret", true
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "OPENAI_KEY") {
+		t.Fatalf("expected empty env var error for OPENAI_KEY, got: %v", err)
+	}
+}
+
+func TestSecurityValidationGuards(t *testing.T) {
+	t.Run("no virtual_keys requires allow_anonymous", func(t *testing.T) {
+		raw := `
+version: 1
+providers:
+  local:
+    type: llamacpp
+    local: true
+    base_url: http://127.0.0.1:8081
+`
+		if _, err := Load([]byte(raw), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "allow_anonymous") {
+			t.Fatalf("expected allow_anonymous error, got: %v", err)
+		}
+		rawOptIn := raw + "server:\n  allow_anonymous: true\n"
+		if _, err := Load([]byte(rawOptIn), LoadOptions{}); err != nil {
+			t.Fatalf("expected allow_anonymous opt-in to validate, got: %v", err)
+		}
+	})
+
+	t.Run("non-loopback admin_listen requires admin_key", func(t *testing.T) {
+		raw := `
+version: 1
+server:
+  admin_listen: ":9090"
+  allow_anonymous: true
+providers:
+  local:
+    type: llamacpp
+    local: true
+    base_url: http://127.0.0.1:8081
+`
+		if _, err := Load([]byte(raw), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "admin_key") {
+			t.Fatalf("expected admin_key required for :9090, got: %v", err)
+		}
+		rawWithKey := strings.Replace(raw, `admin_listen: ":9090"`, "admin_listen: \":9090\"\n  admin_key: \"super-secret\"", 1)
+		if _, err := Load([]byte(rawWithKey), LoadOptions{}); err != nil {
+			t.Fatalf("expected :9090 with admin_key to validate, got: %v", err)
+		}
+	})
+
+	t.Run("custom provider requires base_url and normalizes trailing /v1", func(t *testing.T) {
+		rawNoURL := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  custom:
+    type: openai-compatible
+    dialect: openai
+`
+		if _, err := Load([]byte(rawNoURL), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "base_url is required") {
+			t.Fatalf("expected missing base_url error, got: %v", err)
+		}
+
+		rawWithV1 := rawNoURL + "    base_url: https://api.example.com/v1/\n"
+		cfg, err := Load([]byte(rawWithV1), LoadOptions{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := cfg.Providers["custom"].BaseURL; got != "https://api.example.com" {
+			t.Fatalf("expected normalized base_url https://api.example.com, got %q", got)
+		}
+	})
+
+	t.Run("scope empty list matches no keys and key named all is rejected", func(t *testing.T) {
+		raw := `
+version: 1
+providers:
+  local:
+    type: llamacpp
+    local: true
+    base_url: http://127.0.0.1:8081
+virtual_keys:
+  k1: { name: k1, key: s1 }
+routing:
+  rules:
+    - name: r-empty
+      scope: []
+      when: 'model == "x"'
+      target: local/m1
+    - name: r-omitted
+      when: 'model == "y"'
+      target: local/m1
+`
+		cfg, err := Load([]byte(raw), LoadOptions{})
+		if err != nil {
+			t.Fatalf("load scope test: %v", err)
+		}
+		if cfg.Routing.Rules[0].Scope.Matches("k1") {
+			t.Fatalf("expected explicit empty scope: [] to match no keys")
+		}
+		if !cfg.Routing.Rules[1].Scope.Matches("k1") {
+			t.Fatalf("expected omitted scope to default to matching all keys")
+		}
+
+		rawReserved := strings.Replace(raw, "k1: { name: k1, key: s1 }", "all: { name: all, key: s1 }", 1)
+		if _, err := Load([]byte(rawReserved), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("expected virtual key ID 'all' to be rejected, got: %v", err)
+		}
+	})
 }
 
 func TestParseModelRefAndModifiers(t *testing.T) {
 	ref, err := ParseModelRef("openrouter/qwen/qwen3.8-27b")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err != nil || ref.Provider != "openrouter" || ref.Model != "qwen/qwen3.8-27b" {
+		t.Fatalf("unexpected ref: %+v err=%v", ref, err)
 	}
-	if ref.Provider != "openrouter" || ref.Model != "qwen/qwen3.8-27b" {
-		t.Fatalf("unexpected ref: %+v", ref)
-	}
-
 	ref2, err := ParseModelRef("llamacpp[iapetus]/ternary-bonsai-2.5-27b")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ref2.Provider != "llamacpp[iapetus]" || ref2.Model != "ternary-bonsai-2.5-27b" {
-		t.Fatalf("unexpected ref2: %+v", ref2)
+	if err != nil || ref2.Provider != "llamacpp[iapetus]" || ref2.Model != "ternary-bonsai-2.5-27b" {
+		t.Fatalf("unexpected ref2: %+v err=%v", ref2, err)
 	}
 
-	base, localOnly, err := ParseRequestedModel("virtual/coder:local-only")
-	if err != nil || base != "virtual/coder" || !localOnly {
-		t.Fatalf("expected virtual/coder + localOnly=true, got %q %v %v", base, localOnly, err)
+	cases := []struct {
+		raw          string
+		wantBase     string
+		wantLocal    bool
+		wantHasColon bool
+		wantSuffix   string
+	}{
+		{"virtual/coder:local-only", "virtual/coder", true, false, ""},
+		{"ollama/llama3.1:8b-instruct", "ollama/llama3.1:8b-instruct", false, true, ":8b-instruct"},
+		{"ollama/llama3.1:8b:local-only", "ollama/llama3.1:8b", true, true, ":8b"},
+		{"virtual/coder:local-onyl", "virtual/coder:local-onyl", false, true, ":local-onyl"},
+		{"virtual/coder:lcoal-only", "virtual/coder:lcoal-only", false, true, ":lcoal-only"},
+		{"virtual/coder:local-only:", "virtual/coder:local-only:", false, true, ":"},
+		{"prov/model:local", "prov/model:local", false, true, ":local"},
+		{"plain-model", "plain-model", false, false, ""},
 	}
-
-	// Real model tags with colons must remain intact.
-	base, localOnly, err = ParseRequestedModel("ollama/llama3.1:8b-instruct")
-	if err != nil || base != "ollama/llama3.1:8b-instruct" || localOnly {
-		t.Fatalf("expected tag preserved, got %q %v %v", base, localOnly, err)
-	}
-
-	// Privacy modifier typos must fail closed loudly!
-	if _, _, err := ParseRequestedModel("anthropic/claude-opus-5-5:local_only"); err == nil {
-		t.Fatalf("expected error for typoed modifier :local_only")
+	for _, tc := range cases {
+		base, localOnly, err := ParseRequestedModel(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseRequestedModel(%q) unexpected error: %v", tc.raw, err)
+		}
+		if base != tc.wantBase || localOnly != tc.wantLocal {
+			t.Fatalf("ParseRequestedModel(%q) = (%q, %v), want (%q, %v)", tc.raw, base, localOnly, tc.wantBase, tc.wantLocal)
+		}
+		suffix, hasColon := HasTrailingColonSuffix(base)
+		if hasColon != tc.wantHasColon || suffix != tc.wantSuffix {
+			t.Fatalf("HasTrailingColonSuffix(%q) = (%q, %v), want (%q, %v)", base, suffix, hasColon, tc.wantSuffix, tc.wantHasColon)
+		}
 	}
 }

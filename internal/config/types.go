@@ -12,22 +12,24 @@ import (
 
 // Config is the root marv configuration loaded from YAML at startup.
 type Config struct {
-	Version          int                        `yaml:"version"`
-	Server           ServerConfig               `yaml:"server"`
-	Telemetry        TelemetryConfig            `yaml:"telemetry"`
-	ControlPlane     ControlPlaneConfig         `yaml:"control_plane"`
-	Sessions         SessionsConfig             `yaml:"sessions"`
-	CircuitBreakers  CircuitBreakersConfig      `yaml:"circuit_breakers"`
-	Providers        map[string]*ProviderConfig `yaml:"providers"`
-	VirtualKeys      map[string]*VirtualKey     `yaml:"virtual_keys"`
-	Routing          RoutingConfig              `yaml:"routing"`
-	VirtualProviders map[string]*VirtualProvider `yaml:"virtual_providers"`
+	Version           int                        `yaml:"version"`
+	Server            ServerConfig               `yaml:"server"`
+	Telemetry         TelemetryConfig            `yaml:"telemetry"`
+	ControlPlane      ControlPlaneConfig         `yaml:"control_plane"`
+	Sessions          SessionsConfig             `yaml:"sessions"`
+	CircuitBreakers   CircuitBreakersConfig      `yaml:"circuit_breakers"`
+	Providers         map[string]*ProviderConfig `yaml:"providers"`
+	VirtualKeys       map[string]*VirtualKey     `yaml:"virtual_keys"`
+	Routing           RoutingConfig              `yaml:"routing"`
+	VirtualProviders  map[string]*VirtualProvider `yaml:"virtual_providers"`
+	HasPlaceholderEnv bool                       `yaml:"-"`
 }
 
 type ServerConfig struct {
 	Listen            string        `yaml:"listen"`
 	AdminListen       string        `yaml:"admin_listen"`
 	AdminKey          string        `yaml:"admin_key"`
+	AllowAnonymous    bool          `yaml:"allow_anonymous"`
 	MaxNestingDepth   int           `yaml:"max_nesting_depth"`
 	ResponseModelMode string        `yaml:"response_model_mode"` // "requested" (default) | "upstream"
 	Timeouts          TimeoutConfig `yaml:"timeouts"`
@@ -36,6 +38,7 @@ type ServerConfig struct {
 type TimeoutConfig struct {
 	Dial        Duration `yaml:"dial"`
 	TTFT        Duration `yaml:"ttft"`
+	NonStream   Duration `yaml:"non_stream"`
 	StreamIdle  Duration `yaml:"stream_idle"`
 	Classifier  Duration `yaml:"classifier"`
 	HealthCheck Duration `yaml:"health_check"`
@@ -197,12 +200,16 @@ type RoutingRule struct {
 }
 
 // Scope represents either "all" or a specific list of virtual key IDs.
+// An omitted scope defaults to All=true; an explicit empty sequence `scope: []`
+// matches no keys.
 type Scope struct {
-	All  bool
-	Keys []string
+	All      bool
+	Keys     []string
+	explicit bool
 }
 
 func (s *Scope) UnmarshalYAML(value *yaml.Node) error {
+	s.explicit = true
 	switch value.Kind {
 	case yaml.ScalarNode:
 		if value.Value == "" || strings.EqualFold(value.Value, "all") {
@@ -227,7 +234,7 @@ func (s *Scope) UnmarshalYAML(value *yaml.Node) error {
 }
 
 func (s Scope) Matches(virtualKeyID string) bool {
-	if s.All || len(s.Keys) == 0 {
+	if s.All {
 		return true
 	}
 	for _, k := range s.Keys {
@@ -319,19 +326,14 @@ func ParseModelRef(raw string) (ModelRef, error) {
 
 var ErrUnknownModifier = errors.New("unknown privacy/routing modifier")
 
-// Known typo variants of :local-only that must be rejected loudly rather than
-// falling through to a non-local passthrough glob.
-var suspiciousModifierSuffixes = []string{
-	":local_only",
-	":localonly",
-	":local-only ",
-	":local",
-	":private",
-	":offline",
-}
-
-// ParseRequestedModel extracts right-hand routing modifiers (currently `:local-only`)
-// from a client-requested model string while preserving real model tags like `llama3:8b`.
+// ParseRequestedModel extracts right-hand routing modifiers from the explicit
+// modifier allowlist (currently `:local-only`) while preserving real model tags
+// like `ollama/llama3:8b` or `prov/model:local`.
+//
+// Callers MUST pair this with HasTrailingColonSuffix against the known model
+// catalog/virtual registry so that any unrecognized `:suffix` on an unknown model
+// (e.g. `virtual/coder:local-onyl` or `virtual/coder:local-only:`) fails closed
+// with ErrUnknownModifier rather than falling through to routing.catch_all.
 func ParseRequestedModel(raw string) (base string, localOnly bool, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -344,13 +346,22 @@ func ParseRequestedModel(raw string) (base string, localOnly bool, err error) {
 		}
 		return base, true, nil
 	}
-	lower := strings.ToLower(trimmed)
-	for _, bad := range suspiciousModifierSuffixes {
-		if strings.HasSuffix(lower, strings.TrimSpace(bad)) {
-			return "", false, fmt.Errorf("%w in %q (did you mean ':local-only'?)", ErrUnknownModifier, raw)
-		}
-	}
 	return trimmed, false, nil
+}
+
+// HasTrailingColonSuffix reports whether modelName contains a ':' in its model
+// segment (after the first '/', or anywhere if there is no '/'). Used to fail
+// closed on typo'd modifiers when the full string is not a known model.
+func HasTrailingColonSuffix(modelName string) (suffix string, ok bool) {
+	segment := modelName
+	if idx := strings.IndexByte(modelName, '/'); idx >= 0 {
+		segment = modelName[idx+1:]
+	}
+	colonIdx := strings.LastIndexByte(segment, ':')
+	if colonIdx < 0 {
+		return "", false
+	}
+	return segment[colonIdx:], true
 }
 
 // ReferencedRealModels returns all real `<provider>/<model>` targets referenced

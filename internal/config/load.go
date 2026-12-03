@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -39,14 +42,28 @@ func Load(data []byte, opts LoadOptions) (*Config, error) {
 		return nil, fmt.Errorf("parse yaml: %w", err)
 	}
 
-	if err := expandEnvNodes(&doc, lookup, opts.AllowMissingEnv); err != nil {
+	usedPlaceholder := false
+	if err := expandEnvNodes(&doc, lookup, opts.AllowMissingEnv, &usedPlaceholder); err != nil {
 		return nil, err
 	}
 
 	var cfg Config
-	if err := doc.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("decode config: %w", err)
+	if doc.Kind != 0 {
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		if err := enc.Encode(&doc); err != nil {
+			return nil, fmt.Errorf("re-encode expanded yaml: %w", err)
+		}
+		if err := enc.Close(); err != nil {
+			return nil, fmt.Errorf("close yaml encoder: %w", err)
+		}
+		dec := yaml.NewDecoder(&buf)
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("decode config: %w", err)
+		}
 	}
+	cfg.HasPlaceholderEnv = usedPlaceholder
 
 	applyDefaults(&cfg)
 
@@ -57,7 +74,7 @@ func Load(data []byte, opts LoadOptions) (*Config, error) {
 	return &cfg, nil
 }
 
-func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMissing bool) error {
+func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMissing bool, usedPlaceholder *bool) error {
 	if node == nil {
 		return nil
 	}
@@ -67,8 +84,9 @@ func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMi
 			sub := envVarPattern.FindStringSubmatch(match)
 			name := sub[1]
 			val, ok := lookup(name)
-			if !ok {
+			if !ok || val == "" {
 				if allowMissing {
+					*usedPlaceholder = true
 					return "placeholder-" + name
 				}
 				missing = append(missing, name)
@@ -77,12 +95,12 @@ func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMi
 			return val
 		})
 		if len(missing) > 0 {
-			return fmt.Errorf("line %d: missing required environment variable(s): %s", node.Line, strings.Join(missing, ", "))
+			return fmt.Errorf("line %d: missing or empty required environment variable(s): %s", node.Line, strings.Join(missing, ", "))
 		}
 		node.Value = expanded
 	}
 	for _, child := range node.Content {
-		if err := expandEnvNodes(child, lookup, allowMissing); err != nil {
+		if err := expandEnvNodes(child, lookup, allowMissing, usedPlaceholder); err != nil {
 			return err
 		}
 	}
@@ -107,6 +125,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Server.Timeouts.TTFT.Duration == 0 {
 		cfg.Server.Timeouts.TTFT.Duration = 30 * time.Second
+	}
+	if cfg.Server.Timeouts.NonStream.Duration == 0 {
+		cfg.Server.Timeouts.NonStream.Duration = 10 * time.Minute
 	}
 	if cfg.Server.Timeouts.StreamIdle.Duration == 0 {
 		cfg.Server.Timeouts.StreamIdle.Duration = 60 * time.Second
@@ -162,9 +183,52 @@ func applyDefaults(cfg *Config) {
 				p.BaseURL = "https://openrouter.ai/api"
 			}
 		}
-		p.BaseURL = strings.TrimRight(p.BaseURL, "/")
+		p.BaseURL = NormalizeBaseURL(p.BaseURL)
 		if p.DiscoverInterval.Duration == 0 {
 			p.DiscoverInterval.Duration = 30 * time.Second
 		}
 	}
+
+	for i := range cfg.Routing.Rules {
+		if !cfg.Routing.Rules[i].Scope.explicit && len(cfg.Routing.Rules[i].Scope.Keys) == 0 {
+			cfg.Routing.Rules[i].Scope.All = true
+		}
+	}
+}
+
+// NormalizeBaseURL trims trailing slashes and a single trailing "/v1" segment so
+// both "https://api.openai.com" and "https://api.openai.com/v1" (or
+// "https://openrouter.ai/api/v1") append "/v1/..." without producing "/v1/v1/...".
+func NormalizeBaseURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if strings.HasSuffix(u, "/v1") {
+		u = strings.TrimSuffix(u, "/v1")
+		u = strings.TrimRight(u, "/")
+	}
+	return u
+}
+
+// UnimplementedWarnings reports configured sections that are parsed by the v1
+// schema but not yet active in this build, so operators are warned at startup.
+func (c *Config) UnimplementedWarnings() []string {
+	var warnings []string
+	if c.Sessions.Enabled {
+		warnings = append(warnings, "sessions.enabled is configured but sticky sessions are not yet active in this build")
+	}
+	cb := c.CircuitBreakers.Default
+	if cb.TTFTThreshold.Duration > 0 || cb.SlotUtilizationOpen > 0 || cb.SlotUtilizationClose > 0 || cb.ConsecutiveErrors > 0 || cb.Cooldown.Duration > 0 || len(c.CircuitBreakers.Pools) > 0 {
+		warnings = append(warnings, "circuit_breakers is configured but circuit breakers are not yet active in this build")
+	}
+	if c.ControlPlane.RestEnabled || c.ControlPlane.MCPEnabled {
+		warnings = append(warnings, "control_plane is configured but dynamic REST/MCP mutations are not yet active in this build")
+	}
+	if c.Telemetry.OTLP.Enabled {
+		warnings = append(warnings, "telemetry.otlp.enabled is configured but OTLP export is not yet implemented")
+	}
+	for id, p := range c.Providers {
+		if p != nil && p.GPUPool != "" {
+			warnings = append(warnings, fmt.Sprintf("providers.%s.gpu_pool is configured but GPU pool circuit breakers are not yet active in this build", id))
+		}
+	}
+	return warnings
 }

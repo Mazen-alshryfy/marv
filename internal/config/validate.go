@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 
 	"cel.dev/cel-go/cel"
@@ -28,6 +30,12 @@ func Validate(cfg *Config) error {
 	if cfg.Server.ResponseModelMode != "requested" && cfg.Server.ResponseModelMode != "upstream" {
 		errs = append(errs, fmt.Errorf("server.response_model_mode must be 'requested' or 'upstream', got %q", cfg.Server.ResponseModelMode))
 	}
+	if cfg.Server.AdminListen != "" && !IsLoopbackListenAddr(cfg.Server.AdminListen) && strings.TrimSpace(cfg.Server.AdminKey) == "" {
+		errs = append(errs, fmt.Errorf("server.admin_key is required when server.admin_listen (%q) is not bound to loopback", cfg.Server.AdminListen))
+	}
+	if len(cfg.VirtualKeys) == 0 && !cfg.Server.AllowAnonymous {
+		errs = append(errs, fmt.Errorf("no virtual_keys configured; define at least one virtual_key or set server.allow_anonymous: true to explicitly allow unauthenticated access"))
+	}
 
 	// Validate providers.
 	if len(cfg.Providers) == 0 {
@@ -43,6 +51,16 @@ func Validate(cfg *Config) error {
 		}
 		if p.Dialect != "openai" && p.Dialect != "anthropic" {
 			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai' or 'anthropic')", id, p.Dialect))
+		}
+		if strings.TrimSpace(p.BaseURL) == "" {
+			errs = append(errs, fmt.Errorf("provider %q: base_url is required", id))
+		} else if parsed, err := url.Parse(p.BaseURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			errs = append(errs, fmt.Errorf("provider %q: invalid base_url %q (expected http:// or https:// URL)", id, p.BaseURL))
+		}
+		for i, k := range p.Keys {
+			if strings.TrimSpace(k) == "" {
+				errs = append(errs, fmt.Errorf("provider %q: keys[%d] must not be empty (omit 'keys' for keyless providers)", id, i))
+			}
 		}
 		for _, pat := range p.Passthrough {
 			if _, err := glob.Compile(pat); err != nil {
@@ -76,6 +94,9 @@ func Validate(cfg *Config) error {
 	// Validate virtual keys.
 	seenKeySecrets := make(map[string]string)
 	for id, vk := range cfg.VirtualKeys {
+		if strings.EqualFold(id, "all") {
+			errs = append(errs, fmt.Errorf("virtual_keys.%s: virtual key ID 'all' is reserved for routing rule scope", id))
+		}
 		if vk == nil || strings.TrimSpace(vk.Key) == "" {
 			errs = append(errs, fmt.Errorf("virtual_keys.%s: key must not be empty", id))
 			continue
@@ -251,6 +272,23 @@ func Validate(cfg *Config) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// IsLoopbackListenAddr reports whether a host:port listen address is strictly
+// bound to a loopback interface (localhost, 127.0.0.0/8, or ::1).
+func IsLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // NewRoutingCELEnv returns the standard CEL environment used by top-level routing rules.

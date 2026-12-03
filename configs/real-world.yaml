@@ -32,6 +32,7 @@ providers:
     type: openai-compatible
     dialect: openai
     local: false
+    base_url: https://api.typesafe.ai
     keys:
       - ${env.TYPESAFE_API_KEY}
     passthrough:

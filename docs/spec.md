@@ -70,7 +70,8 @@
 
 ### 2.4 Virtual Keys (Downstream Access)
 - Define named virtual keys for downstream consumers (accepting keys via either `Authorization: Bearer` or `x-api-key` depending on client SDK).
-- Support optional per-key policies (e.g., model allowlist, forced `local_only`, debug-logging opt-in).
+- Require at least one `virtual_keys` entry unless `server.allow_anonymous: true` is explicitly opted in (fail closed against accidental unauthenticated relays).
+- Support optional per-key policies (e.g., `allowed_models`, forced `local_only`, debug-logging opt-in). `allowed_models` is evaluated against the client's requested base model name (prior to CEL routing rule or `routing.catch_all` rewriting) and also filters `GET /v1/models` responses.
 
 ### 2.5 Top-Level Routing Rules & Catch-All
 - **CEL Routing Rules**: Ordered list of top-level routing rules (first match wins) evaluated via CEL (`github.com/google/cel-go`), scoped globally (`all`) or to a subset of virtual keys.
