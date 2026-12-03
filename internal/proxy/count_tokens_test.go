@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,7 +85,9 @@ type countHarness struct {
 	srv *Server
 }
 
-func newCountHarness(t *testing.T, rawYAML string, clf router.Classifier) *countHarness {
+// newCountHarness builds the data plane from rawYAML. opts adjust the Server before it
+// starts serving (so tests can swap in a logger without racing request handlers).
+func newCountHarness(t *testing.T, rawYAML string, clf router.Classifier, opts ...func(*Server)) *countHarness {
 	t.Helper()
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
 	if err != nil {
@@ -101,6 +104,9 @@ func newCountHarness(t *testing.T, rawYAML string, clf router.Classifier) *count
 	}
 	tel := telemetry.New(cfg.Telemetry, nil)
 	srv := New(rt, cat, tel)
+	for _, opt := range opts {
+		opt(srv)
+	}
 	hs := httptest.NewServer(srv.DataHandler())
 	t.Cleanup(hs.Close)
 	return &countHarness{url: hs.URL, rt: rt, tel: tel, srv: srv}
@@ -556,5 +562,145 @@ virtual_providers:
 	}
 	if clf.calls.Load() != 1 || h.rt.Sessions().Len() != 1 {
 		t.Fatalf("control: expected /v1/messages to classify once and pin, got calls=%d pins=%d", clf.calls.Load(), h.rt.Sessions().Len())
+	}
+}
+
+// captureHandler is a slog.Handler that keeps every record at or above Warn.
+type captureHandler struct {
+	mu   sync.Mutex
+	recs []capturedLog
+}
+
+type capturedLog struct {
+	msg   string
+	attrs map[string]string
+}
+
+func (c *captureHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelWarn }
+func (c *captureHandler) WithAttrs([]slog.Attr) slog.Handler           { return c }
+func (c *captureHandler) WithGroup(string) slog.Handler                { return c }
+func (c *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	rec := capturedLog{msg: r.Message, attrs: map[string]string{}}
+	r.Attrs(func(a slog.Attr) bool {
+		rec.attrs[a.Key] = a.Value.String()
+		return true
+	})
+	c.mu.Lock()
+	c.recs = append(c.recs, rec)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *captureHandler) withMessage(msg string) []capturedLog {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []capturedLog
+	for _, r := range c.recs {
+		if r.msg == msg {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestCountTokensWarnsOncePerProviderOnUpstreamCredentialFailure(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusNotFound)
+	up := newCountUpstream(t, []string{"m"}, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		http.Error(w, "bad key", int(status.Load()))
+	})
+	logs := &captureHandler{}
+
+	h := newCountHarness(t, `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  p1:
+    type: anthropic
+    dialect: anthropic
+    base_url: `+up.URL+`
+    keys: ["k-secret-one"]
+    passthrough: ["m"]
+  p2:
+    type: anthropic
+    dialect: anthropic
+    base_url: `+up.URL+`
+    keys: ["k-secret-two"]
+    passthrough: ["m"]
+  p3:
+    type: anthropic
+    dialect: anthropic
+    base_url: `+up.URL+`
+    keys: ["k-secret-three"]
+    passthrough: ["m"]
+`, nil, func(s *Server) { s.logger = slog.New(logs) })
+
+	want := expectedEstimate(t, countBody("p1/m"))
+	post := func(model string) {
+		t.Helper()
+		res := h.post(t, countTokensPath, "", countBody(model), nil)
+		if res.status != http.StatusOK || res.tokens != want || res.header.Get("X-Marv-Token-Count") != "estimated" {
+			t.Fatalf("%s: expected the estimate %d, got %d %q %s", model, want, res.status, res.header.Get("X-Marv-Token-Count"), res.body)
+		}
+	}
+
+	// A missing route is not a credential problem: no warning.
+	post("p1/m")
+	if n := len(logs.withMessage("count_tokens_upstream_auth_failed")); n != 0 {
+		t.Fatalf("a 404 must not raise the credential warning, got %d", n)
+	}
+
+	// Repeated 401/402/403 still estimate, and warn once per provider: a later failure
+	// with another credential status on an already-warned provider stays quiet.
+	status.Store(http.StatusUnauthorized)
+	for i := 0; i < 3; i++ {
+		post("p1/m")
+	}
+	status.Store(http.StatusPaymentRequired)
+	post("p2/m")
+	post("p2/m")
+	status.Store(http.StatusForbidden)
+	post("p3/m")
+	post("p1/m")
+
+	warns := logs.withMessage("count_tokens_upstream_auth_failed")
+	if len(warns) != 3 {
+		t.Fatalf("expected one warning per provider (3), got %d: %+v", len(warns), warns)
+	}
+	host := strings.TrimPrefix(up.URL, "http://")
+	got := map[string]string{}
+	for _, w := range warns {
+		got[w.attrs["provider"]] = w.attrs["status"]
+		if w.attrs["upstream_host"] != host {
+			t.Fatalf("warning should name the upstream host %q, got %+v", host, w.attrs)
+		}
+		for k, v := range w.attrs {
+			if strings.Contains(v, "k-secret") || strings.Contains(v, "How many tokens") {
+				t.Fatalf("warning must not carry the key or body, attr %s=%q", k, v)
+			}
+		}
+	}
+	if got["p1"] != "401" || got["p2"] != "402" || got["p3"] != "403" {
+		t.Fatalf("expected warnings for p1 (401), p2 (402) and p3 (403), got %v", got)
+	}
+	if n := h.counter(t, "marv_count_tokens_total", map[string]string{"source": "estimated", "reason": "upstream_401"}); n != 3 {
+		t.Fatalf("expected the upstream_401 metric label to count 3, got %v", n)
+	}
+}
+
+func TestCountTokensTimeoutIsCapped(t *testing.T) {
+	for _, tc := range []struct {
+		ttft, want time.Duration
+	}{
+		{0, 5 * time.Second},                             // unset
+		{-time.Second, 5 * time.Second},                  // nonsensical
+		{30 * time.Second, 5 * time.Second},              // the default ttft is capped
+		{5 * time.Second, 5 * time.Second},               // at the cap
+		{200 * time.Millisecond, 200 * time.Millisecond}, // a shorter ttft wins
+	} {
+		if got := countTokensTimeout(tc.ttft); got != tc.want {
+			t.Errorf("countTokensTimeout(%v) = %v, want %v", tc.ttft, got, tc.want)
+		}
 	}
 }

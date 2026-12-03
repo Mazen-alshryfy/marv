@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -20,9 +19,20 @@ const (
 	countTokensDialect = "anthropic"
 	// countTokensMaxResponseBytes caps a token-count answer, which is a few bytes of JSON.
 	countTokensMaxResponseBytes = 64 * 1024
-	// defaultCountTokensTimeout bounds the upstream call when server.timeouts.ttft is unset.
-	defaultCountTokensTimeout = 30 * time.Second
+	// maxCountTokensTimeout caps the upstream count attempt (and is the bound when
+	// server.timeouts.ttft is unset). Clients usually block on the count before sending
+	// the real request, and tokenising answers in well under a second, so a hung
+	// upstream should give way to marv's estimate quickly rather than after a full TTFT.
+	maxCountTokensTimeout = 5 * time.Second
 )
+
+// countTokensTimeout bounds the upstream count attempt: min(ttft, maxCountTokensTimeout).
+func countTokensTimeout(ttft time.Duration) time.Duration {
+	if ttft <= 0 || ttft > maxCountTokensTimeout {
+		return maxCountTokensTimeout
+	}
+	return ttft
+}
 
 // Token-count header values and metric labels.
 const (
@@ -38,7 +48,8 @@ const (
 // writes a sticky-session pin. The request goes to the first candidate that speaks
 // Anthropic natively and is not drained or circuit-broken. If there is none, or that
 // upstream cannot answer (404/405, auth, 429, 5xx, timeout, malformed body), marv
-// answers 200 with its own estimate. X-Marv-Token-Count says which.
+// answers 200 with its own estimate. X-Marv-Token-Count says which. Upstream
+// 401/402/403 also log one WARN per provider so a broken key is noticed.
 //
 // Count requests do not feed circuit breakers, passive health or key quarantine, do not
 // raise declared_dialect_unsupported (older servers legitimately lack this route), and
@@ -80,13 +91,13 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		if cand != nil {
 			attrs = append(attrs, "upstream_provider", cand.ProviderID, "upstream_model", cand.UpstreamModel)
 		}
-		slog.Debug("count_tokens", attrs...)
+		s.logger.Debug("count_tokens", attrs...)
 	}
 
 	if routeErr != nil {
 		if countTokensRelaysRoutingError(routeErr) {
 			logCount("rejected", "routing", nil)
-			setMarvErrorHeaders(w.Header(), reqID, dec)
+			setMarvRouteHeaders(w.Header(), reqID, dec)
 			writeJSONError(w, mapRoutingErrorStatus(routeErr), routeErr.Error())
 			return
 		}
@@ -100,7 +111,7 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	cand, guardErr := s.pickCountTokensCandidate(r.Context(), routeReq, dec)
 	if guardErr != nil {
 		logCount("rejected", "local_only_guard", nil)
-		setMarvErrorHeaders(w.Header(), reqID, dec)
+		setMarvRouteHeaders(w.Header(), reqID, dec)
 		writeJSONError(w, http.StatusForbidden, guardErr.Error())
 		return
 	}
@@ -117,11 +128,7 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	timeout := s.ttftTTL
-	if timeout <= 0 {
-		timeout = defaultCountTokensTimeout
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	ctx, cancel := context.WithTimeout(r.Context(), countTokensTimeout(s.ttftTTL))
 	defer cancel()
 
 	upstreamURL := cand.ProviderCfg.BaseURLFor(countTokensDialect) + countTokensPath
@@ -172,6 +179,9 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		// the caller sees the real problem rather than a count for an invalid request.
 		logCount(tokenCountUpstream, "client_error", cand)
 	default:
+		if isUpstreamCredentialStatus(status) {
+			s.noteCountTokensCredentialFailure(cand.ProviderID, status, upstreamHost(upstreamURL))
+		}
 		logCount(tokenCountEstimated, "upstream_"+strconv.Itoa(status), cand)
 		writeEstimatedCount(w, reqID, dec, estimate)
 		return
@@ -245,6 +255,26 @@ func countTokensRelaysUpstreamStatus(status int) bool {
 		status == http.StatusUnprocessableEntity
 }
 
+func isUpstreamCredentialStatus(status int) bool {
+	return isKeyAuthStatus(status) || status == http.StatusForbidden
+}
+
+// noteCountTokensCredentialFailure warns once per provider when the upstream rejects
+// marv's own credentials on a count request. The count still falls back to the estimate
+// and this route still feeds no passive health or key quarantine, so without the warning
+// a broken key would only show up as silently estimated counts. Never logs the key or body.
+func (s *Server) noteCountTokensCredentialFailure(providerID string, status int, host string) {
+	if _, seen := s.countAuthWarned.LoadOrStore(providerID, struct{}{}); seen {
+		return
+	}
+	s.logger.Warn("count_tokens_upstream_auth_failed",
+		"provider", providerID,
+		"status", status,
+		"upstream_host", host,
+		"hint", "the upstream rejected marv's key for this provider on /v1/messages/count_tokens; counts fall back to marv's estimate until the key is fixed (logged once per provider)",
+	)
+}
+
 func isTokenCountBody(b []byte) bool {
 	var v struct {
 		InputTokens *int `json:"input_tokens"`
@@ -256,7 +286,7 @@ func writeEstimatedCount(w http.ResponseWriter, reqID string, dec *router.Decisi
 	if n < 0 {
 		n = 0
 	}
-	setMarvErrorHeaders(w.Header(), reqID, dec)
+	setMarvRouteHeaders(w.Header(), reqID, dec)
 	w.Header().Set("X-Marv-Token-Count", tokenCountEstimated)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

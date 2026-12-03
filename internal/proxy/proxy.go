@@ -48,6 +48,9 @@ type Server struct {
 	telemetry       *telemetry.Collector
 	control         *control.Manager
 	dialectWarned   sync.Map // provider+dialect pairs already warned about
+	countAuthWarned sync.Map // providers already warned about for a count_tokens 401/402/403
+	// logger carries count_tokens logs; New sets slog.Default() and tests may replace it.
+	logger          *slog.Logger
 	streamClient    *http.Client
 	nonStreamClient *http.Client
 	ttftTTL         time.Duration
@@ -140,6 +143,7 @@ func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Ser
 		catalog:         cat,
 		estimator:       tokenest.New(),
 		telemetry:       tel,
+		logger:          slog.Default(),
 		streamClient:    &http.Client{Transport: streamTransport, CheckRedirect: noRedirect},
 		nonStreamClient: &http.Client{Transport: nonStreamTransport, CheckRedirect: noRedirect},
 		ttftTTL:         cfg.Server.Timeouts.TTFT.Duration,
@@ -292,7 +296,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		rec.Error = routeErr.Error()
 		rec.DurationMs = time.Since(start).Milliseconds()
 		s.telemetry.RecordDecision(rec)
-		setMarvErrorHeaders(w.Header(), reqID, dec)
+		setMarvRouteHeaders(w.Header(), reqID, dec)
 		writeJSONError(w, status, routeErr.Error())
 		return
 	}
@@ -663,7 +667,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	}
 
 	// All candidates exhausted.
-	setMarvErrorHeaders(w.Header(), reqID, dec)
+	setMarvRouteHeaders(w.Header(), reqID, dec)
 	if lastRespStatus > 0 {
 		// Upstream 401/402 credential/billing failures are marv's upstream problem, not the
 		// caller's virtual key — map to 502 with a generic message instead of replaying 401/402.
@@ -753,7 +757,10 @@ func setMarvHeaders(dst http.Header, reqID, canonicalModel string, dec *router.D
 	}
 }
 
-func setMarvErrorHeaders(dst http.Header, reqID string, dec *router.Decision) {
+// setMarvRouteHeaders sets the request ID and, when routing got that far, the route and
+// local-only headers, for responses no single upstream model answered (errors and
+// marv's own token estimates). It never sets X-Marv-Model.
+func setMarvRouteHeaders(dst http.Header, reqID string, dec *router.Decision) {
 	dst.Set("X-Marv-Request-ID", reqID)
 	if dec != nil {
 		if route := dec.FormatRouteHeader(); route != "" {
