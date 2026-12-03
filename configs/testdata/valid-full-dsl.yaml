@@ -11,7 +11,8 @@ server:
   response_model_mode: requested # requested | upstream
   timeouts:
     dial: 5s
-    ttft: 30s
+    ttft: 30s # streaming: deadline for the first upstream SSE event (pre-commit; can fall back)
+    ttft_per_1k_tokens: 500ms # extra first-event allowance per 1k estimated input tokens
     stream_idle: 60s
     classifier: 2s
     health_check: 3s

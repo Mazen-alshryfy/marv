@@ -1,0 +1,440 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Config is the root marv configuration loaded from YAML at startup.
+type Config struct {
+	Version           int                        `yaml:"version"`
+	Server            ServerConfig               `yaml:"server"`
+	Telemetry         TelemetryConfig            `yaml:"telemetry"`
+	ControlPlane      ControlPlaneConfig         `yaml:"control_plane"`
+	Sessions          SessionsConfig             `yaml:"sessions"`
+	CircuitBreakers   CircuitBreakersConfig      `yaml:"circuit_breakers"`
+	Providers         map[string]*ProviderConfig `yaml:"providers"`
+	VirtualKeys       map[string]*VirtualKey     `yaml:"virtual_keys"`
+	Routing           RoutingConfig              `yaml:"routing"`
+	VirtualProviders  map[string]*VirtualProvider `yaml:"virtual_providers"`
+	HasPlaceholderEnv bool                       `yaml:"-"`
+}
+
+type ServerConfig struct {
+	Listen            string        `yaml:"listen"`
+	AdminListen       string        `yaml:"admin_listen"`
+	AdminKey          string        `yaml:"admin_key"`
+	AllowAnonymous    bool          `yaml:"allow_anonymous"`
+	MaxNestingDepth   int           `yaml:"max_nesting_depth"`
+	ResponseModelMode string        `yaml:"response_model_mode"` // "requested" (default) | "upstream"
+	Timeouts          TimeoutConfig `yaml:"timeouts"`
+}
+
+type TimeoutConfig struct {
+	Dial Duration `yaml:"dial"`
+	TTFT Duration `yaml:"ttft"`
+	// TTFTPer1kTokens extends the streaming first-event deadline by this much per 1k
+	// estimated input tokens, so long-context prefills are not cut off by a flat ttft.
+	TTFTPer1kTokens Duration `yaml:"ttft_per_1k_tokens"`
+	NonStream       Duration `yaml:"non_stream"`
+	StreamIdle      Duration `yaml:"stream_idle"`
+	Classifier      Duration `yaml:"classifier"`
+	HealthCheck     Duration `yaml:"health_check"`
+}
+
+type TelemetryConfig struct {
+	LogLevel              string           `yaml:"log_level"`
+	RingBufferMaxBytes    int64            `yaml:"ring_buffer_max_bytes"`
+	DebugBodyMaxBytes     int              `yaml:"debug_body_max_bytes"`
+	RedactLocalOnlyBodies *bool            `yaml:"redact_local_only_bodies"`
+	Prometheus            PrometheusConfig `yaml:"prometheus"`
+	OTLP                  OTLPConfig       `yaml:"otlp"`
+}
+
+func (t TelemetryConfig) ShouldRedactLocalOnlyBodies() bool {
+	if t.RedactLocalOnlyBodies == nil {
+		return true
+	}
+	return *t.RedactLocalOnlyBodies
+}
+
+type PrometheusConfig struct {
+	Enabled *bool  `yaml:"enabled"`
+	Path    string `yaml:"path"`
+}
+
+func (p PrometheusConfig) IsEnabled() bool {
+	if p.Enabled == nil {
+		return true
+	}
+	return *p.Enabled
+}
+
+type OTLPConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	Endpoint string `yaml:"endpoint"`
+}
+
+type ControlPlaneConfig struct {
+	RestEnabled        *bool    `yaml:"rest_enabled"`
+	MCPEnabled         *bool    `yaml:"mcp_enabled"`
+	DefaultOverrideTTL Duration `yaml:"default_override_ttl"`
+}
+
+// IsRestEnabled reports whether the REST control-plane endpoints are explicitly enabled.
+// Control-plane mutation endpoints are opt-in (default false) so operators do not
+// unintentionally expose live routing mutations without configuring server.admin_key.
+func (c ControlPlaneConfig) IsRestEnabled() bool {
+	return c.RestEnabled != nil && *c.RestEnabled
+}
+
+// IsMCPEnabled reports whether the MCP control-plane endpoint is explicitly enabled.
+func (c ControlPlaneConfig) IsMCPEnabled() bool {
+	return c.MCPEnabled != nil && *c.MCPEnabled
+}
+
+// IsAnyEnabled reports whether either REST or MCP control-plane endpoints are enabled.
+func (c ControlPlaneConfig) IsAnyEnabled() bool {
+	return c.IsRestEnabled() || c.IsMCPEnabled()
+}
+
+type SessionsConfig struct {
+	Enabled          bool     `yaml:"enabled"`
+	TTL              Duration `yaml:"ttl"`
+	MaxEntries       int      `yaml:"max_entries"`
+	EscalationPolicy string   `yaml:"escalation_policy"` // "high_water_mark" | "reclassify_on_trigger"
+}
+
+type CircuitBreakersConfig struct {
+	Default CircuitBreakerPolicy            `yaml:"default"`
+	Pools   map[string]CircuitBreakerPolicy `yaml:"pools"`
+}
+
+type CircuitBreakerPolicy struct {
+	TTFTThreshold        Duration `yaml:"ttft_threshold"`
+	TTFTPer1kTokens      Duration `yaml:"ttft_per_1k_tokens"`
+	SlotUtilizationOpen  float64  `yaml:"slot_utilization_open"`
+	SlotUtilizationClose float64  `yaml:"slot_utilization_close"`
+	ConsecutiveErrors    int      `yaml:"consecutive_errors"`
+	Cooldown             Duration `yaml:"cooldown"`
+}
+
+type ProviderConfig struct {
+	Type                string                       `yaml:"type"`
+	Dialect             string                       `yaml:"dialect"` // "openai" | "anthropic"
+	Local               bool                         `yaml:"local"`
+	BaseURL             string                       `yaml:"base_url"`
+	Keys                []string                     `yaml:"keys"`
+	Discover            bool                         `yaml:"discover"`
+	DiscoverInterval    Duration                     `yaml:"discover_interval"`
+	GPUPool             string                       `yaml:"gpu_pool"`
+	Passthrough         []string                     `yaml:"passthrough"`
+	Aliases             []AliasRule                  `yaml:"aliases"`
+	DefaultCapabilities *Capabilities                `yaml:"default_capabilities"`
+	Models              map[string]*ModelOverrideCfg `yaml:"models"`
+}
+
+type AliasRule struct {
+	Match string `yaml:"match"`
+	As    string `yaml:"as"`
+}
+
+type ModelOverrideCfg struct {
+	Capabilities *Capabilities `yaml:"capabilities"`
+}
+
+// Capabilities uses pointer fields so unknown (nil) is distinct from false/0,
+// enabling fail-open capability checks per spec v0.3.
+type Capabilities struct {
+	Vision            *bool `yaml:"vision,omitempty" json:"vision,omitempty"`
+	Tools             *bool `yaml:"tools,omitempty" json:"tools,omitempty"`
+	StructuredOutputs *bool `yaml:"structured_outputs,omitempty" json:"structured_outputs,omitempty"`
+	Reasoning         *bool `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
+	ContextWindow     *int  `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+	MaxInputTokens    *int  `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
+	MaxOutputTokens   *int  `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+}
+
+// Merge returns a new Capabilities where non-nil fields in override take precedence over base.
+func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
+	out := &Capabilities{}
+	if c != nil {
+		*out = *c
+	}
+	if override == nil {
+		return out
+	}
+	if override.Vision != nil {
+		v := *override.Vision
+		out.Vision = &v
+	}
+	if override.Tools != nil {
+		v := *override.Tools
+		out.Tools = &v
+	}
+	if override.StructuredOutputs != nil {
+		v := *override.StructuredOutputs
+		out.StructuredOutputs = &v
+	}
+	if override.Reasoning != nil {
+		v := *override.Reasoning
+		out.Reasoning = &v
+	}
+	if override.ContextWindow != nil {
+		v := *override.ContextWindow
+		out.ContextWindow = &v
+	}
+	if override.MaxInputTokens != nil {
+		v := *override.MaxInputTokens
+		out.MaxInputTokens = &v
+	}
+	if override.MaxOutputTokens != nil {
+		v := *override.MaxOutputTokens
+		out.MaxOutputTokens = &v
+	}
+	return out
+}
+
+type VirtualKey struct {
+	Name           string   `yaml:"name"`
+	Key            string   `yaml:"key"`
+	AllowedModels  []string `yaml:"allowed_models"`
+	ForceLocalOnly bool     `yaml:"force_local_only"`
+	DebugLogging   bool     `yaml:"debug_logging"`
+}
+
+type RoutingConfig struct {
+	Rules    []RoutingRule `yaml:"rules"`
+	CatchAll string        `yaml:"catch_all"`
+}
+
+type RoutingRule struct {
+	Name   string `yaml:"name"`
+	Scope  Scope  `yaml:"scope"`
+	When   string `yaml:"when"`
+	Target string `yaml:"target"`
+}
+
+// Scope represents either "all" or a specific list of virtual key IDs.
+// An omitted scope defaults to All=true; an explicit empty sequence `scope: []`
+// matches no keys.
+type Scope struct {
+	All      bool
+	Keys     []string
+	explicit bool
+}
+
+func (s *Scope) UnmarshalYAML(value *yaml.Node) error {
+	s.explicit = true
+	switch value.Kind {
+	case yaml.ScalarNode:
+		if value.Value == "" || strings.EqualFold(value.Value, "all") {
+			s.All = true
+			s.Keys = nil
+			return nil
+		}
+		s.All = false
+		s.Keys = []string{value.Value}
+		return nil
+	case yaml.SequenceNode:
+		var keys []string
+		if err := value.Decode(&keys); err != nil {
+			return err
+		}
+		s.All = false
+		s.Keys = keys
+		return nil
+	default:
+		return fmt.Errorf("scope must be 'all' or a list of virtual key names")
+	}
+}
+
+func (s Scope) Matches(virtualKeyID string) bool {
+	if s.All {
+		return true
+	}
+	for _, k := range s.Keys {
+		if k == virtualKeyID {
+			return true
+		}
+	}
+	return false
+}
+
+type VirtualProvider struct {
+	Models map[string]*VirtualModel `yaml:"models"`
+}
+
+type VirtualModel struct {
+	Type              string        `yaml:"type"` // "simple" | "complex"
+	ResponseModelMode string        `yaml:"response_model_mode"`
+	Route             *RouteSpec    `yaml:"route"`
+	Classifier        *RouteSpec    `yaml:"classifier"`
+	CatchAll          *RouteSpec    `yaml:"catch_all"`
+	Classes           []ClassConfig `yaml:"classes"`
+}
+
+type RouteSpec struct {
+	Target        string           `yaml:"target"`
+	Fallbacks     []FallbackTarget `yaml:"fallbacks"`
+	LocalFallback string           `yaml:"local_fallback"`
+}
+
+type FallbackTarget struct {
+	Target string `yaml:"target"`
+	Weight int    `yaml:"weight"`
+}
+
+type ClassConfig struct {
+	Name     string     `yaml:"name"`
+	Signals  []string   `yaml:"signals"`
+	Examples []string   `yaml:"examples"`
+	Route    *RouteSpec `yaml:"route"`
+}
+
+// Duration wraps time.Duration for clean YAML decoding (e.g. "30s", "5m").
+type Duration struct {
+	time.Duration
+}
+
+func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.ScalarNode {
+		return fmt.Errorf("duration must be a string (e.g. '30s')")
+	}
+	if value.Value == "" {
+		d.Duration = 0
+		return nil
+	}
+	parsed, err := time.ParseDuration(value.Value)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", value.Value, err)
+	}
+	d.Duration = parsed
+	return nil
+}
+
+// ModelRef represents a canonical <provider>/<model> reference.
+type ModelRef struct {
+	Provider string
+	Model    string
+}
+
+func (r ModelRef) String() string {
+	return r.Provider + "/" + r.Model
+}
+
+var providerIDPattern = regexp.MustCompile(`^[a-zA-Z0-9._\[\]-]+$`)
+
+// ParseModelRef splits a canonical `<provider>/<upstream_id>` string on the FIRST '/'.
+// Multi-slash upstream IDs (e.g. "openrouter/qwen/qwen3.8-27b") are preserved intact.
+func ParseModelRef(raw string) (ModelRef, error) {
+	idx := strings.IndexByte(raw, '/')
+	if idx <= 0 || idx == len(raw)-1 {
+		return ModelRef{}, fmt.Errorf("invalid model reference %q: expected <provider>/<model>", raw)
+	}
+	provider := raw[:idx]
+	model := raw[idx+1:]
+	if !providerIDPattern.MatchString(provider) {
+		return ModelRef{}, fmt.Errorf("invalid provider ID %q in %q", provider, raw)
+	}
+	return ModelRef{Provider: provider, Model: model}, nil
+}
+
+var ErrUnknownModifier = errors.New("unknown privacy/routing modifier")
+
+// ParseRequestedModel extracts right-hand routing modifiers from the explicit
+// modifier allowlist (currently `:local-only`) while preserving real model tags
+// like `ollama/llama3:8b` or `prov/model:local`.
+//
+// Callers MUST pair this with HasTrailingColonSuffix against the known model
+// catalog/virtual registry so that any unrecognized `:suffix` on an unknown model
+// (e.g. `virtual/coder:local-onyl` or `virtual/coder:local-only:`) fails closed
+// with ErrUnknownModifier rather than falling through to routing.catch_all.
+func ParseRequestedModel(raw string) (base string, localOnly bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false, fmt.Errorf("model name must not be empty")
+	}
+	if strings.HasSuffix(trimmed, ":local-only") {
+		base = strings.TrimSuffix(trimmed, ":local-only")
+		if base == "" {
+			return "", false, fmt.Errorf("model name missing before :local-only")
+		}
+		return base, true, nil
+	}
+	return trimmed, false, nil
+}
+
+// HasTrailingColonSuffix reports whether modelName contains a ':' in its model
+// segment (after the first '/', or anywhere if there is no '/'). Used to fail
+// closed on typo'd modifiers when the full string is not a known model.
+func HasTrailingColonSuffix(modelName string) (suffix string, ok bool) {
+	segment := modelName
+	if idx := strings.IndexByte(modelName, '/'); idx >= 0 {
+		segment = modelName[idx+1:]
+	}
+	colonIdx := strings.LastIndexByte(segment, ':')
+	if colonIdx < 0 {
+		return "", false
+	}
+	return segment[colonIdx:], true
+}
+
+// ReferencedRealModels returns all real `<provider>/<model>` targets referenced
+// anywhere in routing rules or virtual models so they can be auto-enrolled in health checks.
+func (c *Config) ReferencedRealModels() []ModelRef {
+	seen := make(map[string]struct{})
+	var out []ModelRef
+
+	add := func(raw string) {
+		if raw == "" {
+			return
+		}
+		ref, err := ParseModelRef(raw)
+		if err != nil {
+			return
+		}
+		if _, isReal := c.Providers[ref.Provider]; !isReal {
+			return
+		}
+		key := ref.String()
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			out = append(out, ref)
+		}
+	}
+
+	addRoute := func(r *RouteSpec) {
+		if r == nil {
+			return
+		}
+		add(r.Target)
+		add(r.LocalFallback)
+		for _, fb := range r.Fallbacks {
+			add(fb.Target)
+		}
+	}
+
+	for _, rule := range c.Routing.Rules {
+		add(rule.Target)
+	}
+	add(c.Routing.CatchAll)
+
+	for _, vp := range c.VirtualProviders {
+		for _, vm := range vp.Models {
+			addRoute(vm.Route)
+			addRoute(vm.Classifier)
+			addRoute(vm.CatchAll)
+			for _, cls := range vm.Classes {
+				addRoute(cls.Route)
+			}
+		}
+	}
+
+	return out
+}

@@ -1,0 +1,225 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+var envVarPattern = regexp.MustCompile(`\$\{env\.([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// LoadOptions customizes config loading (primarily for tests & dry-run linting).
+type LoadOptions struct {
+	LookupEnv       func(string) (string, bool)
+	AllowMissingEnv bool
+}
+
+// LoadFile reads, expands `${env.VAR}`, decodes, applies defaults, and validates a YAML config file.
+func LoadFile(path string, opts LoadOptions) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	return Load(data, opts)
+}
+
+// Load parses YAML bytes, expands `${env.VAR}` in scalar nodes, applies defaults, and validates.
+func Load(data []byte, opts LoadOptions) (*Config, error) {
+	lookup := opts.LookupEnv
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse yaml: %w", err)
+	}
+
+	usedPlaceholder := false
+	if err := expandEnvNodes(&doc, lookup, opts.AllowMissingEnv, &usedPlaceholder); err != nil {
+		return nil, err
+	}
+
+	var cfg Config
+	if doc.Kind != 0 {
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		if err := enc.Encode(&doc); err != nil {
+			return nil, fmt.Errorf("re-encode expanded yaml: %w", err)
+		}
+		if err := enc.Close(); err != nil {
+			return nil, fmt.Errorf("close yaml encoder: %w", err)
+		}
+		dec := yaml.NewDecoder(&buf)
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("decode config: %w", err)
+		}
+	}
+	cfg.HasPlaceholderEnv = usedPlaceholder
+
+	applyDefaults(&cfg)
+
+	if err := Validate(&cfg); err != nil {
+		return nil, err
+	}
+
+	return &cfg, nil
+}
+
+func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMissing bool, usedPlaceholder *bool) error {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.ScalarNode && strings.Contains(node.Value, "${env.") {
+		var missing []string
+		expanded := envVarPattern.ReplaceAllStringFunc(node.Value, func(match string) string {
+			sub := envVarPattern.FindStringSubmatch(match)
+			name := sub[1]
+			val, ok := lookup(name)
+			if !ok || val == "" {
+				if allowMissing {
+					*usedPlaceholder = true
+					return "placeholder-" + name
+				}
+				missing = append(missing, name)
+				return match
+			}
+			return val
+		})
+		if len(missing) > 0 {
+			return fmt.Errorf("line %d: missing or empty required environment variable(s): %s", node.Line, strings.Join(missing, ", "))
+		}
+		node.Value = expanded
+	}
+	for _, child := range node.Content {
+		if err := expandEnvNodes(child, lookup, allowMissing, usedPlaceholder); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyDefaults(cfg *Config) {
+	if cfg.Server.Listen == "" {
+		cfg.Server.Listen = ":8080"
+	}
+	if cfg.Server.AdminListen == "" {
+		cfg.Server.AdminListen = "127.0.0.1:9090"
+	}
+	if cfg.Server.MaxNestingDepth == 0 {
+		cfg.Server.MaxNestingDepth = 3
+	}
+	if cfg.Server.ResponseModelMode == "" {
+		cfg.Server.ResponseModelMode = "requested"
+	}
+	if cfg.Server.Timeouts.Dial.Duration == 0 {
+		cfg.Server.Timeouts.Dial.Duration = 5 * time.Second
+	}
+	if cfg.Server.Timeouts.TTFT.Duration == 0 {
+		cfg.Server.Timeouts.TTFT.Duration = 30 * time.Second
+	}
+	if cfg.Server.Timeouts.TTFTPer1kTokens.Duration == 0 {
+		cfg.Server.Timeouts.TTFTPer1kTokens.Duration = 500 * time.Millisecond
+	}
+	if cfg.Server.Timeouts.NonStream.Duration == 0 {
+		cfg.Server.Timeouts.NonStream.Duration = 10 * time.Minute
+	}
+	if cfg.Server.Timeouts.StreamIdle.Duration == 0 {
+		cfg.Server.Timeouts.StreamIdle.Duration = 60 * time.Second
+	}
+	if cfg.Server.Timeouts.Classifier.Duration == 0 {
+		cfg.Server.Timeouts.Classifier.Duration = 2 * time.Second
+	}
+	if cfg.Server.Timeouts.HealthCheck.Duration == 0 {
+		cfg.Server.Timeouts.HealthCheck.Duration = 3 * time.Second
+	}
+
+	if cfg.Telemetry.LogLevel == "" {
+		cfg.Telemetry.LogLevel = "info"
+	}
+	if cfg.Telemetry.RingBufferMaxBytes == 0 {
+		cfg.Telemetry.RingBufferMaxBytes = 64 * 1024 * 1024 // 64 MiB
+	}
+	if cfg.Telemetry.DebugBodyMaxBytes == 0 {
+		cfg.Telemetry.DebugBodyMaxBytes = 64 * 1024 // 64 KiB
+	}
+	if cfg.Telemetry.Prometheus.Path == "" {
+		cfg.Telemetry.Prometheus.Path = "/metrics"
+	}
+
+	if cfg.Sessions.TTL.Duration == 0 {
+		cfg.Sessions.TTL.Duration = 45 * time.Minute
+	}
+	if cfg.Sessions.MaxEntries == 0 {
+		cfg.Sessions.MaxEntries = 10000
+	}
+	if cfg.Sessions.EscalationPolicy == "" {
+		cfg.Sessions.EscalationPolicy = "high_water_mark"
+	}
+
+	for _, p := range cfg.Providers {
+		if p == nil {
+			continue
+		}
+		if p.Dialect == "" {
+			if p.Type == "anthropic" {
+				p.Dialect = "anthropic"
+			} else {
+				p.Dialect = "openai"
+			}
+		}
+		if p.BaseURL == "" {
+			switch p.Type {
+			case "anthropic":
+				p.BaseURL = "https://api.anthropic.com"
+			case "openai":
+				p.BaseURL = "https://api.openai.com"
+			case "openrouter":
+				p.BaseURL = "https://openrouter.ai/api"
+			}
+		}
+		p.BaseURL = NormalizeBaseURL(p.BaseURL)
+		if p.DiscoverInterval.Duration == 0 {
+			p.DiscoverInterval.Duration = 30 * time.Second
+		}
+	}
+
+	for i := range cfg.Routing.Rules {
+		if !cfg.Routing.Rules[i].Scope.explicit && len(cfg.Routing.Rules[i].Scope.Keys) == 0 {
+			cfg.Routing.Rules[i].Scope.All = true
+		}
+	}
+}
+
+// NormalizeBaseURL trims trailing slashes and a single trailing "/v1" segment so
+// both "https://api.openai.com" and "https://api.openai.com/v1" (or
+// "https://openrouter.ai/api/v1") append "/v1/..." without producing "/v1/v1/...".
+func NormalizeBaseURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if strings.HasSuffix(u, "/v1") {
+		u = strings.TrimSuffix(u, "/v1")
+		u = strings.TrimRight(u, "/")
+	}
+	return u
+}
+
+// UnimplementedWarnings reports configured sections that are parsed by the v1
+// schema but not yet active in this build, so operators are warned at startup.
+func (c *Config) UnimplementedWarnings() []string {
+	var warnings []string
+	if c.Telemetry.OTLP.Enabled {
+		warnings = append(warnings, "telemetry.otlp.enabled is configured but OTLP export is not yet implemented")
+	}
+	if c.Sessions.Enabled && c.Sessions.EscalationPolicy == "reclassify_on_trigger" {
+		warnings = append(warnings, "sessions.escalation_policy 'reclassify_on_trigger' is not yet implemented; behaving as standard reclassification without high-water-mark floor")
+	}
+	return warnings
+}

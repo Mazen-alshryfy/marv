@@ -32,7 +32,7 @@
   - **Capability-Aware Routing Guardrails**:
     - Never route a request with an image attachment to a model without vision support.
     - Never route a prompt whose `estimated_input_tokens + effective_max_output_tokens` exceeds a model's active context window (accounting for system prompts, tool schemas, image tile budgets, and a safety margin).
-    - Use a fast 2-tier estimator (O(1) heuristic when clearly inside/outside bounds + offline BPE `tiktoken-go` near boundaries).
+    - Use `github.com/infinigence/tokenestimate` (zero-allocation linear regression over character classes with sampling for huge prompts) plus multimodal image token budgets for fast, dependency-light token estimation.
 - **Non-Local Passthrough**:
   - Optionally pass through non-local provider models with glob/wildcard patterns so downstream consumers can query and invoke them directly under `<provider>/<upstream_id>`:
     ```yaml
@@ -65,12 +65,13 @@
 - Speak **OpenAI-compatible** (`/v1/chat/completions`, `/v1/models`, and evolving `/v1/responses`) and **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`) dialects both downstream and upstream.
 - **Lossless Same-Dialect Passthrough**: When downstream and upstream share a dialect, pass the payload through with minimal rewriting (`model` and auth headers only) so vendor/beta fields (`cache_control`, extended thinking signatures, `reasoning_effort`, custom sampling params) survive intact.
 - **Cross-Dialect Translation**: Invoke bidirectional OpenAI <-> Anthropic translation (request, non-streaming response, and streaming SSE state machine including tool calls, vision, and reasoning) only when crossing dialects.
-- **Pre-First-Byte Fallback Boundary**: Runtime retries/fallbacks (`429`, `5xx`, connect/TTFT timeout, context-overflow `400`) are permitted only **before** the first response byte/SSE chunk is flushed to the client.
+- **Pre-First-Byte Fallback Boundary**: Runtime retries/fallbacks (`429`, `5xx`, connect/TTFT timeout, context-overflow `400`) are permitted only **before** the first response byte/SSE chunk is flushed to the client. For streaming requests marv withholds its own status and headers until the first upstream SSE `data:` event, so the TTFT deadline (`server.timeouts.ttft` + `server.timeouts.ttft_per_1k_tokens` per 1k estimated input tokens) is a pre-commit failure that can fall back; exhausting all candidates on it returns `504`. Upstream SSE comment keepalives do not extend the deadline.
 - **Client Cancellation Propagation**: Immediately cancel upstream HTTP contexts when the downstream client disconnects so local `llama.cpp`/`vLLM` GPU slots are freed immediately.
 
 ### 2.4 Virtual Keys (Downstream Access)
 - Define named virtual keys for downstream consumers (accepting keys via either `Authorization: Bearer` or `x-api-key` depending on client SDK).
-- Support optional per-key policies (e.g., model allowlist, forced `local_only`, debug-logging opt-in).
+- Require at least one `virtual_keys` entry unless `server.allow_anonymous: true` is explicitly opted in (fail closed against accidental unauthenticated relays).
+- Support optional per-key policies (e.g., `allowed_models`, forced `local_only`, debug-logging opt-in). `allowed_models` is evaluated against the client's requested base model name (prior to CEL routing rule or `routing.catch_all` rewriting) and also filters `GET /v1/models` responses.
 
 ### 2.5 Top-Level Routing Rules & Catch-All
 - **CEL Routing Rules**: Ordered list of top-level routing rules (first match wins) evaluated via CEL (`github.com/google/cel-go`), scoped globally (`all`) or to a subset of virtual keys.
@@ -103,7 +104,7 @@
 - **Privacy as a core invariant**: Guarantee requests marked local-only never transmit data off-prem / outside the VPC (`local: true` providers only).
 - **Model-Name Modifier (`:local-only`)**:
   - Downstream callers can append `:local-only` to a model name (e.g., `virtual/coder:local-only`, `virtual/system-1:local-only`).
-  - Parsed strictly from the right against an explicit modifier allowlist (preventing collisions with model tags like `ollama/llama3:8b` and rejecting unrecognized modifier typos rather than letting passthrough globs match them).
+  - Parsed strictly from the right against an explicit modifier allowlist (preventing collisions with model tags like `ollama/llama3:8b` and rejecting unrecognized `:` modifier typos rather than letting passthrough globs or `routing.catch_all` match them). Note: in-band modifier typo detection keys on the `:` delimiter (colon-less slips like `virtual/coder-local-only` are indistinguishable from unknown model names and reach `routing.catch_all`); for sensitive workloads, issue dedicated virtual keys with `force_local_only: true`.
   - **Tree Pruning & `local_fallback` Activation**: Before normal routing runs, prune all non-local providers/models from the entire routing tree (primaries, fallbacks, catch-alls, classifiers, nested virtual models). Where a pruned route/classifier defines a `local_fallback` (which must itself be `local: true`), promote it.
   - **Fail-Closed Guarantee**: If no eligible local target or local classifier remains after pruning (and `local_fallback` substitution), fail closed with an explicit HTTP error (`403`/`503`).
   - **Defense-in-Depth**:
@@ -113,8 +114,8 @@
 
 ### 2.8 Sticky Sessions & Graceful Escalation
 - Sessions are **sticky** to the chosen target (preserving KV-cache locality and avoiding per-turn classification), while supporting **graceful escalation** as a session outgrows its initial model.
-- **Session Identification**: Deterministic hierarchy — explicit header / `prompt_cache_key` / metadata session ID -> fallback stable prefix hash, always scoped by `(virtual_key, requested_model, local_only)`.
-- **Escalation**: Hard triggers (context budget exceeded, new modality/vision, unhealthy/drained/circuit-broken pin) escalate immediately; optional monotonic/high-water-mark policy prevents ping-pong oscillation back down to smaller models.
+- **Session Identification**: Deterministic hierarchy — explicit `X-Marv-Session-ID` header -> `prompt_cache_key` -> `metadata.session_id` -> fallback multi-turn prefix hash (`>= 2` user turns, mixing system prompt + first user turn), always hashed to fixed size and scoped by `(virtual_key, requested_model, local_only)`. Note: clients that inject volatile content (e.g., timestamps or per-turn reminders) into the system prompt should pass an explicit `X-Marv-Session-ID` header for reliable pinning.
+- **Escalation**: Hard triggers (context budget exceeded, new modality/vision, unhealthy/drained/circuit-broken pin) escalate immediately; optional monotonic `high_water_mark` policy prevents ping-pong oscillation back down to smaller models. Note: `high_water_mark` treats complex virtual model `classes` declaration order in YAML as ascending capability/size tier order (order classes from smallest/cheapest to largest/most capable).
 
 ### 2.9 Circuit Breaking & Load-Aware Spillover
 - **"Sticky Until Saturated" spillover**: Track live saturation and latency signals:
