@@ -1,0 +1,54 @@
+# Mock Config 7: Nesting Depth Exceeded (INVALID — must be rejected)
+# max_nesting_depth: 2, but chain is depth 3: level-1 -> level-2 -> level-3 -> level-4
+
+version: 1
+
+server:
+  max_nesting_depth: 2
+
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://local.lan:8095
+
+virtual_keys:
+  k1:
+    name: Test
+    key: ${env.TEST_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      level-1:
+        type: complex
+        classifier: { target: local/clf }
+        catch_all: { target: local/base }
+        classes:
+          - { name: a, signals: ["s"], examples: ["e"], route: { target: virtual/level-2 } }
+          - { name: b, signals: ["s"], examples: ["e"], route: { target: local/base } }
+
+      level-2:
+        type: complex
+        classifier: { target: local/clf }
+        catch_all: { target: local/base }
+        classes:
+          - { name: a, signals: ["s"], examples: ["e"], route: { target: virtual/level-3 } }
+          - { name: b, signals: ["s"], examples: ["e"], route: { target: local/base } }
+
+      level-3:
+        type: complex
+        classifier: { target: local/clf }
+        catch_all: { target: local/base }
+        classes:
+          - { name: a, signals: ["s"], examples: ["e"], route: { target: virtual/level-4 } }
+          - { name: b, signals: ["s"], examples: ["e"], route: { target: local/base } }
+
+      level-4:
+        type: complex
+        classifier: { target: local/clf }
+        catch_all: { target: local/base }
+        classes:
+          - { name: a, signals: ["s"], examples: ["e"], route: { target: local/leaf-a } }
+          - { name: b, signals: ["s"], examples: ["e"], route: { target: local/leaf-b } }

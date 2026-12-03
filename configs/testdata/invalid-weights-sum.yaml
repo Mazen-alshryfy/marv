@@ -1,0 +1,28 @@
+# Mock Config 5: Fallback Weights Do Not Sum to 100 (INVALID — must be rejected)
+
+version: 1
+
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://local.lan:8095
+
+virtual_keys:
+  k1:
+    name: Test
+    key: ${env.TEST_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      bad-weights:
+        type: simple
+        route:
+          target: local/primary
+          fallbacks:
+            - target: local/fb-1
+              weight: 60
+            - target: local/fb-2
+              weight: 30 # 60 + 30 = 90 != 100

@@ -1,0 +1,30 @@
+# Mock Config 8: Complex Model Missing Catch-All & Too Few Classes (INVALID — must be rejected)
+
+version: 1
+
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://local.lan:8095
+
+virtual_keys:
+  k1:
+    name: Test
+    key: ${env.TEST_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      broken-complex:
+        type: complex
+        classifier:
+          target: local/clf
+        # Missing catch_all AND only 1 class (spec requires n > 1)
+        classes:
+          - name: only-one
+            signals: ["everything"]
+            examples: ["hello"]
+            route:
+              target: local/base

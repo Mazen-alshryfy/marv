@@ -1,0 +1,26 @@
+# Mock Config 6: Non-Local Provider Used as local_fallback (INVALID — must be rejected)
+
+version: 1
+
+providers:
+  cloud:
+    type: openai
+    dialect: openai
+    local: false
+    keys:
+      - ${env.OPENAI_API_KEY}
+
+virtual_keys:
+  k1:
+    name: Test
+    key: ${env.TEST_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      bad-local-fallback:
+        type: simple
+        route:
+          target: cloud/gpt-5
+          # Violation: cloud has local: false, so it cannot be a local_fallback
+          local_fallback: cloud/gpt-5-mini

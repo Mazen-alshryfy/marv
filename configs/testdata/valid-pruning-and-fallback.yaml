@@ -1,0 +1,101 @@
+# Mock Config 3: Pre-Classification Pruning & Catch-All Semantics (Valid)
+# Exercises:
+#   - 0 surviving classes -> skip classifier, route directly to catch_all (no capability check on catch_all)
+#   - 1 surviving class   -> 2-way classify (sole class vs bail_out -> catch_all)
+#   - Primary-only capability pruning + healthy-and-capable fallback liveness check
+
+version: 1
+
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://local.lan:8095
+    discover: true
+    models:
+      tiny-16k:
+        capabilities:
+          vision: false
+          tools: false
+          context_window: 16384
+          max_input_tokens: 14000
+          max_output_tokens: 2048
+      mid-64k-tools:
+        capabilities:
+          vision: false
+          tools: true
+          context_window: 65536
+          max_input_tokens: 60000
+          max_output_tokens: 4096
+      vision-32k:
+        capabilities:
+          vision: true
+          tools: true
+          context_window: 32768
+          max_input_tokens: 28000
+          max_output_tokens: 4096
+      catchall-32k-text:
+        capabilities:
+          vision: false
+          tools: false
+          context_window: 32768
+          max_input_tokens: 28000
+          max_output_tokens: 4096
+
+  cloud:
+    type: anthropic
+    dialect: anthropic
+    local: false
+    keys:
+      - ${env.ANTHROPIC_API_KEY}
+    models:
+      claude-200k-vision:
+        capabilities:
+          vision: true
+          tools: true
+          context_window: 200000
+          max_input_tokens: 180000
+          max_output_tokens: 16000
+
+virtual_keys:
+  tester:
+    name: Pruning Test Key
+    key: ${env.TEST_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      pruning-lab:
+        type: complex
+        classifier:
+          target: local/tiny-16k
+        # Deliberately text-only 32k catch-all: spec guarantees catch_all is NEVER
+        # blocked by capability checks — request is forwarded and any upstream error returned.
+        catch_all:
+          target: local/catchall-32k-text
+        classes:
+          - name: small-text
+            signals: ["Simple text prompt"]
+            examples: ["Define idempotency"]
+            route:
+              target: local/tiny-16k
+              fallbacks:
+                - target: cloud/claude-200k-vision
+                  weight: 100
+          - name: tools-text
+            signals: ["Tool-calling workflow"]
+            examples: ["Call get_weather for Chicago"]
+            route:
+              target: local/mid-64k-tools
+              fallbacks:
+                - target: local/tiny-16k
+                  weight: 100
+          - name: vision-local
+            signals: ["Image analysis"]
+            examples: ["What error is shown in this screenshot?"]
+            route:
+              target: local/vision-32k
+              fallbacks:
+                - target: cloud/claude-200k-vision
+                  weight: 100

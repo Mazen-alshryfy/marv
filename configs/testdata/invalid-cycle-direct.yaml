@@ -1,0 +1,55 @@
+# Mock Config 4: Direct Routing Cycle (INVALID — must be rejected by static validator)
+# virtual/alpha -> virtual/beta -> virtual/alpha
+
+version: 1
+
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://local.lan:8095
+
+virtual_keys:
+  k1:
+    name: Test
+    key: ${env.TEST_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      alpha:
+        type: complex
+        classifier:
+          target: local/clf
+        catch_all:
+          target: local/base
+        classes:
+          - name: c1
+            signals: ["s1"]
+            examples: ["e1"]
+            route:
+              target: virtual/beta
+          - name: c2
+            signals: ["s2"]
+            examples: ["e2"]
+            route:
+              target: local/base
+
+      beta:
+        type: complex
+        classifier:
+          target: local/clf
+        catch_all:
+          target: local/base
+        classes:
+          - name: b1
+            signals: ["s1"]
+            examples: ["e1"]
+            route:
+              target: virtual/alpha
+          - name: b2
+            signals: ["s2"]
+            examples: ["e2"]
+            route:
+              target: local/base

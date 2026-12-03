@@ -1,0 +1,252 @@
+# Mock Config 1: Full DSL Coverage (Valid)
+# Exercises every major configuration primitive to drive parser, validator, and router tests.
+
+version: 1
+
+server:
+  listen: ":8080"
+  admin_listen: "127.0.0.1:9090"
+  admin_key: ${env.MARV_ADMIN_KEY}
+  max_nesting_depth: 3
+  response_model_mode: requested # requested | upstream
+  timeouts:
+    dial: 5s
+    ttft: 30s
+    stream_idle: 60s
+    classifier: 2s
+    health_check: 3s
+
+telemetry:
+  log_level: info
+  ring_buffer_max_bytes: 67108864 # 64 MiB hard cap
+  debug_body_max_bytes: 65536     # 64 KiB per entry, base64 stripped
+  redact_local_only_bodies: true
+  prometheus:
+    enabled: true
+    path: /metrics
+  otlp:
+    enabled: false
+    endpoint: http://alloy.monitoring.svc:4318
+
+control_plane:
+  rest_enabled: true
+  mcp_enabled: true
+  default_override_ttl: 30m
+
+sessions:
+  enabled: true
+  ttl: 45m
+  max_entries: 10000
+  escalation_policy: high_water_mark # high_water_mark | reclassify_on_trigger
+
+circuit_breakers:
+  default:
+    ttft_threshold: 5s
+    slot_utilization_open: 0.90
+    slot_utilization_close: 0.70
+    consecutive_errors: 3
+    cooldown: 30s
+  pools:
+    yoshi-gpu-0:
+      slot_utilization_open: 0.95
+      slot_utilization_close: 0.75
+
+providers:
+  anthropic:
+    type: anthropic
+    dialect: anthropic
+    local: false
+    keys:
+      - ${env.ANTHROPIC_API_KEY_PRIMARY}
+      - ${env.ANTHROPIC_API_KEY_SECONDARY}
+    passthrough:
+      - "claude-*-5-5"
+    models:
+      claude-opus-5-5:
+        capabilities:
+          vision: true
+          tools: true
+          structured_outputs: true
+          reasoning: true
+          context_window: 200000
+          max_input_tokens: 180000
+          max_output_tokens: 32000
+
+  openai:
+    type: openai
+    dialect: openai
+    local: false
+    keys:
+      - ${env.OPENAI_API_KEY}
+    passthrough:
+      - "gpt-5*"
+
+  "llamacpp[yoshi]":
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://yoshi.lab.home.arpa:8095
+    discover: true
+    gpu_pool: yoshi-gpu-0
+    aliases:
+      - match: "qwen3.8-vl*"
+        as: "qwen3.8-vl"
+      - match: "qwen3.8-flash*"
+        as: "qwen3.8-flash"
+    models:
+      qwen3.8-vl:
+        capabilities:
+          vision: true
+          tools: true
+          context_window: 65536
+          max_input_tokens: 57344
+          max_output_tokens: 8192
+
+  "vllm[iapetus]":
+    type: vllm
+    dialect: openai
+    local: true
+    base_url: http://iapetus.lab.home.arpa:8000
+    discover: true
+    # Keyless provider + manual fallback defaults if /props unavailable
+    default_capabilities:
+      vision: false
+      tools: true
+      context_window: 32768
+      max_input_tokens: 28672
+      max_output_tokens: 4096
+
+virtual_keys:
+  dev-full:
+    name: Developer Full Access
+    key: ${env.DEV_FULL_KEY}
+    debug_logging: true
+  ci-bot:
+    name: CI Bot (Restricted)
+    key: ${env.CI_BOT_KEY}
+    allowed_models:
+      - "virtual/*"
+      - "team-ml/*"
+      - "llamacpp[yoshi]/*"
+  private-agent:
+    name: Strictly Local Agent
+    key: ${env.PRIVATE_AGENT_KEY}
+    force_local_only: true
+
+routing:
+  rules:
+    - name: ci-fast-path
+      scope:
+        - ci-bot
+      when: 'model.matches("^fast$")'
+      target: virtual/fast
+
+    - name: header-override-vision
+      scope: all
+      when: 'headers["x-task-type"] == "vision"'
+      target: team-ml/vision-router
+
+    - name: suffix-review
+      scope: all
+      when: 'model.matches("\\breview$")'
+      target: virtual/review
+
+  catch_all: virtual/router-root
+
+virtual_providers:
+  virtual:
+    models:
+      fast:
+        type: simple
+        route: &route_fast
+          target: vllm[iapetus]/qwen3.8-7b
+          fallbacks:
+            - target: llamacpp[yoshi]/qwen3.8-flash
+              weight: 60
+            - target: openai/gpt-5-mini
+              weight: 40
+          local_fallback: llamacpp[yoshi]/qwen3.8-flash
+
+      review:
+        type: simple
+        response_model_mode: upstream
+        route: &route_review
+          target: anthropic/claude-opus-5-5
+          fallbacks:
+            - target: openai/gpt-5
+              weight: 100
+
+      code-sub:
+        type: complex
+        classifier:
+          target: openai/gpt-5-nano
+          local_fallback: vllm[iapetus]/qwen3.8-7b
+        catch_all:
+          target: llamacpp[yoshi]/qwen3.8-flash
+          fallbacks:
+            - target: anthropic/claude-sonnet-5-5
+              weight: 100
+        classes:
+          - name: trivial
+            signals: ["One-line edits", "Syntax Q&A"]
+            examples: ["Fix typo in README.md"]
+            route: *route_fast
+          - name: deep
+            signals: ["Multi-file refactor", "Architecture design"]
+            examples: ["Refactor the SSE state machine for parallel tool calls"]
+            route:
+              target: llamacpp[yoshi]/qwen3.8-flash
+              fallbacks:
+                - target: anthropic/claude-opus-5-5
+                  weight: 50
+                - target: openai/gpt-5
+                  weight: 50
+
+      router-root:
+        type: complex
+        classifier:
+          target: openai/gpt-5-nano
+          local_fallback: vllm[iapetus]/qwen3.8-7b
+        catch_all: *route_fast
+        classes:
+          - name: coding
+            signals: ["Programming, debugging, tests, infrastructure"]
+            examples: ["Write a Go table-driven test for glob matching"]
+            route:
+              # Complex -> Complex nesting (depth 2, acyclic)
+              target: virtual/code-sub
+              fallbacks:
+                - target: anthropic/claude-sonnet-5-5
+                  weight: 100
+          - name: visual
+            signals: ["Images, screenshots, diagrams, OCR"]
+            examples: ["Describe the architecture diagram in this screenshot"]
+            route:
+              target: team-ml/vision-router
+
+  team-ml:
+    models:
+      vision-router:
+        type: complex
+        classifier:
+          target: openai/gpt-5-nano
+          local_fallback: vllm[iapetus]/qwen3.8-7b
+        catch_all:
+          target: llamacpp[yoshi]/qwen3.8-vl
+          fallbacks:
+            - target: anthropic/claude-sonnet-5-5
+              weight: 70
+            - target: openai/gpt-5
+              weight: 30
+        classes:
+          - name: ocr-fast
+            signals: ["Printed text extraction", "Simple screenshot OCR"]
+            examples: ["Transcribe the text in this receipt"]
+            route:
+              target: llamacpp[yoshi]/qwen3.8-vl
+          - name: diagram-deep
+            signals: ["Complex architecture diagrams", "Multi-panel UI debugging"]
+            examples: ["Trace the failure path in this distributed system diagram"]
+            route:
+              target: anthropic/claude-sonnet-5-5
+              local_fallback: llamacpp[yoshi]/qwen3.8-vl

@@ -1,0 +1,89 @@
+# Mock Config 2: Privacy & `:local-only` Matrix (Valid)
+# Exercises local_fallback promotion, fail-closed rejections, and virtual key force_local_only.
+
+version: 1
+
+telemetry:
+  redact_local_only_bodies: true
+
+providers:
+  cloud-openai:
+    type: openai
+    dialect: openai
+    local: false
+    keys:
+      - ${env.OPENAI_API_KEY}
+    passthrough:
+      - "gpt-5*"
+
+  local-box:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://local-box.lan:8095
+    discover: true
+
+virtual_keys:
+  normal-user:
+    name: Normal User
+    key: ${env.NORMAL_KEY}
+  strict-local-user:
+    name: Strict Local User
+    key: ${env.STRICT_LOCAL_KEY}
+    force_local_only: true
+
+virtual_providers:
+  virtual:
+    models:
+      # Under `:local-only`, cloud primary is pruned -> promotes local_fallback.
+      cloud-with-local-fallback:
+        type: simple
+        route:
+          target: cloud-openai/gpt-5-nano
+          local_fallback: local-box/small-8b
+
+      # Under `:local-only`, cloud primary & cloud fallback are pruned -> fails closed (503/403).
+      cloud-only-no-fallback:
+        type: simple
+        route:
+          target: cloud-openai/gpt-5
+          fallbacks:
+            - target: cloud-openai/gpt-5-mini
+              weight: 100
+
+      # Under `:local-only`, cloud fallback is pruned; succeeds if local-box/medium-27b is healthy,
+      # fails closed if local-box/medium-27b is unhealthy (never touches cloud-openai).
+      hybrid-local-primary:
+        type: simple
+        route:
+          target: local-box/medium-27b
+          fallbacks:
+            - target: cloud-openai/gpt-5
+              weight: 100
+
+      # Complex model with cloud classifier + local_fallback classifier.
+      hybrid-complex:
+        type: complex
+        classifier:
+          target: cloud-openai/gpt-5-nano
+          local_fallback: local-box/small-8b
+        catch_all:
+          target: local-box/medium-27b
+          fallbacks:
+            - target: cloud-openai/gpt-5
+              weight: 100
+        classes:
+          - name: quick
+            signals: ["Short Q&A"]
+            examples: ["What port is HTTPS?"]
+            route:
+              target: local-box/small-8b
+              fallbacks:
+                - target: cloud-openai/gpt-5-mini
+                  weight: 100
+          - name: heavy
+            signals: ["Deep reasoning"]
+            examples: ["Prove correctness of this lock-free ring buffer"]
+            route:
+              target: cloud-openai/gpt-5
+              local_fallback: local-box/medium-27b

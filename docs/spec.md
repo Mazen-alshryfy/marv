@@ -1,6 +1,6 @@
-# marv — Specification (v0.2)
+# marv — Specification (v0.3)
 
-> **Status:** v0.2 — Incorporates initial real-world config ([configs/real-world.yaml](../configs/real-world.yaml)), market/implementation research ([docs/research/](research/)), and first round of adversarial hardening.
+> **Status:** v0.3 — Core design decisions locked in; ready for DSL test fixtures and Go implementation. Incorporates [configs/real-world.yaml](../configs/real-world.yaml), [docs/research/](research/), and adversarial hardening.
 
 ## 1. Overview & Vision
 
@@ -28,7 +28,7 @@
 - **Model Discovery, Capabilities & Caching**:
   - Actively discover models served by each `local` provider (`discover: true`) and maintain a queryable cache for downstream consumers.
   - **Native Capability & Limit Discovery**: Poll zero-cost upstream metadata endpoints where available (`llama.cpp` `/v1/models`, `/props` for runtime `n_ctx` + vision modalities + `total_slots`, `/slots` for live occupancy; `vLLM` `/v1/models` for `max_model_len` + `/metrics` for queue depth) combined with an **offline/embedded capability table** (never querying external APIs with private local model names).
-  - **Manual Metadata Overrides**: Allow declaring/overriding capabilities and limits (`vision`, `tools`, `structured_outputs`, `reasoning`, `max_input_tokens`, `max_output_tokens`, `context_window`) in config at the provider or model level. Unknown capabilities default **fail-closed** (`vision: false`, conservative limits).
+  - **Manual Metadata Overrides & Fail-Open Defaults**: Allow declaring/overriding capabilities and limits (`vision`, `tools`, `structured_outputs`, `reasoning`, `max_input_tokens`, `max_output_tokens`, `context_window`) in config at the provider or model level. **Capability checks fail open**: only filter out a model when a capability/limit is **known** (discovered or declared) to be insufficient — never artificially block a new or opaque model whose metadata is unknown (if the upstream rejects it at runtime, fall back or surface the upstream error).
   - **Capability-Aware Routing Guardrails**:
     - Never route a request with an image attachment to a model without vision support.
     - Never route a prompt whose `estimated_input_tokens + effective_max_output_tokens` exceeds a model's active context window (accounting for system prompts, tool schemas, image tile budgets, and a safety margin).
@@ -86,12 +86,14 @@
   2. **Complex Virtual Model**:
      - **`classifier`**: Classifier route (target + optional `local_fallback`, e.g., `typesafe/jev-latest` with `local_fallback: llamacpp[iapetus]/ternary-bonsai-2.5-27b`). Invoked with bounded input projection (text summary/truncation + modality/tool markers so oversized/image prompts don't break a small classifier) and constrained enum output + strict timeout.
      - **`classes` (`n > 1`)**: Each class defines `name`, `signals`, `examples`, and a `route` (target + optional fallbacks + optional `local_fallback`).
-     - **`catch_all` (required)**: Route (supporting fallbacks & `local_fallback`) used when the classifier selects it or a phantom `"bail out"` class, when the classifier fails/times out, or when pre-classification pruning short-circuits.
+     - **`catch_all` (required)**: Route (supporting fallbacks & `local_fallback`) used when the classifier selects it or a phantom `"bail out"` class, when the classifier fails/times out, or when pre-classification pruning leaves `0` eligible classes. **`catch_all` is never filtered/blocked by capability checks** — it is the terminal escape hatch (still respecting `:local-only` privacy pruning and health/fallbacks); the request is forwarded and any upstream error is returned downstream as-is.
      - **Pre-Classification Candidate Pruning (Key Feature)**:
        - Filter candidate classes before invoking the classifier:
          - **Capabilities**: Checked against the class's **primary target** only (do not factor in fallback capabilities during pruning), *plus* ensure that if the primary is unhealthy, at least one fallback that keeps the class alive is **both healthy AND capability-compatible** (preventing post-classification dead-end classes).
          - **Health**: A class whose primary target is failing health checks remains eligible if at least one capable fallback is passing its health check.
-       - **Short-circuit**: If pruning reduces the eligible class list to `0` or `1` classes, skip the classifier and route to `catch_all` *(see Open Questions for the sole-specialist edge case)*.
+       - **Short-circuit & 2-way classification**:
+         - If pruning reduces the eligible class list to **`0`** classes: skip the classifier entirely and route directly to `catch_all`.
+         - If pruning reduces the eligible class list to **`1`** class: still invoke the classifier as a **2-way classification** (`sole_surviving_class` vs. `bail_out` -> `catch_all`), ensuring specialized classes (e.g., a sole vision model) remain reachable while allowing the classifier to bail out when the prompt doesn't actually fit that class.
 - **Nesting, YAML Reuse & Cycle Detection**:
   - **YAML anchor/alias splatting**: Anchoring a simple virtual model's `route:` block (`&route_small`) lets complex classes, classifiers, and catch-alls reuse it cleanly (`route: *route_small`, `classifier: *route_system_1`, `catch_all: *route_medium`) without needing simple virtual models as direct references.
   - **Complex -> Complex nesting**: Supported up to a configurable `max_nesting_depth` (default `3`), using request-scoped bottom-up DAG reachability for eligibility.
@@ -154,14 +156,18 @@ See the living reference config at [configs/real-world.yaml](../configs/real-wor
 
 ## 4. Architectural Decisions & Open Questions
 
-### Decisions Locked In (v0.2)
-- **Implementation Path — Option A (Go from scratch, pure in-memory v1 + hybrid Apache-2.0 dialect reference)**: See [implementation-options.md](research/implementation-options.md). Single static Go binary, `net/http`, `atomic.Pointer` snapshots, pure in-memory store behind an `internal/store` interface (skipping embedded KV store in v1 so Helm stays a stateless `Deployment`; `bbolt` pluggable later if persistence is needed), lossless same-dialect passthrough + cross-dialect translator informed by Apache-2.0 Bifrost & Agent Router.
+### Decisions Locked In (v0.3)
+- **Implementation Path — Option A (Go from scratch, pure in-memory v1 + hybrid Apache-2.0 dialect reference)**: See [implementation-options.md](research/implementation-options.md). Single static Go binary, `net/http`, `atomic.Pointer` snapshots, pure in-memory store behind an `internal/store` interface, lossless same-dialect passthrough + cross-dialect translator informed by Apache-2.0 Bifrost & Agent Router.
+- **Deployment Topology (v1)**: Single-replica stateless Helm `Deployment` (pure in-memory state; MCP overrides and sticky sessions reset on restart; `bbolt` or shared Redis state deferred to a future phase if ever needed).
 - **Mandatory `<provider>/` prefix** across all providers (including OpenRouter: `openrouter/qwen/qwen3.8-27b`).
 - **Top-level `routing.catch_all`** fires only when no rule matched AND the requested model is not an explicitly known model.
-- **`local_fallback` + fail-closed**: Supported on both simple routes and complex classifiers; when `:local-only` leaves no healthy local target/classifier, fail closed.
-
-### Remaining Open Questions (To Resolve Before Implementation)
-1. **Pruning to 1 surviving class (sole-specialist edge case)**: If a complex model has 3 classes and e.g. an image request prunes 2 text-only classes leaving 1 vision class, routing straight to `catch_all` makes that sole vision class unreachable if `catch_all` is expensive or text-only. Should `1 surviving class` run a 2-way check (`surviving_class` vs `bail_out`), route to the sole class when `catch_all` is incapable, or always prefer `catch_all`?
-2. **Simple virtual model weights vs. priority tiers**: Confirm whether flat weighted fallbacks (all fallbacks in one weighted tier summing to 100) are sufficient for v1, or whether multi-tier fallbacks (ordered tiers, each with optional weights) should be supported in the DSL.
-3. **Response `model` field**: When a client calls `virtual/coder` and `marv` routes to `vllm[yoshi]/qwen3.8-27b`, should the JSON response's `model` field echo `virtual/coder` or report `vllm[yoshi]/qwen3.8-27b` (plus `X-Marv-Model` / `X-Marv-Route` headers)?
-4. **Deployment topology**: Confirm v1 targets single-replica stateless Helm `Deployment` (where in-memory MCP overrides and sticky sessions live per-pod and reset on restart), with shared-state HA deferred to a later phase if ever needed.
+- **`local_fallback` + fail-closed**: Supported on both simple routes and complex classifiers (must reference a `local: true` provider); when `:local-only` leaves no healthy local target/classifier, fail closed.
+- **Fail-Open Capabilities vs. Fail-Closed Privacy (Core Principle)**:
+  - **Capability checks fail open**: Prune/reject a target only when a capability or token limit is *known* (discovered or configured) to be insufficient; unknown metadata passes through, and `catch_all` is never capability-checked.
+  - **`:local-only` checks fail closed**: A provider is non-local unless explicitly `local: true`; if `:local-only` pruning (plus `local_fallback`) leaves no healthy `local: true` target or classifier, abort with `403`/`503` — never leak data off-prem.
+- **Pre-classification pruning & `catch_all` semantics**:
+  - `0` surviving classes -> skip classifier, route to `catch_all`.
+  - `1` surviving class -> always run 2-way classification (`sole_class` vs. `bail_out` -> `catch_all`).
+  - `catch_all` is **never** capability-checked; it forwards the request and returns any upstream error downstream.
+- **Fallback weights (v1)**: Single weighted fallback pool per route (weights summing to `100`), extensible to multi-tier ordered pools later.
+- **Response `model` attribution**: Echo the requested model (e.g., `virtual/coder`) in the JSON response `model` field by default, and expose actual routing metadata in `X-Marv-Model` / `X-Marv-Route` response headers (configurable per virtual model or globally).
