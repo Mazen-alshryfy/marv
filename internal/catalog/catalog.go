@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,17 @@ const (
 	StatusUnhealthy   HealthStatus = "unhealthy"
 	StatusRateLimited HealthStatus = "rate_limited"
 	StatusAmbiguous   HealthStatus = "ambiguous"
+)
+
+const (
+	// MaxRetryAfterBackoff caps upstream Retry-After headers so a buggy or hostile
+	// upstream cannot bench a model or probe indefinitely.
+	MaxRetryAfterBackoff    = 5 * time.Minute
+	defaultRateLimitBackoff = 15 * time.Second
+	defaultTransientBackoff = 15 * time.Second
+	maxTransientBackoff     = 60 * time.Second
+	defaultKeyQuarantine    = 5 * time.Minute
+	maxModelPages           = 50
 )
 
 // ModelEntry represents the live discovered/configured state of a real or virtual model.
@@ -56,6 +68,13 @@ func (s SlotStats) Utilization() float64 {
 	return float64(s.Busy) / float64(s.Total)
 }
 
+type modelRuntimeHealth struct {
+	status       HealthStatus
+	reason       string
+	backoffUntil time.Time
+	consecErrors int
+}
+
 type providerRuntime struct {
 	id               string
 	cfg              *config.ProviderConfig
@@ -63,14 +82,17 @@ type providerRuntime struct {
 	aliases          []compiledAlias
 	referencedModels map[string]struct{} // upstream model names referenced in routes
 
-	mu           sync.RWMutex
-	status       HealthStatus
-	statusReason string
-	backoffUntil time.Time
-	lastChecked  time.Time
-	discovered   map[string]*discoveredModel // raw upstream ID -> info
-	slots        SlotStats
-	keyIndex     uint64
+	mu                sync.RWMutex
+	status            HealthStatus
+	statusReason      string
+	probeBackoffUntil time.Time
+	lastChecked       time.Time
+	discovered        map[string]*discoveredModel // raw upstream ID -> info
+	modelHealth       map[string]*modelRuntimeHealth
+	slots             SlotStats
+	keyIndex          uint64
+	keyBackoffUntil   []time.Time
+	keyQuarantined    []bool
 }
 
 type compiledAlias struct {
@@ -134,6 +156,9 @@ func New(cfg *config.Config, logger *slog.Logger) (*Catalog, error) {
 			referencedModels: refByProvider[id],
 			status:           StatusUnknown,
 			discovered:       make(map[string]*discoveredModel),
+			modelHealth:      make(map[string]*modelRuntimeHealth),
+			keyBackoffUntil:  make([]time.Time, len(pCfg.Keys)),
+			keyQuarantined:   make([]bool, len(pCfg.Keys)),
 		}
 		for _, pat := range pCfg.Passthrough {
 			g, err := glob.Compile(pat)
@@ -173,23 +198,31 @@ func (c *Catalog) RefreshAll(ctx context.Context) {
 	c.mu.Unlock()
 }
 
-// StartPolling launches background periodic discovery & health checks until ctx is cancelled.
-func (c *Catalog) StartPolling(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		interval = 30 * time.Second
+// StartPolling launches per-provider background periodic discovery & health checks
+// honoring each provider's discover_interval (falling back to defaultInterval or 30s).
+func (c *Catalog) StartPolling(ctx context.Context, defaultInterval time.Duration) {
+	if defaultInterval <= 0 {
+		defaultInterval = 30 * time.Second
 	}
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				c.RefreshAll(ctx)
-			}
+	for _, pr := range c.providers {
+		interval := pr.cfg.DiscoverInterval.Duration
+		if interval <= 0 {
+			interval = defaultInterval
 		}
-	}()
+		go func(p *providerRuntime, d time.Duration) {
+			ticker := time.NewTicker(d)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					c.refreshProvider(ctx, p)
+					c.rebuildEntries()
+				}
+			}
+		}(pr, interval)
+	}
 }
 
 // Ready reports whether at least one initial discovery/health sweep has completed.
@@ -199,15 +232,19 @@ func (c *Catalog) Ready() bool {
 	return c.ready
 }
 
-// Get returns a snapshot copy of a canonical `<provider>/<model>` entry if known.
+// Get returns a snapshot copy of a canonical `<provider>/<model>` entry if known,
+// with any active (non-expired) passive per-model/per-key health overlays applied.
 func (c *Catalog) Get(canonicalID string) (*ModelEntry, bool) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	e, ok := c.models[canonicalID]
 	if !ok {
+		c.mu.RUnlock()
 		return nil, false
 	}
 	cp := *e
+	c.mu.RUnlock()
+
+	c.applyPassiveOverlay(&cp, time.Now())
 	return &cp, true
 }
 
@@ -222,8 +259,8 @@ func (c *Catalog) IsKnownExposedModel(canonicalID string) bool {
 
 // ListExposed returns all downstream-visible models (including unhealthy ones with status).
 func (c *Catalog) ListExposed() []*ModelEntry {
+	now := time.Now()
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	out := make([]*ModelEntry, 0, len(c.models))
 	for _, e := range c.models {
 		if e.Exposed {
@@ -231,8 +268,47 @@ func (c *Catalog) ListExposed() []*ModelEntry {
 			out = append(out, &cp)
 		}
 	}
+	c.mu.RUnlock()
+
+	for _, e := range out {
+		c.applyPassiveOverlay(e, now)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+func (c *Catalog) applyPassiveOverlay(e *ModelEntry, now time.Time) {
+	if e.Virtual {
+		return
+	}
+	pr, ok := c.providers[e.Provider]
+	if !ok {
+		return
+	}
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+
+	// Check if ALL configured keys on this provider are currently quarantined.
+	if len(pr.keyQuarantined) > 0 {
+		allQuarantined := true
+		for i, q := range pr.keyQuarantined {
+			if !q || !now.Before(pr.keyBackoffUntil[i]) {
+				allQuarantined = false
+				break
+			}
+		}
+		if allQuarantined {
+			e.Status = StatusUnhealthy
+			e.StatusReason = "all provider API keys quarantined after auth/billing error"
+			return
+		}
+	}
+
+	// Overlay model-scoped passive health (e.g. 429, 5xx, transport error).
+	if mh, exists := pr.modelHealth[e.UpstreamID]; exists && mh != nil && now.Before(mh.backoffUntil) {
+		e.Status = mh.status
+		e.StatusReason = mh.reason
+	}
 }
 
 // ProviderSlots returns the latest slot utilization for a local provider, if known.
@@ -246,41 +322,157 @@ func (c *Catalog) ProviderSlots(providerID string) (SlotStats, bool) {
 	return pr.slots, pr.slots.Total > 0
 }
 
-// SelectKey returns the next upstream API key for a provider (empty string for keyless).
+// SelectKey returns the next healthy upstream API key for a provider (empty string for keyless).
 func (c *Catalog) SelectKey(providerID string) string {
-	pr, ok := c.providers[providerID]
-	if !ok || len(pr.cfg.Keys) == 0 {
-		return ""
-	}
-	pr.mu.Lock()
-	idx := pr.keyIndex % uint64(len(pr.cfg.Keys))
-	pr.keyIndex++
-	pr.mu.Unlock()
-	return pr.cfg.Keys[idx]
+	k, _ := c.SelectKeyWithIndex(providerID)
+	return k
 }
 
-// RecordPassiveFailure updates provider health from live traffic signals without synthetic probes.
-func (c *Catalog) RecordPassiveFailure(providerID string, statusCode int, retryAfter time.Duration) {
+// SelectKeyWithIndex selects the next available upstream API key for a provider,
+// skipping keys that are currently in cooldown or quarantined. Returns ("", -1) for keyless providers.
+func (c *Catalog) SelectKeyWithIndex(providerID string) (string, int) {
+	pr, ok := c.providers[providerID]
+	if !ok || len(pr.cfg.Keys) == 0 {
+		return "", -1
+	}
+	n := len(pr.cfg.Keys)
+	now := time.Now()
+
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+
+	start := int(pr.keyIndex % uint64(n))
+	pr.keyIndex++
+
+	// Prefer the first key not in cooldown/quarantine starting from round-robin cursor.
+	for off := 0; off < n; off++ {
+		idx := (start + off) % n
+		if !now.Before(pr.keyBackoffUntil[idx]) {
+			return pr.cfg.Keys[idx], idx
+		}
+	}
+
+	// All keys are currently backed off: prefer a non-quarantined key with earliest expiry.
+	bestIdx := start
+	for off := 0; off < n; off++ {
+		idx := (start + off) % n
+		if pr.keyQuarantined[bestIdx] && !pr.keyQuarantined[idx] {
+			bestIdx = idx
+			continue
+		}
+		if pr.keyQuarantined[idx] == pr.keyQuarantined[bestIdx] && pr.keyBackoffUntil[idx].Before(pr.keyBackoffUntil[bestIdx]) {
+			bestIdx = idx
+		}
+	}
+	return pr.cfg.Keys[bestIdx], bestIdx
+}
+
+// RecordPassiveFailure updates model-scoped and key-scoped health from live traffic signals
+// without performing synthetic probes or rebuilding the entire catalog.
+func (c *Catalog) RecordPassiveFailure(providerID, upstreamModel string, keyIdx int, statusCode int, retryAfter time.Duration) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return
+	}
+	now := time.Now()
+
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+
+	switch {
+	case statusCode == http.StatusTooManyRequests:
+		wait := clampRetryAfter(retryAfter, defaultRateLimitBackoff)
+		if keyIdx >= 0 && keyIdx < len(pr.keyBackoffUntil) && len(pr.cfg.Keys) > 1 {
+			// Multi-key provider: cool down this specific key so subsequent attempts rotate.
+			keyWait := wait
+			if keyWait > 30*time.Second {
+				keyWait = 30 * time.Second
+			}
+			pr.keyBackoffUntil[keyIdx] = now.Add(keyWait)
+		}
+		if upstreamModel != "" {
+			mh := pr.ensureModelHealthLocked(upstreamModel)
+			mh.status = StatusRateLimited
+			mh.backoffUntil = now.Add(wait)
+			mh.reason = fmt.Sprintf("429 rate limited until %s", mh.backoffUntil.Format(time.RFC3339))
+		}
+
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusPaymentRequired || statusCode == http.StatusForbidden:
+		if keyIdx >= 0 && keyIdx < len(pr.keyBackoffUntil) {
+			pr.keyQuarantined[keyIdx] = true
+			pr.keyBackoffUntil[keyIdx] = now.Add(defaultKeyQuarantine)
+		} else if upstreamModel != "" {
+			mh := pr.ensureModelHealthLocked(upstreamModel)
+			mh.status = StatusUnhealthy
+			mh.backoffUntil = now.Add(defaultKeyQuarantine)
+			mh.reason = fmt.Sprintf("auth/billing error HTTP %d", statusCode)
+		}
+
+	case statusCode == http.StatusRequestTimeout || statusCode == 529 || (statusCode >= 500 && statusCode <= 599):
+		if upstreamModel != "" {
+			mh := pr.ensureModelHealthLocked(upstreamModel)
+			mh.consecErrors++
+			// Trip immediately on 529 (overloaded) or after 2 consecutive 5xx/408 errors.
+			if statusCode == 529 || mh.consecErrors >= 2 {
+				wait := defaultTransientBackoff * time.Duration(mh.consecErrors)
+				if wait > maxTransientBackoff {
+					wait = maxTransientBackoff
+				}
+				mh.status = StatusUnhealthy
+				mh.backoffUntil = now.Add(wait)
+				mh.reason = fmt.Sprintf("upstream HTTP %d (%d consecutive errors)", statusCode, mh.consecErrors)
+			}
+		}
+	}
+}
+
+// RecordTransportError feeds live connection/DNS/timeout errors into per-model passive health.
+func (c *Catalog) RecordTransportError(providerID, upstreamModel string, keyIdx int, err error) {
+	pr, ok := c.providers[providerID]
+	if !ok || upstreamModel == "" {
+		return
+	}
+	now := time.Now()
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+
+	mh := pr.ensureModelHealthLocked(upstreamModel)
+	mh.consecErrors++
+	wait := defaultTransientBackoff * time.Duration(mh.consecErrors)
+	if wait > maxTransientBackoff {
+		wait = maxTransientBackoff
+	}
+	mh.status = StatusUnhealthy
+	mh.backoffUntil = now.Add(wait)
+	mh.reason = fmt.Sprintf("transport error (%d consecutive)", mh.consecErrors)
+	_ = err
+}
+
+// RecordSuccess clears transient passive error/backoff state for a model and key after a 2xx.
+func (c *Catalog) RecordSuccess(providerID, upstreamModel string, keyIdx int) {
 	pr, ok := c.providers[providerID]
 	if !ok {
 		return
 	}
 	pr.mu.Lock()
-	now := time.Now()
-	switch {
-	case statusCode == http.StatusTooManyRequests:
-		if retryAfter <= 0 {
-			retryAfter = 15 * time.Second
-		}
-		pr.backoffUntil = now.Add(retryAfter)
-		pr.status = StatusRateLimited
-		pr.statusReason = fmt.Sprintf("429 rate limited until %s", pr.backoffUntil.Format(time.RFC3339))
-	case statusCode == http.StatusUnauthorized || statusCode == http.StatusPaymentRequired || statusCode == http.StatusForbidden:
-		pr.status = StatusUnhealthy
-		pr.statusReason = fmt.Sprintf("auth/billing error HTTP %d", statusCode)
+	defer pr.mu.Unlock()
+
+	if upstreamModel != "" {
+		delete(pr.modelHealth, upstreamModel)
 	}
-	pr.mu.Unlock()
-	c.rebuildEntries()
+	if keyIdx >= 0 && keyIdx < len(pr.keyBackoffUntil) {
+		pr.keyBackoffUntil[keyIdx] = time.Time{}
+		pr.keyQuarantined[keyIdx] = false
+	}
+}
+
+func (pr *providerRuntime) ensureModelHealthLocked(upstreamModel string) *modelRuntimeHealth {
+	mh, ok := pr.modelHealth[upstreamModel]
+	if !ok || mh == nil {
+		mh = &modelRuntimeHealth{}
+		pr.modelHealth[upstreamModel] = mh
+	}
+	return mh
 }
 
 // SetModelHealthForTest lets tests override health & capabilities deterministically.
@@ -307,6 +499,9 @@ func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus,
 		c.models[canonicalID] = e
 	}
 	e.Status = status
+	if p := c.cfg.Providers[e.Provider]; p != nil && p.Local && p.Discover {
+		e.Exposed = true
+	}
 	if caps != nil {
 		e.Capabilities = caps
 	}
@@ -316,7 +511,7 @@ func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus,
 func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	now := time.Now()
 	pr.mu.RLock()
-	if now.Before(pr.backoffUntil) {
+	if now.Before(pr.probeBackoffUntil) {
 		pr.mu.RUnlock()
 		return
 	}
@@ -331,37 +526,11 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		return
 	}
 
-	// Zero-cost active probe: GET /v1/models (never synthetic completions).
-	modelsURL := pr.cfg.BaseURL + "/v1/models"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
-	if err != nil {
-		c.markProbeError(pr, now, fmt.Sprintf("build request: %v", err))
-		return
-	}
-	if key := c.SelectKey(pr.id); key != "" {
-		if pr.cfg.Dialect == "anthropic" {
-			req.Header.Set("x-api-key", key)
-			req.Header.Set("anthropic-version", "2023-06-01")
-		} else {
-			req.Header.Set("Authorization", "Bearer "+key)
-		}
-	}
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		c.markProbeError(pr, now, fmt.Sprintf("endpoint unreachable: %v", err))
-		return
-	}
-	defer resp.Body.Close()
-
-	// Graceful 429 handling: respect Retry-After and do NOT wipe cached discovered models.
-	if resp.StatusCode == http.StatusTooManyRequests {
-		wait := parseRetryAfter(resp.Header.Get("Retry-After"))
-		if wait <= 0 {
-			wait = 30 * time.Second
-		}
+	discovered, rateLimitedWait, err := c.fetchAllModels(ctx, pr)
+	if rateLimitedWait > 0 {
+		wait := clampRetryAfter(rateLimitedWait, 30*time.Second)
 		pr.mu.Lock()
-		pr.backoffUntil = now.Add(wait)
+		pr.probeBackoffUntil = now.Add(wait)
 		pr.lastChecked = now
 		if pr.status == StatusUnknown {
 			pr.status = StatusRateLimited
@@ -370,21 +539,8 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		pr.mu.Unlock()
 		return
 	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		c.markProbeError(pr, now, fmt.Sprintf("/v1/models returned HTTP %d", resp.StatusCode))
-		return
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 	if err != nil {
-		c.markProbeError(pr, now, fmt.Sprintf("read /v1/models: %v", err))
-		return
-	}
-
-	discovered, err := parseModelsResponse(body)
-	if err != nil {
-		c.markProbeError(pr, now, fmt.Sprintf("parse /v1/models: %v", err))
+		c.markProbeError(pr, now, err.Error())
 		return
 	}
 
@@ -408,12 +564,85 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	pr.mu.Lock()
 	pr.status = StatusHealthy
 	pr.statusReason = ""
+	pr.probeBackoffUntil = time.Time{}
 	pr.lastChecked = now
 	pr.discovered = discovered
 	if slots.Total > 0 {
 		pr.slots = slots
 	}
 	pr.mu.Unlock()
+}
+
+// fetchAllModels queries GET /v1/models (following pagination for Anthropic's
+// cursor-based list-models API) without incurring inference tokens or billing.
+func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[string]*discoveredModel, time.Duration, error) {
+	all := make(map[string]*discoveredModel)
+	afterID := ""
+
+	for page := 0; page < maxModelPages; page++ {
+		modelsURL := pr.cfg.BaseURL + "/v1/models"
+		if pr.cfg.Dialect == "anthropic" {
+			q := url.Values{}
+			q.Set("limit", "1000")
+			if afterID != "" {
+				q.Set("after_id", afterID)
+			}
+			modelsURL += "?" + q.Encode()
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
+		if err != nil {
+			return nil, 0, fmt.Errorf("build request: %w", err)
+		}
+		if key, _ := c.SelectKeyWithIndex(pr.id); key != "" {
+			if pr.cfg.Dialect == "anthropic" {
+				req.Header.Set("x-api-key", key)
+				req.Header.Set("anthropic-version", "2023-06-01")
+			} else {
+				req.Header.Set("Authorization", "Bearer "+key)
+			}
+		}
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, 0, fmt.Errorf("endpoint unreachable: %w", err)
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			wait := ParseRetryAfterHeader(resp.Header)
+			if wait <= 0 {
+				wait = 30 * time.Second
+			}
+			resp.Body.Close()
+			return nil, wait, nil
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			return nil, 0, fmt.Errorf("/v1/models returned HTTP %d", resp.StatusCode)
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		resp.Body.Close()
+		if err != nil {
+			return nil, 0, fmt.Errorf("read /v1/models: %w", err)
+		}
+
+		pageModels, hasMore, lastID, err := parseModelsResponse(body)
+		if err != nil {
+			return nil, 0, fmt.Errorf("parse /v1/models: %w", err)
+		}
+		for k, v := range pageModels {
+			all[k] = v
+		}
+
+		if pr.cfg.Dialect != "anthropic" || !hasMore || lastID == "" || lastID == afterID {
+			break
+		}
+		afterID = lastID
+	}
+
+	return all, 0, nil
 }
 
 func (c *Catalog) markProbeError(pr *providerRuntime, now time.Time, reason string) {
@@ -499,15 +728,17 @@ func (c *Catalog) probeLlamaSlots(ctx context.Context, pr *providerRuntime) (Slo
 	return SlotStats{Total: len(rawSlots), Busy: busy, UpdatedAt: time.Now()}, len(rawSlots) > 0
 }
 
-func parseModelsResponse(body []byte) (map[string]*discoveredModel, error) {
+func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {
 	var envelope struct {
 		Data []struct {
 			ID          string `json:"id"`
 			MaxModelLen int    `json:"max_model_len"` // vLLM field
 		} `json:"data"`
+		HasMore bool   `json:"has_more"`
+		LastID  string `json:"last_id"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, err
+		return nil, false, "", err
 	}
 	out := make(map[string]*discoveredModel, len(envelope.Data))
 	for _, item := range envelope.Data {
@@ -523,24 +754,61 @@ func parseModelsResponse(body []byte) (map[string]*discoveredModel, error) {
 			upstreamID:   item.ID,
 			capabilities: caps,
 		}
+		lastID = item.ID
 	}
-	return out, nil
+	if envelope.LastID != "" {
+		lastID = envelope.LastID
+	}
+	return out, envelope.HasMore, lastID, nil
 }
 
-func parseRetryAfter(raw string) time.Duration {
+// ParseRetryAfter parses an HTTP Retry-After value (integer seconds or HTTP-date)
+// and clamps it to MaxRetryAfterBackoff.
+func ParseRetryAfter(raw string) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}
+	var d time.Duration
 	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(raw); err == nil {
+		if delta := time.Until(t); delta > 0 {
+			d = delta
+		}
 	}
-	if t, err := http.ParseTime(raw); err == nil {
-		if d := time.Until(t); d > 0 {
+	if d > MaxRetryAfterBackoff {
+		return MaxRetryAfterBackoff
+	}
+	return d
+}
+
+// ParseRetryAfterHeader extracts backoff duration from retry-after-ms or Retry-After,
+// clamped to MaxRetryAfterBackoff.
+func ParseRetryAfterHeader(h http.Header) time.Duration {
+	if h == nil {
+		return 0
+	}
+	if msRaw := strings.TrimSpace(h.Get("retry-after-ms")); msRaw != "" {
+		if ms, err := strconv.Atoi(msRaw); err == nil && ms > 0 {
+			d := time.Duration(ms) * time.Millisecond
+			if d > MaxRetryAfterBackoff {
+				return MaxRetryAfterBackoff
+			}
 			return d
 		}
 	}
-	return 0
+	return ParseRetryAfter(h.Get("Retry-After"))
+}
+
+func clampRetryAfter(d, fallback time.Duration) time.Duration {
+	if d <= 0 {
+		d = fallback
+	}
+	if d > MaxRetryAfterBackoff {
+		return MaxRetryAfterBackoff
+	}
+	return d
 }
 
 // rebuildEntries synthesizes the canonical model table from provider state, aliases,
@@ -607,15 +875,23 @@ func (c *Catalog) rebuildEntries() {
 		}
 
 		// Register aliased models (detecting collisions loudly).
+		// Exposure is strictly determined by config (local+discover or passthrough glob),
+		// never flipping with upstream availability or leaking unpassed referenced models (§2.2).
 		for _, a := range pr.aliases {
 			hits := aliasHits[a.as]
 			canon := id + "/" + a.as
-			_, referenced := pr.referencedModels[a.as]
-			exposed := pr.cfg.Local && pr.cfg.Discover || referenced
+			exposed := pr.cfg.Local && pr.cfg.Discover
+			if !exposed {
+				for _, g := range pr.passthroughGlobs {
+					if g.Match(a.as) {
+						exposed = true
+						break
+					}
+				}
+			}
 
 			switch len(hits) {
 			case 0:
-				// Alias defined but no discovered model matched yet; keep visible with unhealthy status.
 				status := StatusUnhealthy
 				reason := fmt.Sprintf("no upstream model matched alias %q", a.raw)
 				if pStatus == StatusUnknown {
@@ -644,7 +920,7 @@ func (c *Catalog) rebuildEntries() {
 					Provider:     id,
 					UpstreamID:   dm.upstreamID,
 					Local:        pr.cfg.Local,
-					Exposed:      true,
+					Exposed:      exposed,
 					Status:       pStatus,
 					StatusReason: pReason,
 					Capabilities: caps,
@@ -660,7 +936,7 @@ func (c *Catalog) rebuildEntries() {
 					Provider:     id,
 					UpstreamID:   hits[0].upstreamID,
 					Local:        pr.cfg.Local,
-					Exposed:      true,
+					Exposed:      exposed,
 					Status:       StatusAmbiguous,
 					StatusReason: fmt.Sprintf("alias %q collided across multiple models: %s", a.raw, strings.Join(names, ", ")),
 					Capabilities: resolveCaps(pr.cfg, a.as, hits[0].capabilities),
@@ -682,7 +958,6 @@ func (c *Catalog) rebuildEntries() {
 			status := pStatus
 			reason := pReason
 			if pStatus == StatusHealthy {
-				// Provider responded 200 on /v1/models, but this model wasn't listed!
 				status = StatusUnhealthy
 				reason = fmt.Sprintf("model %q not listed in provider /v1/models", modelName)
 			}
@@ -759,6 +1034,9 @@ func CheckCapabilities(caps *config.Capabilities, reqNeeds RequestCapabilities) 
 	}
 	if reqNeeds.HasStructuredOutput && caps.StructuredOutputs != nil && !*caps.StructuredOutputs {
 		return errors.New("model does not support structured outputs")
+	}
+	if reqNeeds.RequestedMaxOutput > 0 && caps.MaxOutputTokens != nil && reqNeeds.RequestedMaxOutput > *caps.MaxOutputTokens {
+		return fmt.Errorf("requested max_tokens (%d) exceed max_output_tokens (%d)", reqNeeds.RequestedMaxOutput, *caps.MaxOutputTokens)
 	}
 	if reqNeeds.EstimatedInputTokens > 0 {
 		if caps.MaxInputTokens != nil && reqNeeds.EstimatedInputTokens > *caps.MaxInputTokens {

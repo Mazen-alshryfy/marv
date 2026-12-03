@@ -4,39 +4,50 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+// PrunedClass records a single pre-classification prune attributed to its exact virtual model.
+type PrunedClass struct {
+	VirtualModel string `json:"virtual_model"`
+	Class        string `json:"class"`
+	Reason       string `json:"reason"`
+}
+
 // DecisionRecord is one structured request/response routing log stored in the ring buffer.
 type DecisionRecord struct {
-	Timestamp         time.Time `json:"timestamp"`
-	RequestID         string    `json:"request_id"`
-	VirtualKeyID      string    `json:"virtual_key_id"`
-	RequestedModel    string    `json:"requested_model"`
-	UpstreamProvider  string    `json:"upstream_provider,omitempty"`
-	UpstreamModel     string    `json:"upstream_model,omitempty"`
-	LocalOnly         bool      `json:"local_only"`
-	MatchedRule       string    `json:"matched_rule,omitempty"`
-	UsedTopCatchAll   bool      `json:"used_top_catch_all,omitempty"`
-	VirtualPath       []string  `json:"virtual_path,omitempty"`
-	PrunedClasses     []string  `json:"pruned_classes,omitempty"`
-	ClassifierModel   string    `json:"classifier_model,omitempty"`
-	ClassifierChoice  string    `json:"classifier_choice,omitempty"`
-	ClassifierMs      int64     `json:"classifier_ms,omitempty"`
-	UsedCatchAll      bool      `json:"used_catch_all,omitempty"`
-	Attempts          int       `json:"attempts"`
-	StatusCode        int       `json:"status_code"`
-	TTFTMs            int64     `json:"ttft_ms,omitempty"`
-	DurationMs        int64     `json:"duration_ms"`
-	Error             string    `json:"error,omitempty"`
-	RequestBodyDebug  string    `json:"request_body_debug,omitempty"`
-	ResponseBodyDebug string    `json:"response_body_debug,omitempty"`
+	Timestamp         time.Time     `json:"timestamp"`
+	RequestID         string        `json:"request_id"`
+	VirtualKeyID      string        `json:"virtual_key_id"`
+	RequestedModel    string        `json:"requested_model"`
+	RouteModel        string        `json:"route_model,omitempty"` // config-bounded identity used for metrics
+	UpstreamProvider  string        `json:"upstream_provider,omitempty"`
+	UpstreamModel     string        `json:"upstream_model,omitempty"`
+	LocalOnly         bool          `json:"local_only"`
+	MatchedRule       string        `json:"matched_rule,omitempty"`
+	UsedTopCatchAll   bool          `json:"used_top_catch_all,omitempty"`
+	VirtualPath       []string      `json:"virtual_path,omitempty"`
+	PrunedClasses     []PrunedClass `json:"pruned_classes,omitempty"`
+	ClassifierModel   string        `json:"classifier_model,omitempty"`
+	ClassifierChoice  string        `json:"classifier_choice,omitempty"`
+	ClassifierError   string        `json:"classifier_error,omitempty"`
+	ClassifierMs      int64         `json:"classifier_ms,omitempty"`
+	UsedCatchAll      bool          `json:"used_catch_all,omitempty"`
+	Attempts          int           `json:"attempts"`
+	StatusCode        int           `json:"status_code"`
+	TTFTMs            int64         `json:"ttft_ms,omitempty"`
+	DurationMs        int64         `json:"duration_ms"`
+	Error             string        `json:"error,omitempty"`
+	RequestBodyDebug  string        `json:"request_body_debug,omitempty"`
+	ResponseBodyDebug string        `json:"response_body_debug,omitempty"`
 
 	approxBytes int64
 }
@@ -90,7 +101,27 @@ func (rb *RingBuffer) SizeBytes() int64 {
 }
 
 func estimateRecordBytes(r DecisionRecord) int64 {
-	return int64(256 + len(r.RequestID) + len(r.RequestedModel) + len(r.UpstreamModel) + len(r.Error) + len(r.RequestBodyDebug) + len(r.ResponseBodyDebug))
+	n := 256 +
+		len(r.RequestID) +
+		len(r.VirtualKeyID) +
+		len(r.RequestedModel) +
+		len(r.RouteModel) +
+		len(r.UpstreamProvider) +
+		len(r.UpstreamModel) +
+		len(r.MatchedRule) +
+		len(r.ClassifierModel) +
+		len(r.ClassifierChoice) +
+		len(r.ClassifierError) +
+		len(r.Error) +
+		len(r.RequestBodyDebug) +
+		len(r.ResponseBodyDebug)
+	for _, vp := range r.VirtualPath {
+		n += len(vp) + 16
+	}
+	for _, pc := range r.PrunedClasses {
+		n += len(pc.VirtualModel) + len(pc.Class) + len(pc.Reason) + 48
+	}
+	return int64(n)
 }
 
 // Collector aggregates slog structured logs, the byte-capped ring buffer, and Prometheus metrics.
@@ -113,10 +144,12 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 	}
 	reg := prometheus.NewRegistry()
 
+	// Note: uses config-bounded `route_model` (never raw client-supplied requested_model)
+	// so Prometheus label cardinality remains strictly bounded.
 	reqTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "marv_requests_total",
 		Help: "Total inference requests handled by marv.",
-	}, []string{"virtual_key", "requested_model", "upstream_provider", "upstream_model", "status", "local_only"})
+	}, []string{"virtual_key", "route_model", "upstream_provider", "upstream_model", "status", "local_only"})
 
 	reqDur := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "marv_request_duration_seconds",
@@ -166,26 +199,46 @@ func (c *Collector) MetricsHandler() http.Handler {
 	return promhttp.HandlerFor(c.registry, promhttp.HandlerOpts{})
 }
 
+func (c *Collector) Registry() *prometheus.Registry {
+	return c.registry
+}
+
 func (c *Collector) RingBuffer() *RingBuffer {
 	return c.ring
 }
 
-var base64DataURLRe = regexp.MustCompile(`data:[^;]+;base64,[A-Za-z0-9+/=]{64,}`)
+var (
+	base64DataURLRe      = regexp.MustCompile(`data:[^;,\s"]+;base64,[A-Za-z0-9+/=]{64,}`)
+	anthropicBase64DataRe = regexp.MustCompile(`("data"\s*:\s*")([A-Za-z0-9+/=]{64,})(")`)
+)
 
-// SanitizeDebugBody strips base64 blobs, enforces byte caps, and redacts `:local-only` bodies.
-func (c *Collector) SanitizeDebugBody(body []byte, localOnly bool, debugEnabled bool) string {
+// SanitizeDebugBody strips base64 image/media payloads (both OpenAI data: URLs and
+// Anthropic base64 JSON blocks), enforces UTF-8-safe byte caps, and redacts `:local-only` bodies.
+func (c *Collector) SanitizeDebugBody(body []byte, redactLocalOnly bool, debugEnabled bool) string {
 	if !debugEnabled || len(body) == 0 {
 		return ""
 	}
-	if localOnly && c.cfg.ShouldRedactLocalOnlyBodies() {
+	if redactLocalOnly && c.cfg.ShouldRedactLocalOnlyBodies() {
 		return "[REDACTED: local-only request]"
 	}
 	s := base64DataURLRe.ReplaceAllString(string(body), "data:[base64-redacted]")
+	s = anthropicBase64DataRe.ReplaceAllString(s, `${1}[base64-redacted]${3}`)
 	maxLen := c.cfg.DebugBodyMaxBytes
 	if maxLen > 0 && len(s) > maxLen {
-		s = s[:maxLen] + "...[truncated]"
+		s = truncateUTF8Bytes(s, maxLen) + "...[truncated]"
 	}
 	return s
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func (c *Collector) RecordDecision(rec DecisionRecord) {
@@ -195,11 +248,15 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 	if rec.LocalOnly {
 		localStr = "true"
 	}
-	statusStr := http.StatusText(rec.StatusCode)
-	if statusStr == "" {
-		statusStr = "unknown"
+	statusStr := "0"
+	if rec.StatusCode > 0 {
+		statusStr = strconv.Itoa(rec.StatusCode)
 	}
-	c.reqTotal.WithLabelValues(rec.VirtualKeyID, rec.RequestedModel, rec.UpstreamProvider, rec.UpstreamModel, statusStr, localStr).Inc()
+	routeModel := rec.RouteModel
+	if routeModel == "" {
+		routeModel = "unknown"
+	}
+	c.reqTotal.WithLabelValues(rec.VirtualKeyID, routeModel, rec.UpstreamProvider, rec.UpstreamModel, statusStr, localStr).Inc()
 	if rec.UpstreamProvider != "" {
 		c.reqDur.WithLabelValues(rec.UpstreamProvider, rec.UpstreamModel).Observe(float64(rec.DurationMs) / 1000.0)
 		if rec.TTFTMs > 0 {
@@ -208,26 +265,28 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 	}
 	if rec.ClassifierModel != "" {
 		outcome := rec.ClassifierChoice
-		if strings.HasPrefix(outcome, "error:") {
+		if strings.HasPrefix(outcome, "error") {
 			outcome = "error"
 		}
 		c.clfDur.WithLabelValues(rec.ClassifierModel, outcome).Observe(float64(rec.ClassifierMs) / 1000.0)
 	}
-	if len(rec.VirtualPath) > 0 {
-		vm := rec.VirtualPath[len(rec.VirtualPath)-1]
-		for _, p := range rec.PrunedClasses {
-			reason := p
-			if idx := strings.IndexByte(p, ':'); idx >= 0 {
-				reason = p[idx+1:]
-			}
-			c.pruneTotal.WithLabelValues(vm, reason).Inc()
+	for _, p := range rec.PrunedClasses {
+		vm := p.VirtualModel
+		if vm == "" {
+			vm = "unknown"
 		}
+		reason := p.Reason
+		if idx := strings.IndexByte(reason, ':'); idx >= 0 {
+			reason = reason[:idx]
+		}
+		c.pruneTotal.WithLabelValues(vm, reason).Inc()
 	}
 
 	c.logger.Info("routing_decision",
 		"request_id", rec.RequestID,
 		"virtual_key", rec.VirtualKeyID,
 		"requested_model", rec.RequestedModel,
+		"route_model", routeModel,
 		"upstream_provider", rec.UpstreamProvider,
 		"upstream_model", rec.UpstreamModel,
 		"local_only", rec.LocalOnly,
@@ -235,6 +294,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"virtual_path", rec.VirtualPath,
 		"classifier_model", rec.ClassifierModel,
 		"classifier_choice", rec.ClassifierChoice,
+		"classifier_error", rec.ClassifierError,
 		"used_catch_all", rec.UsedCatchAll,
 		"attempts", rec.Attempts,
 		"status", rec.StatusCode,

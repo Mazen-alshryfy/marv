@@ -18,7 +18,7 @@ const BailOutClass = "bail_out"
 
 // Classifier selects one of the candidate class names (or BailOutClass) for a request.
 type Classifier interface {
-	Classify(ctx context.Context, target ResolvedTarget, promptExcerpt string, classes []config.ClassConfig) (string, error)
+	Classify(ctx context.Context, target ResolvedTarget, localOnly bool, promptExcerpt string, classes []config.ClassConfig) (string, error)
 }
 
 // HTTPClassifier invokes an OpenAI- or Anthropic-compatible LLM endpoint to classify a prompt.
@@ -42,7 +42,12 @@ func NewHTTPClassifier(cat *catalog.Catalog, timeout time.Duration) *HTTPClassif
 	}
 }
 
-func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, promptExcerpt string, classes []config.ClassConfig) (string, error) {
+func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, localOnly bool, promptExcerpt string, classes []config.ClassConfig) (string, error) {
+	// Defense-in-depth pre-egress assertion (§2.7): never send a :local-only
+	// classification prompt to a non-local provider.
+	if localOnly && (!target.Local || target.ProviderCfg == nil || !target.ProviderCfg.Local) {
+		return "", fmt.Errorf("%w: classifier pre-egress guard blocked non-local target %q", ErrLocalOnlyViolation, target.CanonicalID)
+	}
 	if target.ProviderCfg == nil || target.ProviderCfg.BaseURL == "" {
 		return "", fmt.Errorf("classifier target %s has no base_url", target.CanonicalID)
 	}
@@ -105,7 +110,8 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, pr
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key := c.catalog.SelectKey(target.ProviderID); key != "" {
+	key, keyIdx := c.catalog.SelectKeyWithIndex(target.ProviderID)
+	if key != "" {
 		if target.ProviderCfg.Dialect == "anthropic" {
 			req.Header.Set("x-api-key", key)
 			req.Header.Set("anthropic-version", "2023-06-01")
@@ -116,6 +122,7 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, pr
 
 	resp, err := c.client.Do(req)
 	if err != nil {
+		c.catalog.RecordTransportError(target.ProviderID, target.UpstreamModel, keyIdx, err)
 		return "", fmt.Errorf("classifier request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -125,8 +132,10 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, pr
 		return "", fmt.Errorf("read classifier response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.catalog.RecordPassiveFailure(target.ProviderID, target.UpstreamModel, keyIdx, resp.StatusCode, catalog.ParseRetryAfterHeader(resp.Header))
 		return "", fmt.Errorf("classifier HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	c.catalog.RecordSuccess(target.ProviderID, target.UpstreamModel, keyIdx)
 
 	rawText, err := extractClassifierText(target.ProviderCfg.Dialect, body)
 	if err != nil {

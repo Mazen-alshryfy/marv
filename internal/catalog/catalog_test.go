@@ -6,14 +6,13 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mwpastore/marv/internal/config"
 )
 
 func TestCatalogDiscoveryAliasingCapabilitiesAnd429(t *testing.T) {
-	// Mock llama.cpp server exposing /v1/models, /props, and /slots.
 	llamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Keyless provider must NOT receive Authorization header.
 		if auth := r.Header.Get("Authorization"); auth != "" {
 			t.Errorf("expected keyless provider request without Authorization header, got %q", auth)
 		}
@@ -30,7 +29,6 @@ func TestCatalogDiscoveryAliasingCapabilitiesAnd429(t *testing.T) {
 	}))
 	defer llamaSrv.Close()
 
-	// Mock vLLM server exposing max_model_len.
 	vllmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer vllm-secret" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -40,16 +38,20 @@ func TestCatalogDiscoveryAliasingCapabilitiesAnd429(t *testing.T) {
 	}))
 	defer vllmSrv.Close()
 
-	// Mock rate-limited cloud server returning 429 on second probe.
+	// Paginated Anthropic /v1/models (page 1 + page 2), then 429 on second sweep.
 	var cloudCalls atomic.Int32
 	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := cloudCalls.Add(1)
-		if n >= 2 {
+		if n >= 3 {
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "rate limited", http.StatusTooManyRequests)
 			return
 		}
-		w.Write([]byte(`{"data":[{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5-5"}]}`))
+		if r.URL.Query().Get("after_id") == "" {
+			w.Write([]byte(`{"data":[{"id":"claude-opus-5-5"}],"has_more":true,"last_id":"claude-opus-5-5"}`))
+			return
+		}
+		w.Write([]byte(`{"data":[{"id":"claude-sonnet-5-5"}],"has_more":false,"last_id":"claude-sonnet-5-5"}`))
 	}))
 	defer cloudSrv.Close()
 
@@ -104,54 +106,173 @@ virtual_providers:
 	}
 	cat.RefreshAll(context.Background())
 
-	// 1. Aliased llama.cpp model discovered with /props capabilities + /slots utilization.
 	aliased, ok := cat.Get("llamacpp[yoshi]/qwen3.8-flash-next")
-	if !ok {
-		t.Fatalf("expected aliased model llamacpp[yoshi]/qwen3.8-flash-next")
+	if !ok || aliased.Status != StatusHealthy || aliased.UpstreamID != "qwen3.8-flash-next-unsloth-ud-iq4_xs-v31" {
+		t.Fatalf("unexpected aliased entry: %+v", aliased)
 	}
-	if aliased.Status != StatusHealthy {
-		t.Fatalf("expected healthy aliased model, got %s (%s)", aliased.Status, aliased.StatusReason)
-	}
-	if aliased.UpstreamID != "qwen3.8-flash-next-unsloth-ud-iq4_xs-v31" {
-		t.Fatalf("expected upstream ID preserved, got %q", aliased.UpstreamID)
-	}
-	if aliased.Capabilities == nil || aliased.Capabilities.Vision == nil || *aliased.Capabilities.Vision {
-		t.Fatalf("expected vision=false discovered from /props, got %+v", aliased.Capabilities)
-	}
-	if aliased.Capabilities.ContextWindow == nil || *aliased.Capabilities.ContextWindow != 32768 {
-		t.Fatalf("expected context_window=32768 from /props, got %+v", aliased.Capabilities)
+	if aliased.Capabilities == nil || aliased.Capabilities.Vision == nil || *aliased.Capabilities.Vision || *aliased.Capabilities.ContextWindow != 32768 {
+		t.Fatalf("unexpected /props capabilities: %+v", aliased.Capabilities)
 	}
 	slots, ok := cat.ProviderSlots("llamacpp[yoshi]")
 	if !ok || slots.Total != 4 || slots.Busy != 2 {
-		t.Fatalf("expected 2/4 busy slots, got %+v (ok=%v)", slots, ok)
+		t.Fatalf("expected 2/4 busy slots, got %+v", slots)
 	}
 
-	// 2. vLLM model discovered with max_model_len=65536.
 	vllmModel, ok := cat.Get("vllm[yoshi]/qwen3.8-27b")
 	if !ok || vllmModel.Status != StatusHealthy || *vllmModel.Capabilities.ContextWindow != 65536 {
 		t.Fatalf("unexpected vLLM entry: %+v", vllmModel)
 	}
 
-	// 3. Anthropic wildcard passthrough + missing routing-referenced model tracked as unhealthy.
+	// Both page 1 (opus) AND page 2 (sonnet) must be discovered healthy!
 	opus, ok := cat.Get("anthropic/claude-opus-5-5")
 	if !ok || !opus.Exposed || opus.Status != StatusHealthy {
 		t.Fatalf("expected healthy exposed anthropic/claude-opus-5-5, got %+v", opus)
 	}
+	sonnet, ok := cat.Get("anthropic/claude-sonnet-5-5")
+	if !ok || !sonnet.Exposed || sonnet.Status != StatusHealthy {
+		t.Fatalf("expected page-2 model anthropic/claude-sonnet-5-5 discovered healthy, got %+v", sonnet)
+	}
 	missing, ok := cat.Get("anthropic/claude-missing-model")
-	if !ok || missing.Status != StatusUnhealthy {
-		t.Fatalf("expected unhealthy tracked anthropic/claude-missing-model, got %+v", missing)
+	if !ok || missing.Status != StatusUnhealthy || missing.Exposed {
+		t.Fatalf("expected unhealthy non-exposed tracked anthropic/claude-missing-model, got %+v", missing)
 	}
 
-	// 4. Second refresh hits 429 on anthropic -> respects Retry-After without flapping opus down!
+	// Second refresh hits 429 on anthropic -> respects Retry-After without flapping opus down.
 	cat.RefreshAll(context.Background())
 	opusAfter429, _ := cat.Get("anthropic/claude-opus-5-5")
 	if opusAfter429.Status != StatusHealthy {
-		t.Fatalf("429 should preserve cached healthy status during backoff, got %s", opusAfter429.Status)
+		t.Fatalf("429 probe should preserve cached healthy status during backoff, got %s", opusAfter429.Status)
 	}
-	// Third immediate refresh must be skipped due to backoff (cloudCalls stays at 2).
 	cat.RefreshAll(context.Background())
-	if got := cloudCalls.Load(); got != 2 {
-		t.Fatalf("expected backoff to suppress 3rd probe, got %d calls", got)
+	if got := cloudCalls.Load(); got != 3 {
+		t.Fatalf("expected probe backoff to suppress 4th call, got %d calls", got)
+	}
+}
+
+func TestPassiveHealthScopedToModelAndKeyAndCapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[{"id":"m-limited"},{"id":"m-fine"}]}`))
+	}))
+	defer srv.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  cloud:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + srv.URL + `
+    keys: ["key-a", "key-b"]
+    passthrough: ["m-limited", "m-fine"]
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	// 1. 429 with huge Retry-After on m-limited MUST NOT bench m-fine AND must clamp backoff!
+	if got := ParseRetryAfter("3600"); got != MaxRetryAfterBackoff {
+		t.Fatalf("expected Retry-After 3600 clamped to %s, got %s", MaxRetryAfterBackoff, got)
+	}
+	cat.RecordPassiveFailure("cloud", "m-limited", 0, http.StatusTooManyRequests, time.Hour)
+
+	limited, _ := cat.Get("cloud/m-limited")
+	fine, _ := cat.Get("cloud/m-fine")
+	if limited.Status != StatusRateLimited {
+		t.Fatalf("expected cloud/m-limited rate_limited, got %s", limited.Status)
+	}
+	if fine.Status != StatusHealthy {
+		t.Fatalf("expected cloud/m-fine to remain healthy, got %s", fine.Status)
+	}
+
+	// 2. Quarantining key-a (401) causes SelectKeyWithIndex to skip key-a and serve key-b.
+	cat.RecordPassiveFailure("cloud", "m-fine", 0, http.StatusUnauthorized, 0)
+	for i := 0; i < 4; i++ {
+		k, idx := cat.SelectKeyWithIndex("cloud")
+		if k != "key-b" || idx != 1 {
+			t.Fatalf("expected quarantined key-a skipped in favor of key-b, got %q (idx=%d)", k, idx)
+		}
+	}
+	// m-fine stays healthy while key-b is still available.
+	fine, _ = cat.Get("cloud/m-fine")
+	if fine.Status != StatusHealthy {
+		t.Fatalf("expected m-fine healthy while key-b unquarantined, got %s", fine.Status)
+	}
+	// Quarantining key-b too marks provider models unhealthy.
+	cat.RecordPassiveFailure("cloud", "m-fine", 1, http.StatusUnauthorized, 0)
+	fine, _ = cat.Get("cloud/m-fine")
+	if fine.Status != StatusUnhealthy {
+		t.Fatalf("expected m-fine unhealthy when all keys quarantined, got %s", fine.Status)
+	}
+	// RecordSuccess clears quarantine and model backoff.
+	cat.RecordSuccess("cloud", "m-fine", 1)
+	fine, _ = cat.Get("cloud/m-fine")
+	if fine.Status != StatusHealthy {
+		t.Fatalf("expected m-fine healthy after RecordSuccess, got %s", fine.Status)
+	}
+
+	// 3. 5xx / 529 / transport errors trip model-scoped unhealthy state.
+	cat.RecordPassiveFailure("cloud", "m-fine", 1, 529, 0)
+	fine, _ = cat.Get("cloud/m-fine")
+	if fine.Status != StatusUnhealthy {
+		t.Fatalf("expected 529 to trip model cooldown, got %s", fine.Status)
+	}
+	cat.RecordSuccess("cloud", "m-fine", 1)
+	cat.RecordTransportError("cloud", "m-fine", 1, context.DeadlineExceeded)
+	fine, _ = cat.Get("cloud/m-fine")
+	if fine.Status != StatusUnhealthy {
+		t.Fatalf("expected transport error to trip model cooldown, got %s", fine.Status)
+	}
+}
+
+func TestConsistentAliasExposureAcrossAvailability(t *testing.T) {
+	var serveModel atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveModel.Load() {
+			w.Write([]byte(`{"data":[{"id":"qwen-v1"}]}`))
+		} else {
+			w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  cloud:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + srv.URL + `
+    aliases:
+      - match: "qwen-*"
+        as: "qwen-internal"
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := New(cfg, nil)
+
+	// Without passthrough on a non-local provider, alias must NEVER become Exposed even when live.
+	serveModel.Store(false)
+	cat.RefreshAll(context.Background())
+	e0, _ := cat.Get("cloud/qwen-internal")
+	serveModel.Store(true)
+	cat.RefreshAll(context.Background())
+	e1, _ := cat.Get("cloud/qwen-internal")
+	if e0.Exposed || e1.Exposed {
+		t.Fatalf("non-local alias without passthrough should stay Exposed=false regardless of hits, got e0=%v e1=%v", e0.Exposed, e1.Exposed)
 	}
 }
 
@@ -159,25 +280,24 @@ func TestFailOpenCapabilityChecks(t *testing.T) {
 	f := false
 	tr := true
 	ctx16k := 16384
+	maxOut4k := 4096
 
-	// Completely unknown capabilities -> fail OPEN.
 	if err := CheckCapabilities(nil, RequestCapabilities{HasImages: true, EstimatedInputTokens: 50000}); err != nil {
 		t.Fatalf("expected unknown capabilities to fail open, got %v", err)
 	}
 	if err := CheckCapabilities(&config.Capabilities{}, RequestCapabilities{HasImages: true, EstimatedInputTokens: 50000}); err != nil {
 		t.Fatalf("expected empty capabilities to fail open, got %v", err)
 	}
-
-	// Known vision=false -> reject image request.
 	if err := CheckCapabilities(&config.Capabilities{Vision: &f}, RequestCapabilities{HasImages: true}); err == nil {
 		t.Fatalf("expected vision=false to reject image request")
 	}
-	// Known vision=true -> accept image request.
 	if err := CheckCapabilities(&config.Capabilities{Vision: &tr}, RequestCapabilities{HasImages: true}); err != nil {
 		t.Fatalf("expected vision=true to allow image request, got %v", err)
 	}
-	// Known context_window=16384 -> reject 20k prompt.
 	if err := CheckCapabilities(&config.Capabilities{ContextWindow: &ctx16k}, RequestCapabilities{EstimatedInputTokens: 12000, RequestedMaxOutput: 8000}); err == nil {
 		t.Fatalf("expected total tokens > context_window to fail")
+	}
+	if err := CheckCapabilities(&config.Capabilities{MaxOutputTokens: &maxOut4k}, RequestCapabilities{RequestedMaxOutput: 8192}); err == nil {
+		t.Fatalf("expected requested max_tokens > max_output_tokens to fail")
 	}
 }

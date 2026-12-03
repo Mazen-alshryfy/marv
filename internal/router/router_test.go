@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mwpastore/marv/internal/catalog"
@@ -11,19 +12,25 @@ import (
 )
 
 type stubClassifier struct {
-	called        int
-	lastTarget    string
-	lastClasses   []string
-	returnClass   string
-	returnErr     error
+	called      int
+	lastTarget  string
+	lastLocal   bool
+	lastClasses []string
+	returnClass string
+	returnErr   error
+	fn          func(target ResolvedTarget, localOnly bool, classes []config.ClassConfig) (string, error)
 }
 
-func (s *stubClassifier) Classify(_ context.Context, target ResolvedTarget, _ string, classes []config.ClassConfig) (string, error) {
+func (s *stubClassifier) Classify(_ context.Context, target ResolvedTarget, localOnly bool, _ string, classes []config.ClassConfig) (string, error) {
 	s.called++
 	s.lastTarget = target.CanonicalID
+	s.lastLocal = localOnly
 	s.lastClasses = make([]string, len(classes))
 	for i, c := range classes {
 		s.lastClasses[i] = c.Name
+	}
+	if s.fn != nil {
+		return s.fn(target, localOnly, classes)
 	}
 	return s.returnClass, s.returnErr
 }
@@ -38,7 +45,6 @@ func loadTestRouter(t *testing.T, relPath string, clf Classifier) (*Router, *cat
 	if err != nil {
 		t.Fatalf("new catalog: %v", err)
 	}
-	// Mark all referenced/configured models healthy by default for routing unit tests.
 	for _, ref := range cfg.ReferencedRealModels() {
 		var caps *config.Capabilities
 		if p := cfg.Providers[ref.Provider]; p != nil {
@@ -61,12 +67,10 @@ func loadTestRouter(t *testing.T, relPath string, clf Classifier) (*Router, *cat
 func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 	clf := &stubClassifier{returnClass: "large"}
 	rt, cat, cfg := loadTestRouter(t, "configs/real-world.yaml", clf)
-	// Also expose a passed-through Anthropic model.
 	cat.SetModelHealthForTest("anthropic/claude-sonnet-5-5", catalog.StatusHealthy, nil)
 
 	key := cfg.VirtualKeys["mike"].Key
 
-	// 1. Rule 1: matches `system-1` -> virtual/system-1 -> typesafe/jev-latest.
 	dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "system-1"})
 	if err != nil {
 		t.Fatalf("route system-1: %v", err)
@@ -75,7 +79,6 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 		t.Fatalf("unexpected system-1 decision: %+v %+v", dec, dec.Candidates)
 	}
 
-	// 2. Known passed-through model must NOT be hijacked by routing.catch_all!
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "anthropic/claude-sonnet-5-5"})
 	if err != nil {
 		t.Fatalf("route direct anthropic: %v", err)
@@ -84,7 +87,6 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 		t.Fatalf("direct model hijacked by catch-all: %+v", dec)
 	}
 
-	// 3. Unknown model string -> routing.catch_all -> virtual/coder -> classifier picks "large" -> strata[yoshi]/qwen3.8-flash-next.
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "auto"})
 	if err != nil {
 		t.Fatalf("route auto: %v", err)
@@ -93,18 +95,294 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 		t.Fatalf("unexpected auto decision: %+v %+v", dec, dec.Candidates)
 	}
 
-	// 4. `virtual/coder:local-only` -> promotes local_fallback classifier (`llamacpp[iapetus]/ternary-bonsai-2.5-27b`)
-	//    AND strips OpenRouter cloud fallback from large class!
 	clf.called = 0
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "virtual/coder:local-only"})
 	if err != nil {
 		t.Fatalf("route virtual/coder:local-only: %v", err)
 	}
-	if dec.ClassifierModel != "llamacpp[iapetus]/ternary-bonsai-2.5-27b" {
-		t.Fatalf("expected local_fallback classifier, got %q", dec.ClassifierModel)
+	if dec.ClassifierModel != "llamacpp[iapetus]/ternary-bonsai-2.5-27b" || !clf.lastLocal {
+		t.Fatalf("expected local_fallback classifier with localOnly=true, got %q local=%v", dec.ClassifierModel, clf.lastLocal)
 	}
 	if len(dec.Candidates) != 1 || !dec.Candidates[0].Local || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
 		t.Fatalf("expected only local candidate under :local-only, got %+v", dec.Candidates)
+	}
+}
+
+func TestTypoedLocalOnlyModifiersFailClosedBeforeCatchAll(t *testing.T) {
+	clf := &stubClassifier{returnClass: "small"}
+	rt, cat, cfg := loadTestRouter(t, "configs/real-world.yaml", clf)
+	key := cfg.VirtualKeys["mike"].Key
+
+	// Register real tagged models including one ending in `:local` to prove legitimate tags still work!
+	cat.SetModelHealthForTest("llamacpp[iapetus]/llama3:8b", catalog.StatusHealthy, nil)
+	cat.SetModelHealthForTest("llamacpp[iapetus]/qwen:local", catalog.StatusHealthy, nil)
+
+	// Every typo'd or unrecognized modifier MUST fail closed with ErrUnknownModifier
+	// and NEVER fall through to routing.catch_all (which would route off-prem!).
+	typos := []string{
+		"virtual/coder:local-onyl",
+		"virtual/coder:lcoal-only",
+		"virtual/coder:local-only:",
+		"virtual/coder:localonly",
+		"virtual/coder:local_only",
+		"virtual/coder:private",
+		"virtual/coder:local-only:extra",
+		"auto:local-onyl",
+		"system-1:local-onyl",
+	}
+	for _, bad := range typos {
+		t.Run(bad, func(t *testing.T) {
+			dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: bad})
+			if !errors.Is(err, config.ErrUnknownModifier) {
+				t.Fatalf("PRIVACY LEAK: %q expected ErrUnknownModifier, got dec=%+v err=%v", bad, dec, err)
+			}
+		})
+	}
+
+	// Legitimate catalog models with colon tags (including `:local`) MUST still work!
+	for _, validTag := range []string{"llamacpp[iapetus]/llama3:8b", "llamacpp[iapetus]/llama3:8b:local-only", "llamacpp[iapetus]/qwen:local"} {
+		t.Run("valid-"+validTag, func(t *testing.T) {
+			dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: validTag})
+			if err != nil {
+				t.Fatalf("expected legitimate tagged model %q to route, got err=%v", validTag, err)
+			}
+			if dec.UsedTopCatchAll {
+				t.Fatalf("expected legitimate tagged model %q not to hit catch_all", validTag)
+			}
+		})
+	}
+}
+
+func TestLazyComplexVirtualFallbackResolution(t *testing.T) {
+	rawYAML := `
+version: 1
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://127.0.0.1:8081
+virtual_keys:
+  k1: { name: k1, key: s1 }
+virtual_providers:
+  virtual:
+    models:
+      inner:
+        type: complex
+        response_model_mode: upstream
+        classifier: { target: local/clf }
+        catch_all: { target: local/inner-ca }
+        classes:
+          - name: ia
+            signals: ["a"]
+            examples: ["a"]
+            route: { target: local/inner-a }
+          - name: ib
+            signals: ["b"]
+            examples: ["b"]
+            route: { target: local/inner-b }
+      outer:
+        type: complex
+        response_model_mode: requested
+        classifier: { target: local/clf }
+        catch_all: { target: local/outer-ca }
+        classes:
+          - name: fast
+            signals: ["fast"]
+            examples: ["hi"]
+            route:
+              target: local/small
+              fallbacks:
+                - target: virtual/inner
+                  weight: 100
+          - name: slow
+            signals: ["slow"]
+            examples: ["deep"]
+            route: { target: local/large }
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	for _, m := range []string{"local/clf", "local/small", "local/large", "local/outer-ca", "local/inner-ca", "local/inner-a", "local/inner-b"} {
+		cat.SetModelHealthForTest(m, catalog.StatusHealthy, nil)
+	}
+
+	clf := &stubClassifier{
+		fn: func(_ ResolvedTarget, _ bool, classes []config.ClassConfig) (string, error) {
+			return classes[0].Name, nil
+		},
+	}
+	rt, err := New(cfg, cat, clf)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	req := Request{VirtualKeySecret: "s1", RequestedModel: "virtual/outer"}
+	dec, err := rt.Route(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Route: %v", err)
+	}
+
+	// Primary is healthy -> inner fallback VM classifier MUST NOT have been invoked!
+	if clf.called != 1 {
+		t.Fatalf("expected exactly 1 classifier call (lazy fallback), got %d", clf.called)
+	}
+	if len(dec.VirtualPath) != 1 || dec.VirtualPath[0] != "virtual/outer" {
+		t.Fatalf("expected VirtualPath=[virtual/outer], got %v", dec.VirtualPath)
+	}
+	if dec.ResponseModelMode != "requested" {
+		t.Fatalf("expected outer response_model_mode=requested preserved, got %q", dec.ResponseModelMode)
+	}
+	if len(dec.Plan) != 2 || dec.Plan[0].Target == nil || dec.Plan[0].Target.CanonicalID != "local/small" || dec.Plan[1].Deferred == nil || dec.Plan[1].Deferred.TargetID != "virtual/inner" {
+		t.Fatalf("unexpected plan: %+v", dec.Plan)
+	}
+
+	// Only when the proxy falls through to the deferred fallback does inner classify run!
+	steps, err := rt.ResolveDeferred(context.Background(), req, dec, dec.Plan[1].Deferred)
+	if err != nil {
+		t.Fatalf("ResolveDeferred: %v", err)
+	}
+	if clf.called != 2 {
+		t.Fatalf("expected 2nd classifier call on lazy fallback expansion, got %d", clf.called)
+	}
+	if len(steps) == 0 || steps[0].Target == nil || steps[0].Target.CanonicalID != "local/inner-a" {
+		t.Fatalf("expected local/inner-a from deferred fallback, got %+v", steps)
+	}
+}
+
+func TestClassifierErrorSanitizedAndFallbackCandidatesTried(t *testing.T) {
+	rawYAML := `
+version: 1
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://127.0.0.1:8081
+virtual_keys:
+  k1: { name: k1, key: s1 }
+virtual_providers:
+  virtual:
+    models:
+      cx:
+        type: complex
+        classifier:
+          target: local/clf-1
+          fallbacks:
+            - target: local/clf-2
+              weight: 100
+        catch_all: { target: local/ca }
+        classes:
+          - name: a
+            signals: ["a"]
+            examples: ["a"]
+            route: { target: local/a }
+          - name: b
+            signals: ["b"]
+            examples: ["b"]
+            route: { target: local/b }
+`
+	cfg, _ := config.Load([]byte(rawYAML), config.LoadOptions{})
+	cat, _ := catalog.New(cfg, nil)
+	for _, m := range []string{"local/clf-1", "local/clf-2", "local/ca", "local/a", "local/b"} {
+		cat.SetModelHealthForTest(m, catalog.StatusHealthy, nil)
+	}
+
+	// 1. Primary classifier fails, fallback classifier clf-2 succeeds!
+	clfFallback := &stubClassifier{
+		fn: func(target ResolvedTarget, _ bool, _ []config.ClassConfig) (string, error) {
+			if target.CanonicalID == "local/clf-1" {
+				return "", errors.New("classifier HTTP 500: db password=hunter2 at 10.0.0.5")
+			}
+			return "b", nil
+		},
+	}
+	rt, _ := New(cfg, cat, clfFallback)
+	dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: "s1", RequestedModel: "virtual/cx"})
+	if err != nil {
+		t.Fatalf("expected fallback classifier to succeed, got %v", err)
+	}
+	if clfFallback.called != 2 || dec.Candidates[0].CanonicalID != "local/b" {
+		t.Fatalf("expected clf-2 fallback -> local/b, got calls=%d cands=%+v", clfFallback.called, dec.Candidates)
+	}
+
+	// 2. Both classifiers fail -> catch_all used, X-Marv-Route has fixed `class=error` with NO secret/URL leak!
+	clfBothFail := &stubClassifier{
+		returnErr: errors.New("classifier HTTP 500: internal: db password=hunter2 at http://10.0.0.5:8080"),
+	}
+	rt2, _ := New(cfg, cat, clfBothFail)
+	dec2, err := rt2.Route(context.Background(), Request{VirtualKeySecret: "s1", RequestedModel: "virtual/cx"})
+	if err != nil {
+		t.Fatalf("expected catch_all recovery on classifier error, got %v", err)
+	}
+	hdr := dec2.FormatRouteHeader()
+	if strings.Contains(hdr, "hunter2") || strings.Contains(hdr, "10.0.0.5") {
+		t.Fatalf("INFO LEAK in X-Marv-Route header: %q", hdr)
+	}
+	if dec2.ClassifierChoice != "error" || !strings.Contains(hdr, "class=error") {
+		t.Fatalf("expected fixed class=error in decision/header, got choice=%q hdr=%q", dec2.ClassifierChoice, hdr)
+	}
+	if !strings.Contains(dec2.ClassifierError, "hunter2") {
+		t.Fatalf("expected diagnostic detail preserved in log-only ClassifierError, got %q", dec2.ClassifierError)
+	}
+
+	// 3. HTTPClassifier pre-egress guard rejects non-local target when localOnly=true!
+	httpClf := NewHTTPClassifier(cat, 0)
+	_, err = httpClf.Classify(context.Background(), ResolvedTarget{
+		CanonicalID: "cloud/clf",
+		Local:       false,
+		ProviderCfg: &config.ProviderConfig{Local: false, BaseURL: "http://127.0.0.1:1"},
+	}, true, "secret", cfg.VirtualProviders["virtual"].Models["cx"].Classes)
+	if !errors.Is(err, ErrLocalOnlyViolation) {
+		t.Fatalf("expected HTTPClassifier pre-egress ErrLocalOnlyViolation, got %v", err)
+	}
+}
+
+func TestLocalFallbackPriorityAndDeduplication(t *testing.T) {
+	rawYAML := `
+version: 1
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://127.0.0.1:8081
+virtual_keys:
+  k1: { name: k1, key: s1 }
+virtual_providers:
+  virtual:
+    models:
+      m:
+        type: simple
+        route:
+          target: local/primary
+          local_fallback: local/fb-priority
+          fallbacks:
+            - target: local/fb-other
+              weight: 50
+            - target: local/fb-priority
+              weight: 50
+`
+	cfg, _ := config.Load([]byte(rawYAML), config.LoadOptions{})
+	cat, _ := catalog.New(cfg, nil)
+	for _, m := range []string{"local/primary", "local/fb-priority", "local/fb-other"} {
+		cat.SetModelHealthForTest(m, catalog.StatusHealthy, nil)
+	}
+	rt, _ := New(cfg, cat, nil)
+	// Force weightedOrder to always pick index 0 (which would put fb-other before fb-priority if shuffled).
+	rt.randFloat = func() float64 { return 0.0 }
+
+	dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: "s1", RequestedModel: "virtual/m:local-only"})
+	if err != nil {
+		t.Fatalf("Route: %v", err)
+	}
+	if len(dec.Candidates) != 3 {
+		t.Fatalf("expected 3 deduplicated candidates, got %d: %+v", len(dec.Candidates), dec.Candidates)
+	}
+	if dec.Candidates[0].CanonicalID != "local/primary" || dec.Candidates[1].CanonicalID != "local/fb-priority" || dec.Candidates[2].CanonicalID != "local/fb-other" {
+		t.Fatalf("expected local_fallback strictly first after primary with no duplicates, got %+v", dec.Candidates)
 	}
 }
 
@@ -115,25 +393,21 @@ func TestLocalOnlyFailClosedMatrix(t *testing.T) {
 	normalKey := cfg.VirtualKeys["normal-user"].Key
 	strictKey := cfg.VirtualKeys["strict-local-user"].Key
 
-	// 1. cloud-with-local-fallback:local-only -> promotes local-box/small-8b.
 	dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: normalKey, RequestedModel: "virtual/cloud-with-local-fallback:local-only"})
 	if err != nil || len(dec.Candidates) != 1 || dec.Candidates[0].CanonicalID != "local-box/small-8b" {
 		t.Fatalf("expected local_fallback promotion, got dec=%+v err=%v", dec, err)
 	}
 
-	// 2. cloud-only-no-fallback:local-only -> MUST fail closed!
 	_, err = rt.Route(context.Background(), Request{VirtualKeySecret: normalKey, RequestedModel: "virtual/cloud-only-no-fallback:local-only"})
 	if !errors.Is(err, ErrLocalOnlyViolation) {
 		t.Fatalf("expected ErrLocalOnlyViolation for cloud-only model, got %v", err)
 	}
 
-	// 3. Virtual key with force_local_only: true enforces local-only even WITHOUT `:local-only` suffix!
 	_, err = rt.Route(context.Background(), Request{VirtualKeySecret: strictKey, RequestedModel: "virtual/cloud-only-no-fallback"})
 	if !errors.Is(err, ErrLocalOnlyViolation) {
 		t.Fatalf("expected ErrLocalOnlyViolation for force_local_only key, got %v", err)
 	}
 
-	// 4. hybrid-complex with force_local_only key -> promotes local classifier AND local_fallback on `heavy` class.
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: strictKey, RequestedModel: "virtual/hybrid-complex"})
 	if err != nil {
 		t.Fatalf("expected hybrid-complex to succeed locally, got %v", err)
@@ -148,8 +422,6 @@ func TestPreClassificationPruningAndCatchAllSemantics(t *testing.T) {
 	rt, cat, cfg := loadTestRouter(t, "configs/testdata/valid-pruning-and-fallback.yaml", clf)
 	key := cfg.VirtualKeys["tester"].Key
 
-	// Scenario A: Image request prunes `small-text` & `tools-text` (vision=false), leaving 1 class (`vision-local`).
-	// Spec v0.3: ALWAYS 2-way classify (sole class vs bail_out)!
 	clf.called = 0
 	clf.returnClass = "vision-local"
 	dec, err := rt.Route(context.Background(), Request{
@@ -166,9 +438,11 @@ func TestPreClassificationPruningAndCatchAllSemantics(t *testing.T) {
 	if dec.Candidates[0].CanonicalID != "local/vision-32k" {
 		t.Fatalf("expected local/vision-32k, got %+v", dec.Candidates)
 	}
+	// Verify pruned classes are attributed to virtual/pruning-lab.
+	if len(dec.PrunedClasses) != 2 || dec.PrunedClasses[0].VirtualModel != "virtual/pruning-lab" {
+		t.Fatalf("expected per-VM PrunedClasses attribution, got %+v", dec.PrunedClasses)
+	}
 
-	// Scenario B: Huge 100k-token prompt prunes ALL 3 classes -> 0 surviving -> skip classifier -> catch_all
-	// WITHOUT capability-checking catch_all (`local/catchall-32k-text` is forwarded as-is!).
 	clf.called = 0
 	dec, err = rt.Route(context.Background(), Request{
 		VirtualKeySecret: key,
@@ -182,11 +456,6 @@ func TestPreClassificationPruningAndCatchAllSemantics(t *testing.T) {
 		t.Fatalf("expected skip classifier -> catch_all without capability block, got called=%d dec=%+v cands=%+v", clf.called, dec, dec.Candidates)
 	}
 
-	// Scenario C: Dead-end prevention!
-	// `tools-text` has primary `local/mid-64k-tools` (unhealthy) and fallback `local/tiny-16k` (tools=false, healthy).
-	// A tool-calling request must prune `tools-text` because its ONLY healthy fallback lacks `tools`!
-	// Meanwhile `vision-local` has primary `local/vision-32k` (unhealthy) and fallback `cloud/claude-200k-vision` (tools=true, healthy),
-	// so `vision-local` SURVIVES health+capability pruning and falls back to `cloud/claude-200k-vision`!
 	cat.SetModelHealthForTest("local/mid-64k-tools", catalog.StatusUnhealthy, nil)
 	cat.SetModelHealthForTest("local/vision-32k", catalog.StatusUnhealthy, nil)
 	clf.called = 0
@@ -204,5 +473,15 @@ func TestPreClassificationPruningAndCatchAllSemantics(t *testing.T) {
 	}
 	if dec.Candidates[0].CanonicalID != "cloud/claude-200k-vision" {
 		t.Fatalf("expected fallback to cloud/claude-200k-vision, got %+v", dec.Candidates)
+	}
+
+	// Direct real model capability rejection returns typed ErrCapabilityMismatch (400 in proxy).
+	_, err = rt.Route(context.Background(), Request{
+		VirtualKeySecret: key,
+		RequestedModel:   "local/tiny-16k",
+		Capabilities:     catalog.RequestCapabilities{HasImages: true},
+	})
+	if !errors.Is(err, ErrCapabilityMismatch) {
+		t.Fatalf("expected ErrCapabilityMismatch on direct real model, got %v", err)
 	}
 }

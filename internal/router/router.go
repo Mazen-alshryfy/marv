@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,15 +24,44 @@ var (
 	ErrLocalOnlyViolation = errors.New("local-only privacy constraint prohibits routing to non-local provider")
 	ErrNoEligibleTarget   = errors.New("no healthy/eligible upstream target available")
 	ErrRoutingLoop        = errors.New("runtime routing loop or max nesting depth exceeded")
+	ErrCapabilityMismatch = errors.New("model does not satisfy request capabilities")
+	ErrDialectMismatch    = errors.New("upstream provider dialect does not match endpoint dialect")
 )
+
+// AuthResult binds an authenticated virtual key to the exact immutable Snapshot
+// it was validated against so auth and routing share a single snapshot view.
+type AuthResult struct {
+	VirtualKeyID string
+	VirtualKey   *config.VirtualKey
+	snapshot     *Snapshot
+	compiledKey  *compiledVirtualKey
+}
+
+// AllowsModel reports whether the authenticated virtual key permits requesting modelID.
+func (a *AuthResult) AllowsModel(modelID string) bool {
+	if a == nil || a.compiledKey == nil || len(a.compiledKey.allowedModels) == 0 {
+		return true
+	}
+	for _, g := range a.compiledKey.allowedModels {
+		if g.Match(modelID) {
+			return true
+		}
+	}
+	return false
+}
 
 // Request represents an incoming inference request ready for routing.
 type Request struct {
+	// Auth may be pre-populated via AuthenticateWithSnapshot to avoid
+	// re-authenticating against a different snapshot.
+	Auth             *AuthResult
 	VirtualKeySecret string
 	RequestedModel   string
-	Headers          map[string]string
-	Capabilities     catalog.RequestCapabilities
-	PromptExcerpt    string
+	// Dialect is the incoming API dialect ("openai" or "anthropic"), or empty to disable dialect pruning.
+	Dialect       string
+	Headers       map[string]string
+	Capabilities  catalog.RequestCapabilities
+	PromptExcerpt string
 }
 
 // ResolvedTarget is a concrete upstream real model to attempt during dispatch.
@@ -43,22 +74,61 @@ type ResolvedTarget struct {
 	IsCatchAll    bool
 }
 
+// DeferredFallback represents a virtual-model fallback whose resolution (including
+// any LLM classification) is deferred until earlier candidates actually fail.
+type DeferredFallback struct {
+	TargetID   string
+	Depth      int
+	IsCatchAll bool
+	Visited    map[string]bool
+}
+
+// PlanStep is an element of the ordered dispatch plan: either a concrete real target
+// or a lazily-resolved virtual-model fallback.
+type PlanStep struct {
+	Target   *ResolvedTarget
+	Deferred *DeferredFallback
+}
+
+// PrunedClass attributes a pre-classification prune to the exact virtual model that pruned it.
+type PrunedClass struct {
+	VirtualModel string `json:"virtual_model"`
+	Class        string `json:"class"`
+	Reason       string `json:"reason"`
+}
+
+// RouteHop records per-virtual-model trace metadata without overwriting earlier hops.
+type RouteHop struct {
+	VirtualModel      string        `json:"virtual_model"`
+	ClassifierModel   string        `json:"classifier_model,omitempty"`
+	ClassifierChoice  string        `json:"classifier_choice,omitempty"`
+	ClassifierError   string        `json:"classifier_error,omitempty"`
+	ClassifierLatency time.Duration `json:"classifier_latency,omitempty"`
+	UsedCatchAll      bool          `json:"used_catch_all,omitempty"`
+	ResponseModelMode string        `json:"response_model_mode,omitempty"`
+}
+
 // Decision captures the full routing outcome and diagnostic trace.
 type Decision struct {
 	VirtualKeyID      string           `json:"virtual_key_id"`
 	RequestedModel    string           `json:"requested_model"`
 	BaseModel         string           `json:"base_model"`
+	RouteModel        string           `json:"route_model,omitempty"` // config-bounded model identity for metrics
 	LocalOnly         bool             `json:"local_only"`
 	MatchedRule       string           `json:"matched_rule,omitempty"`
 	UsedTopCatchAll   bool             `json:"used_top_catch_all,omitempty"`
 	VirtualPath       []string         `json:"virtual_path,omitempty"`
-	PrunedClasses     []string         `json:"pruned_classes,omitempty"`
+	PrunedClasses     []PrunedClass    `json:"pruned_classes,omitempty"`
+	Hops              []RouteHop       `json:"hops,omitempty"`
 	ClassifierModel   string           `json:"classifier_model,omitempty"`
 	ClassifierChoice  string           `json:"classifier_choice,omitempty"`
+	ClassifierError   string           `json:"classifier_error,omitempty"` // log-only, never emitted in response headers
 	ClassifierLatency time.Duration    `json:"classifier_latency,omitempty"`
 	UsedCatchAll      bool             `json:"used_catch_all,omitempty"`
 	ResponseModelMode string           `json:"response_model_mode"`
 	Candidates        []ResolvedTarget `json:"-"`
+	Plan              []PlanStep       `json:"-"`
+	snapshot          *Snapshot
 }
 
 // Snapshot is an immutable compiled routing table swapped atomically via atomic.Pointer.
@@ -86,6 +156,8 @@ type Router struct {
 	snap       atomic.Pointer[Snapshot]
 	catalog    *catalog.Catalog
 	classifier Classifier
+	logger     *slog.Logger
+	celWarned  sync.Map
 	randFloat  func() float64 // injectable for deterministic weighted tests
 }
 
@@ -100,10 +172,18 @@ func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, err
 	r := &Router{
 		catalog:    cat,
 		classifier: clf,
+		logger:     slog.Default(),
 		randFloat:  rand.Float64,
 	}
 	r.snap.Store(s)
 	return r, nil
+}
+
+// SetLogger configures the structured logger used for CEL and routing warnings.
+func (r *Router) SetLogger(logger *slog.Logger) {
+	if logger != nil {
+		r.logger = logger
+	}
 }
 
 // Snapshot returns the current immutable routing snapshot (lock-free).
@@ -112,6 +192,8 @@ func (r *Router) Snapshot() *Snapshot {
 }
 
 // SwapConfig validates, compiles, and atomically swaps in a new routing snapshot.
+// Note: SwapConfig updates the Router's routing snapshot only; the Catalog, proxy
+// transports, and admin HTTP mux continue using the config they were built with.
 func (r *Router) SwapConfig(cfg *config.Config) error {
 	if err := config.Validate(cfg); err != nil {
 		return err
@@ -178,32 +260,55 @@ func compileSnapshot(cfg *config.Config, version uint64) (*Snapshot, error) {
 
 // Authenticate validates a downstream virtual key secret and returns its ID and config.
 func (r *Router) Authenticate(secret string) (string, *config.VirtualKey, error) {
+	auth, err := r.AuthenticateWithSnapshot(secret)
+	if err != nil {
+		return "", nil, err
+	}
+	return auth.VirtualKeyID, auth.VirtualKey, nil
+}
+
+// AuthenticateWithSnapshot validates a downstream virtual key secret against the
+// current immutable snapshot and returns an AuthResult pinned to that snapshot.
+func (r *Router) AuthenticateWithSnapshot(secret string) (*AuthResult, error) {
 	s := r.snap.Load()
 	if len(s.KeyBySecret) == 0 {
-		return "anonymous", &config.VirtualKey{Name: "anonymous"}, nil
+		if !s.Cfg.Server.AllowAnonymous {
+			return nil, ErrUnauthorized
+		}
+		cvk := &compiledVirtualKey{id: "anonymous", cfg: &config.VirtualKey{Name: "anonymous"}}
+		return &AuthResult{
+			VirtualKeyID: cvk.id,
+			VirtualKey:   cvk.cfg,
+			snapshot:     s,
+			compiledKey:  cvk,
+		}, nil
 	}
 	cvk, ok := s.KeyBySecret[secret]
 	if !ok {
-		return "", nil, ErrUnauthorized
+		return nil, ErrUnauthorized
 	}
-	return cvk.id, cvk.cfg, nil
+	return &AuthResult{
+		VirtualKeyID: cvk.id,
+		VirtualKey:   cvk.cfg,
+		snapshot:     s,
+		compiledKey:  cvk,
+	}, nil
 }
 
-// Route executes the full routing pipeline and returns an ordered list of upstream candidates.
+// Route executes the routing pipeline and returns an ordered dispatch plan
+// (concrete candidates plus any lazily-deferred virtual-model fallbacks).
 func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
-	s := r.snap.Load()
-
-	// 1. Authenticate Virtual Key.
-	var cvk *compiledVirtualKey
-	if len(s.KeyBySecret) > 0 {
-		var ok bool
-		cvk, ok = s.KeyBySecret[req.VirtualKeySecret]
-		if !ok {
-			return nil, ErrUnauthorized
+	// 1. Authenticate Virtual Key (reusing pinned snapshot when supplied).
+	auth := req.Auth
+	if auth == nil {
+		var err error
+		auth, err = r.AuthenticateWithSnapshot(req.VirtualKeySecret)
+		if err != nil {
+			return nil, err
 		}
-	} else {
-		cvk = &compiledVirtualKey{id: "anonymous", cfg: &config.VirtualKey{}}
 	}
+	s := auth.snapshot
+	cvk := auth.compiledKey
 
 	// 2. Parse requested model + strict right-hand `:local-only` modifier.
 	baseModel, localOnly, err := config.ParseRequestedModel(req.RequestedModel)
@@ -220,20 +325,25 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		BaseModel:         baseModel,
 		LocalOnly:         localOnly,
 		ResponseModelMode: s.Cfg.Server.ResponseModelMode,
+		snapshot:          s,
 	}
 
-	// 3. Enforce per-key allowed_models policy (matched against baseModel).
-	if len(cvk.allowedModels) > 0 {
-		allowed := false
-		for _, g := range cvk.allowedModels {
-			if g.Match(baseModel) {
-				allowed = true
-				break
-			}
+	// 2b. Fail-closed modifier check (§2.7): if baseModel has a trailing `:suffix`
+	// and is NOT an explicitly known virtual or catalog model (so `ollama/llama3:8b`
+	// and `prov/model:local` still work when actually known), reject with 400 rather
+	// than letting a typo'd `:local-onyl` / `:lcoal-only` / `:local-only:` fall
+	// through to CEL rules or `routing.catch_all`.
+	_, isKnownVM := s.VirtualModels[baseModel]
+	isKnownExposed := r.catalog.IsKnownExposedModel(baseModel)
+	if !isKnownVM && !isKnownExposed {
+		if suffix, hasColon := config.HasTrailingColonSuffix(baseModel); hasColon {
+			return dec, fmt.Errorf("%w: unrecognized modifier suffix %q in %q (supported modifier: ':local-only')", config.ErrUnknownModifier, suffix, req.RequestedModel)
 		}
-		if !allowed {
-			return dec, fmt.Errorf("%w: %q", ErrModelNotAllowed, baseModel)
-		}
+	}
+
+	// 3. Enforce per-key allowed_models policy (matched against baseModel prior to rule/catch_all rewriting).
+	if !auth.AllowsModel(baseModel) {
+		return dec, fmt.Errorf("%w: %q", ErrModelNotAllowed, baseModel)
 	}
 
 	// 4. Evaluate top-level CEL routing rules (first match wins).
@@ -242,7 +352,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	if headers == nil {
 		headers = map[string]string{}
 	}
-	for _, cr := range s.Rules {
+	for i, cr := range s.Rules {
 		if !cr.cfg.Scope.Matches(cvk.id) {
 			continue
 		}
@@ -253,6 +363,11 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 			"local_only":  localOnly,
 		})
 		if err != nil {
+			warnKey := fmt.Sprintf("%d:%s", i, cr.cfg.Name)
+			if _, loaded := r.celWarned.LoadOrStore(warnKey, struct{}{}); !loaded {
+				r.logger.Warn("CEL routing rule evaluation error (logged once per rule)",
+					"rule", cr.cfg.Name, "expr", cr.cfg.When, "error", err.Error())
+			}
 			continue
 		}
 		if matched, ok := out.Value().(bool); ok && matched {
@@ -265,9 +380,9 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	// 5. If no rule matched: check if baseModel is a known exposed real or virtual model;
 	// otherwise apply top-level routing.catch_all (spec v0.3).
 	if targetID == "" {
-		if _, isVM := s.VirtualModels[baseModel]; isVM {
+		if isKnownVM {
 			targetID = baseModel
-		} else if r.catalog.IsKnownExposedModel(baseModel) {
+		} else if isKnownExposed {
 			targetID = baseModel
 		} else if s.Cfg.Routing.CatchAll != "" {
 			targetID = s.Cfg.Routing.CatchAll
@@ -276,31 +391,82 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 			return dec, fmt.Errorf("%w: %q", ErrModelNotFound, baseModel)
 		}
 	}
+	dec.RouteModel = targetID
 
 	// 6. Resolve target (real or virtual DAG) with visited-set and max_nesting_depth guard.
 	visited := make(map[string]bool)
-	candidates, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false)
+	plan, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false)
 	if err != nil {
 		return dec, err
 	}
-	if len(candidates) == 0 {
+	if len(plan) == 0 {
 		if dec.LocalOnly {
 			return dec, fmt.Errorf("%w: no local target available for %q", ErrLocalOnlyViolation, req.RequestedModel)
 		}
 		return dec, fmt.Errorf("%w: %q", ErrNoEligibleTarget, targetID)
 	}
 
-	// Final defense-in-depth invariant: NEVER return a non-local target when LocalOnly is set!
-	if dec.LocalOnly {
-		for _, c := range candidates {
-			if !c.Local {
-				return dec, fmt.Errorf("%w: invariant guard blocked non-local target %q", ErrLocalOnlyViolation, c.CanonicalID)
-			}
-		}
+	// Final defense-in-depth invariant: NEVER return a non-local concrete target when LocalOnly is set!
+	if err := enforceLocalOnlyPlan(dec.LocalOnly, plan); err != nil {
+		return dec, err
 	}
 
-	dec.Candidates = candidates
+	dec.Plan = plan
+	dec.Candidates = concreteCandidates(plan)
 	return dec, nil
+}
+
+// ResolveDeferred lazily resolves a deferred virtual-model fallback when earlier
+// candidates in dec.Plan have failed prior to first byte.
+func (r *Router) ResolveDeferred(ctx context.Context, req Request, dec *Decision, df *DeferredFallback) ([]PlanStep, error) {
+	if dec == nil || df == nil {
+		return nil, ErrNoEligibleTarget
+	}
+	s := dec.snapshot
+	if s == nil {
+		s = r.snap.Load()
+	}
+	visited := copyVisited(df.Visited)
+	steps, err := r.resolveTarget(ctx, s, df.TargetID, req, dec, visited, df.Depth, df.IsCatchAll)
+	if err != nil {
+		return nil, err
+	}
+	if err := enforceLocalOnlyPlan(dec.LocalOnly, steps); err != nil {
+		return nil, err
+	}
+	return steps, nil
+}
+
+func enforceLocalOnlyPlan(localOnly bool, plan []PlanStep) error {
+	if !localOnly {
+		return nil
+	}
+	for _, st := range plan {
+		if st.Target != nil && !st.Target.Local {
+			return fmt.Errorf("%w: invariant guard blocked non-local target %q", ErrLocalOnlyViolation, st.Target.CanonicalID)
+		}
+	}
+	return nil
+}
+
+func concreteCandidates(plan []PlanStep) []ResolvedTarget {
+	var out []ResolvedTarget
+	for _, st := range plan {
+		if st.Target != nil {
+			out = append(out, *st.Target)
+		}
+	}
+	return out
+}
+
+func copyVisited(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 func (r *Router) resolveTarget(
@@ -312,7 +478,7 @@ func (r *Router) resolveTarget(
 	visited map[string]bool,
 	depth int,
 	isCatchAll bool,
-) ([]ResolvedTarget, error) {
+) ([]PlanStep, error) {
 	if vm, isVM := s.VirtualModels[targetID]; isVM {
 		if visited[targetID] {
 			return nil, fmt.Errorf("%w: cycle at %q", ErrRoutingLoop, targetID)
@@ -330,7 +496,11 @@ func (r *Router) resolveTarget(
 
 		switch vm.Type {
 		case "simple":
-			return r.resolveRouteSpec(ctx, s, vm.Route, req, dec, visited, depth+1, isCatchAll)
+			dec.Hops = append(dec.Hops, RouteHop{
+				VirtualModel:      targetID,
+				ResponseModelMode: vm.ResponseModelMode,
+			})
+			return r.resolveRouteSpec(ctx, s, vm.Route, req, dec, visited, depth+1, isCatchAll, req.Dialect)
 		case "complex":
 			return r.resolveComplex(ctx, s, targetID, vm, req, dec, visited, depth)
 		default:
@@ -343,13 +513,16 @@ func (r *Router) resolveTarget(
 	if err != nil {
 		return nil, err
 	}
+	if req.Dialect != "" && rt.ProviderCfg != nil && rt.ProviderCfg.Dialect != req.Dialect {
+		return nil, fmt.Errorf("%w: model %q uses dialect %q, endpoint expects %q", ErrDialectMismatch, rt.CanonicalID, rt.ProviderCfg.Dialect, req.Dialect)
+	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
 	if !isCatchAll {
 		if err := r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", ErrCapabilityMismatch, err)
 		}
 	}
-	return []ResolvedTarget{rt}, nil
+	return []PlanStep{{Target: &rt}}, nil
 }
 
 func (r *Router) resolveComplex(
@@ -361,9 +534,16 @@ func (r *Router) resolveComplex(
 	dec *Decision,
 	visited map[string]bool,
 	depth int,
-) ([]ResolvedTarget, error) {
-	// 1. Resolve classifier target (honoring :local-only + local_fallback -> fail closed if none!).
-	clfCandidates, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, true)
+) ([]PlanStep, error) {
+	hop := RouteHop{
+		VirtualModel:      vmID,
+		ResponseModelMode: vm.ResponseModelMode,
+	}
+
+	// 1. Resolve classifier targets (honoring :local-only + local_fallback -> fail closed if none!).
+	// Classifiers speak both OpenAI and Anthropic natively, so do NOT filter by request dialect.
+	clfPlan, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, true, "")
+	clfCandidates := concreteCandidates(clfPlan)
 	clfAvailable := err == nil && len(clfCandidates) > 0
 	if dec.LocalOnly && !clfAvailable {
 		return nil, fmt.Errorf("%w: complex model %q has no healthy local classifier", ErrLocalOnlyViolation, vmID)
@@ -371,13 +551,17 @@ func (r *Router) resolveComplex(
 
 	// 2. Pre-classification candidate pruning (spec v0.3):
 	//    - Capabilities (fail-open): checked on class PRIMARY target ONLY.
-	//    - Health: class survives if primary is healthy OR at least one fallback is BOTH healthy AND capable.
+	//    - Health + dialect: class survives if primary is usable OR at least one fallback is usable+capable.
 	//    - :local-only: non-local targets pruned first (promoting local_fallback if present).
 	var surviving []config.ClassConfig
 	for _, cls := range vm.Classes {
 		ok, reason := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1)
 		if !ok {
-			dec.PrunedClasses = append(dec.PrunedClasses, fmt.Sprintf("%s:%s", cls.Name, reason))
+			dec.PrunedClasses = append(dec.PrunedClasses, PrunedClass{
+				VirtualModel: vmID,
+				Class:        cls.Name,
+				Reason:       reason,
+			})
 			continue
 		}
 		surviving = append(surviving, cls)
@@ -388,50 +572,80 @@ func (r *Router) resolveComplex(
 	//    - 1 surviving -> ALWAYS 2-way classify (sole class vs bail_out -> catch_all).
 	//    - >=2 surviving -> classify across surviving classes + bail_out -> catch_all.
 	if len(surviving) == 0 {
+		hop.UsedCatchAll = true
+		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
 	}
 
 	if !clfAvailable {
-		// Non-local-only mode: classifier unavailable -> fall back to catch_all.
+		hop.UsedCatchAll = true
+		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
 	}
 
-	clfTarget := clfCandidates[0]
-	dec.ClassifierModel = clfTarget.CanonicalID
+	// Try all healthy classifier candidates in order before bailing out to catch_all.
+	var choice string
+	var clfErr error
+	var totalLatency time.Duration
+	for _, clfTarget := range clfCandidates {
+		hop.ClassifierModel = clfTarget.CanonicalID
+		dec.ClassifierModel = clfTarget.CanonicalID
 
-	clfCtx, cancel := context.WithTimeout(ctx, s.Cfg.Server.Timeouts.Classifier.Duration)
-	start := time.Now()
-	choice, clfErr := r.classifier.Classify(clfCtx, clfTarget, req.PromptExcerpt, surviving)
-	dec.ClassifierLatency = time.Since(start)
-	cancel()
+		clfCtx, cancel := context.WithTimeout(ctx, s.Cfg.Server.Timeouts.Classifier.Duration)
+		start := time.Now()
+		c, err := r.classifier.Classify(clfCtx, clfTarget, dec.LocalOnly, req.PromptExcerpt, surviving)
+		totalLatency += time.Since(start)
+		cancel()
+
+		if err == nil {
+			choice = c
+			clfErr = nil
+			break
+		}
+		clfErr = err
+		if errors.Is(err, ErrLocalOnlyViolation) {
+			return nil, err
+		}
+	}
+	hop.ClassifierLatency = totalLatency
+	dec.ClassifierLatency = totalLatency
 
 	if clfErr != nil || choice == BailOutClass {
 		if clfErr != nil {
-			dec.ClassifierChoice = "error:" + clfErr.Error()
+			// Fixed safe token in headers; keep raw upstream/transport error in log-only field!
+			hop.ClassifierChoice = "error"
+			hop.ClassifierError = clfErr.Error()
+			dec.ClassifierChoice = "error"
+			dec.ClassifierError = clfErr.Error()
 		} else {
+			hop.ClassifierChoice = BailOutClass
 			dec.ClassifierChoice = BailOutClass
 		}
+		hop.UsedCatchAll = true
+		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
 	}
 
+	hop.ClassifierChoice = choice
 	dec.ClassifierChoice = choice
+	dec.Hops = append(dec.Hops, hop)
+
 	for _, cls := range surviving {
 		if cls.Name == choice {
-			cands, err := r.resolveRouteSpec(ctx, s, cls.Route, req, dec, visited, depth+1, false)
-			if err != nil || len(cands) == 0 {
-				// Defensive recovery: if the chosen class somehow fails resolution, fall back to catch_all.
+			steps, err := r.resolveRouteSpec(ctx, s, cls.Route, req, dec, visited, depth+1, false, req.Dialect)
+			if err != nil || len(steps) == 0 {
 				dec.UsedCatchAll = true
-				return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true)
+				return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
 			}
-			return cands, nil
+			return steps, nil
 		}
 	}
 
 	dec.UsedCatchAll = true
-	return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true)
+	return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect)
 }
 
 func (r *Router) classEligibleForClassification(
@@ -455,7 +669,6 @@ func (r *Router) classEligibleForClassification(
 		if r.virtualModelReachable(s, pruned.Target, nestedVM, req, localOnly, visited, depth) {
 			return true, ""
 		}
-		// Check if any fallback is healthy AND capable.
 		if r.hasHealthyCapableFallback(s, pruned, req, localOnly) {
 			return true, ""
 		}
@@ -468,12 +681,15 @@ func (r *Router) classEligibleForClassification(
 		return false, "capability:" + err.Error()
 	}
 
-	// Rule B: Health checked on PRIMARY OR at least one healthy+capable fallback.
-	if r.isTargetHealthy(pruned.Target) {
+	// Rule B: Dialect & Health checked on PRIMARY OR at least one healthy+capable+compatible fallback.
+	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) && r.isTargetHealthy(pruned.Target) {
 		return true, ""
 	}
 	if r.hasHealthyCapableFallback(s, pruned, req, localOnly) {
 		return true, ""
+	}
+	if !r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) {
+		return false, "dialect_mismatch"
 	}
 	return false, "unhealthy"
 }
@@ -496,7 +712,7 @@ func (r *Router) virtualModelReachable(
 	if vm.Type == "complex" {
 		if localOnly {
 			clf := pruneRouteForLocalOnly(s, vm.Classifier, true)
-			if clf == nil || clf.Target == "" || !r.isTargetHealthy(clf.Target) {
+			if clf == nil || clf.Target == "" || !r.hasAnyHealthyTarget(s, clf, "") {
 				return false
 			}
 		}
@@ -505,32 +721,74 @@ func (r *Router) virtualModelReachable(
 				return true
 			}
 		}
-		// Catch-all is never capability-checked, only local-only & health checked.
 		ca := pruneRouteForLocalOnly(s, vm.CatchAll, localOnly)
-		return ca != nil && ca.Target != "" && r.isTargetHealthy(ca.Target)
+		return ca != nil && ca.Target != "" && r.hasAnyHealthyTarget(s, ca, req.Dialect)
 	}
 	pruned := pruneRouteForLocalOnly(s, vm.Route, localOnly)
-	return pruned != nil && pruned.Target != "" && r.isTargetHealthy(pruned.Target)
+	return pruned != nil && pruned.Target != "" && r.hasAnyHealthyTarget(s, pruned, req.Dialect)
 }
 
-func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *config.RouteSpec, req Request, localOnly bool) bool {
-	for _, fb := range route.Fallbacks {
-		if localOnly && !r.isTargetLocal(s, fb.Target) {
-			continue
+func (r *Router) hasAnyHealthyTarget(s *Snapshot, pruned *prunedRoute, dialect string) bool {
+	if pruned == nil {
+		return false
+	}
+	check := func(t string) bool {
+		if t == "" {
+			return false
 		}
-		if !r.isTargetHealthy(fb.Target) {
-			continue
+		if _, isVM := s.VirtualModels[t]; isVM {
+			return true
 		}
-		if err := r.checkTargetCapabilities(fb.Target, req.Capabilities); err != nil {
-			continue
-		}
+		return r.isTargetDialectCompatible(s, t, dialect) && r.isTargetHealthy(t)
+	}
+	if check(pruned.Target) || check(pruned.PriorityFallback) {
 		return true
+	}
+	for _, fb := range pruned.Fallbacks {
+		if check(fb.Target) {
+			return true
+		}
 	}
 	return false
 }
 
-// resolveRouteSpec converts a RouteSpec into an ordered slice of concrete upstream candidates:
-// primary first (if healthy & capable, or unchecked if catch_all), followed by weighted fallbacks.
+func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req Request, localOnly bool) bool {
+	check := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		if _, isVM := s.VirtualModels[target]; isVM {
+			return true
+		}
+		if localOnly && !r.isTargetLocal(s, target) {
+			return false
+		}
+		if !r.isTargetDialectCompatible(s, target, req.Dialect) {
+			return false
+		}
+		if !r.isTargetHealthy(target) {
+			return false
+		}
+		if err := r.checkTargetCapabilities(target, req.Capabilities); err != nil {
+			return false
+		}
+		return true
+	}
+	if check(route.PriorityFallback) {
+		return true
+	}
+	for _, fb := range route.Fallbacks {
+		if check(fb.Target) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveRouteSpec converts a RouteSpec into an ordered slice of PlanSteps:
+// primary first (resolved immediately), followed by priority local_fallback (if any),
+// followed by weighted fallbacks (concrete real models resolved immediately, virtual
+// models deferred lazily unless no earlier candidate survived).
 func (r *Router) resolveRouteSpec(
 	ctx context.Context,
 	s *Snapshot,
@@ -540,7 +798,8 @@ func (r *Router) resolveRouteSpec(
 	visited map[string]bool,
 	depth int,
 	isCatchAll bool,
-) ([]ResolvedTarget, error) {
+	dialect string,
+) ([]PlanStep, error) {
 	pruned := pruneRouteForLocalOnly(s, route, dec.LocalOnly)
 	if pruned == nil || pruned.Target == "" {
 		if dec.LocalOnly {
@@ -549,28 +808,71 @@ func (r *Router) resolveRouteSpec(
 		return nil, ErrNoEligibleTarget
 	}
 
-	var out []ResolvedTarget
+	var out []PlanStep
+	seenReal := make(map[string]struct{})
 
-	// Try primary target first.
-	if _, isVM := s.VirtualModels[pruned.Target]; isVM {
-		cands, err := r.resolveTarget(ctx, s, pruned.Target, req, dec, visited, depth, isCatchAll)
-		if err == nil {
-			out = append(out, cands...)
+	appendReal := func(target string) {
+		if _, dup := seenReal[target]; dup {
+			return
 		}
-	} else {
-		if rt, err := r.resolveRealTarget(s, pruned.Target, dec.LocalOnly, isCatchAll); err == nil {
-			capOK := isCatchAll || r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities) == nil
-			if capOK && r.isTargetHealthy(rt.CanonicalID) {
-				out = append(out, rt)
-			}
+		rt, err := r.resolveRealTarget(s, target, dec.LocalOnly, isCatchAll)
+		if err != nil {
+			return
+		}
+		if dialect != "" && rt.ProviderCfg != nil && rt.ProviderCfg.Dialect != dialect {
+			return
+		}
+		capOK := isCatchAll || r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities) == nil
+		if capOK && r.isTargetHealthy(rt.CanonicalID) {
+			seenReal[target] = struct{}{}
+			out = append(out, PlanStep{Target: &rt})
 		}
 	}
 
-	// Append eligible fallbacks ordered by weighted random draw without replacement.
+	// 1. Primary target (resolved eagerly because it is the active route).
+	if _, isVM := s.VirtualModels[pruned.Target]; isVM {
+		steps, err := r.resolveTarget(ctx, s, pruned.Target, req, dec, visited, depth, isCatchAll)
+		if err == nil {
+			for _, st := range steps {
+				if st.Target != nil {
+					seenReal[st.Target.CanonicalID] = struct{}{}
+				}
+				out = append(out, st)
+			}
+		}
+	} else {
+		appendReal(pruned.Target)
+	}
+
+	// 2. Priority local_fallback (strictly FIRST among fallbacks, never shuffled).
+	if pruned.PriorityFallback != "" {
+		if _, isVM := s.VirtualModels[pruned.PriorityFallback]; isVM {
+			if len(out) == 0 {
+				if steps, err := r.resolveTarget(ctx, s, pruned.PriorityFallback, req, dec, visited, depth, isCatchAll); err == nil {
+					out = append(out, steps...)
+				}
+			} else {
+				out = append(out, PlanStep{Deferred: &DeferredFallback{
+					TargetID:   pruned.PriorityFallback,
+					Depth:      depth,
+					IsCatchAll: isCatchAll,
+					Visited:    copyVisited(visited),
+				}})
+			}
+		} else {
+			appendReal(pruned.PriorityFallback)
+		}
+	}
+
+	// 3. Weighted fallbacks: concrete real models added directly; virtual models
+	// deferred lazily whenever at least one earlier candidate already exists!
 	var eligibleFB []config.FallbackTarget
 	for _, fb := range pruned.Fallbacks {
 		if _, isVM := s.VirtualModels[fb.Target]; isVM {
 			eligibleFB = append(eligibleFB, fb)
+			continue
+		}
+		if dialect != "" && !r.isTargetDialectCompatible(s, fb.Target, dialect) {
 			continue
 		}
 		if !r.isTargetHealthy(fb.Target) {
@@ -585,22 +887,38 @@ func (r *Router) resolveRouteSpec(
 	orderedFB := r.weightedOrder(eligibleFB)
 	for _, fb := range orderedFB {
 		if _, isVM := s.VirtualModels[fb.Target]; isVM {
-			if cands, err := r.resolveTarget(ctx, s, fb.Target, req, dec, visited, depth, isCatchAll); err == nil {
-				out = append(out, cands...)
+			if len(out) == 0 {
+				// Primary produced no candidate, so resolve this fallback VM now.
+				if steps, err := r.resolveTarget(ctx, s, fb.Target, req, dec, visited, depth, isCatchAll); err == nil {
+					for _, st := range steps {
+						if st.Target != nil {
+							seenReal[st.Target.CanonicalID] = struct{}{}
+						}
+						out = append(out, st)
+					}
+				}
+			} else {
+				// Defer VM fallback resolution (and its classifier call!) until needed.
+				out = append(out, PlanStep{Deferred: &DeferredFallback{
+					TargetID:   fb.Target,
+					Depth:      depth,
+					IsCatchAll: isCatchAll,
+					Visited:    copyVisited(visited),
+				}})
 			}
 			continue
 		}
-		if rt, err := r.resolveRealTarget(s, fb.Target, dec.LocalOnly, isCatchAll); err == nil {
-			out = append(out, rt)
-		}
+		appendReal(fb.Target)
 	}
 
 	// For catch_all, even if health check hasn't marked primary healthy yet, send it along
-	// so the upstream error (if any) surfaces verbatim downstream per spec v0.3!
+	// (if dialect-compatible) so the upstream error (if any) surfaces verbatim downstream per spec v0.3!
 	if isCatchAll && len(out) == 0 {
 		if _, isVM := s.VirtualModels[pruned.Target]; !isVM {
 			if rt, err := r.resolveRealTarget(s, pruned.Target, dec.LocalOnly, true); err == nil {
-				out = append(out, rt)
+				if dialect == "" || (rt.ProviderCfg != nil && rt.ProviderCfg.Dialect == dialect) {
+					out = append(out, PlanStep{Target: &rt})
+				}
 			}
 		}
 	}
@@ -614,14 +932,23 @@ func (r *Router) resolveRouteSpec(
 	return out, nil
 }
 
+type prunedRoute struct {
+	Target           string
+	PriorityFallback string // promoted local_fallback kept strictly before weighted fallbacks
+	Fallbacks        []config.FallbackTarget
+}
+
 // pruneRouteForLocalOnly strips all non-local targets when localOnly is true,
-// promoting `local_fallback` cleanly when present.
-func pruneRouteForLocalOnly(s *Snapshot, route *config.RouteSpec, localOnly bool) *config.RouteSpec {
+// promoting `local_fallback` strictly first (without shuffling or duplicating it).
+func pruneRouteForLocalOnly(s *Snapshot, route *config.RouteSpec, localOnly bool) *prunedRoute {
 	if route == nil {
 		return nil
 	}
 	if !localOnly {
-		return route
+		return &prunedRoute{
+			Target:    route.Target,
+			Fallbacks: route.Fallbacks,
+		}
 	}
 
 	isLocalTarget := func(target string) bool {
@@ -629,7 +956,6 @@ func pruneRouteForLocalOnly(s *Snapshot, route *config.RouteSpec, localOnly bool
 			return false
 		}
 		if _, isVM := s.VirtualModels[target]; isVM {
-			// Virtual models are pruned recursively at evaluation time.
 			return true
 		}
 		ref, err := config.ParseModelRef(target)
@@ -640,26 +966,43 @@ func pruneRouteForLocalOnly(s *Snapshot, route *config.RouteSpec, localOnly bool
 		return ok && p.Local
 	}
 
-	out := &config.RouteSpec{}
+	out := &prunedRoute{}
 	if isLocalTarget(route.Target) {
 		out.Target = route.Target
 	}
 
-	// Keep any local fallbacks.
-	var localFBs []config.FallbackTarget
-	for _, fb := range route.Fallbacks {
-		if isLocalTarget(fb.Target) {
-			localFBs = append(localFBs, fb)
+	// Promote explicit `local_fallback`:
+	// - If primary was pruned, local_fallback becomes the primary Target.
+	// - If primary survived and local_fallback differs, local_fallback becomes PriorityFallback
+	//   (tried strictly first before weighted fallbacks).
+	localFB := ""
+	if route.LocalFallback != "" && isLocalTarget(route.LocalFallback) {
+		localFB = route.LocalFallback
+		if out.Target == "" {
+			out.Target = localFB
+		} else if localFB != out.Target {
+			out.PriorityFallback = localFB
 		}
 	}
 
-	// Promote explicit `local_fallback` when primary was pruned (or add as first local fallback).
-	if route.LocalFallback != "" && isLocalTarget(route.LocalFallback) {
-		if out.Target == "" {
-			out.Target = route.LocalFallback
-		} else if route.LocalFallback != out.Target {
-			localFBs = append([]config.FallbackTarget{{Target: route.LocalFallback, Weight: 100}}, localFBs...)
+	// Keep remaining local fallbacks, deduplicating against Target and PriorityFallback.
+	var localFBs []config.FallbackTarget
+	seen := map[string]struct{}{}
+	if out.Target != "" {
+		seen[out.Target] = struct{}{}
+	}
+	if out.PriorityFallback != "" {
+		seen[out.PriorityFallback] = struct{}{}
+	}
+	for _, fb := range route.Fallbacks {
+		if !isLocalTarget(fb.Target) {
+			continue
 		}
+		if _, dup := seen[fb.Target]; dup {
+			continue
+		}
+		seen[fb.Target] = struct{}{}
+		localFBs = append(localFBs, fb)
 	}
 
 	// If primary was pruned and no local_fallback existed, promote first local fallback if any.
@@ -707,6 +1050,18 @@ func (r *Router) isTargetLocal(s *Snapshot, target string) bool {
 	}
 	p, ok := s.Cfg.Providers[ref.Provider]
 	return ok && p.Local
+}
+
+func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, dialect string) bool {
+	if dialect == "" {
+		return true
+	}
+	ref, err := config.ParseModelRef(target)
+	if err != nil {
+		return false
+	}
+	p, ok := s.Cfg.Providers[ref.Provider]
+	return ok && p.Dialect == dialect
 }
 
 func (r *Router) isTargetHealthy(canonicalID string) bool {
@@ -761,7 +1116,8 @@ func (r *Router) weightedOrder(items []config.FallbackTarget) []config.FallbackT
 	return out
 }
 
-// FormatRouteHeader formats a compact routing decision summary for X-Marv-Route.
+// FormatRouteHeader formats a compact, safe routing decision summary for X-Marv-Route.
+// Upstream error bodies and internal URLs are NEVER emitted here.
 func (d *Decision) FormatRouteHeader() string {
 	var parts []string
 	if d.MatchedRule != "" {

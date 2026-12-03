@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,48 +24,85 @@ import (
 	"github.com/mwpastore/marv/internal/tokenest"
 )
 
-const maxRequestBodyBytes = 32 * 1024 * 1024 // 32 MiB
+const (
+	maxRequestBodyBytes  = 32 * 1024 * 1024 // 32 MiB
+	maxResponseBodyBytes = 32 * 1024 * 1024 // 32 MiB
+)
+
+var (
+	errStreamIdleTimeout = errors.New("upstream SSE stream idle timeout exceeded")
+	errModelKeyNotFound  = errors.New("top-level model field not found")
+)
 
 // Server wires the inference data plane and isolated admin control plane.
 type Server struct {
-	router    *router.Router
-	catalog   *catalog.Catalog
-	estimator *tokenest.Estimator
-	telemetry *telemetry.Collector
-	client    *http.Client
+	router          *router.Router
+	catalog         *catalog.Catalog
+	estimator       *tokenest.Estimator
+	telemetry       *telemetry.Collector
+	streamClient    *http.Client
+	nonStreamClient *http.Client
+	nonStreamTTL    time.Duration
+	streamIdleTTL   time.Duration
 }
 
 func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Server {
 	cfg := rt.Snapshot().Cfg
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   cfg.Server.Timeouts.Dial.Duration,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+	dialFn := (&net.Dialer{
+		Timeout:   cfg.Server.Timeouts.Dial.Duration,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+
+	// Streaming requests apply TTFT as ResponseHeaderTimeout (first response byte/header).
+	streamTransport := &http.Transport{
+		DialContext:           dialFn,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: cfg.Server.Timeouts.TTFT.Duration,
 		DisableCompression:    false,
 	}
+	// Non-streaming requests send headers only after generation completes, so do NOT apply TTFT
+	// as ResponseHeaderTimeout; rely on the much longer non_stream context budget instead.
+	nonStreamTransport := &http.Transport{
+		DialContext:           dialFn,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 0,
+		DisableCompression:    false,
+	}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	nonStreamTTL := cfg.Server.Timeouts.NonStream.Duration
+	if nonStreamTTL <= 0 {
+		nonStreamTTL = 10 * time.Minute
+	}
+	streamIdleTTL := cfg.Server.Timeouts.StreamIdle.Duration
+	if streamIdleTTL <= 0 {
+		streamIdleTTL = 60 * time.Second
+	}
+
 	return &Server{
-		router:    rt,
-		catalog:   cat,
-		estimator: tokenest.New(),
-		telemetry: tel,
-		client: &http.Client{
-			Transport: transport,
-			// Never follow redirects upstream (prevents local -> off-prem redirect leak).
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		router:          rt,
+		catalog:         cat,
+		estimator:       tokenest.New(),
+		telemetry:       tel,
+		streamClient:    &http.Client{Transport: streamTransport, CheckRedirect: noRedirect},
+		nonStreamClient: &http.Client{Transport: nonStreamTransport, CheckRedirect: noRedirect},
+		nonStreamTTL:    nonStreamTTL,
+		streamIdleTTL:   streamIdleTTL,
 	}
 }
 
 // DataHandler returns the HTTP mux for the client-facing inference data plane.
+// Also serves unauthenticated /healthz and /readyz probes so Kubernetes kubelet
+// probes work without exposing the isolated admin listener.
 func (s *Server) DataHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /v1/models", s.handleListModels)
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, "openai", "/v1/chat/completions")
@@ -78,18 +116,8 @@ func (s *Server) DataHandler() http.Handler {
 // AdminHandler returns the HTTP mux for the isolated admin/observability listener.
 func (s *Server) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !s.catalog.Ready() {
-			http.Error(w, `{"status":"not_ready"}`, http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ready"}`))
-	})
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	cfg := s.router.Snapshot().Cfg
 	if cfg.Telemetry.Prometheus.IsEnabled() {
 		mux.Handle("GET "+cfg.Telemetry.Prometheus.Path, s.telemetry.MetricsHandler())
@@ -116,12 +144,29 @@ func (s *Server) AdminHandler() http.Handler {
 	return mux
 }
 
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if !s.catalog.Ready() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"status":"not_ready"}`))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ready"}`))
+}
+
 func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		adminKey := s.router.Snapshot().Cfg.Server.AdminKey
 		if adminKey != "" {
 			got := extractAPIKey(r)
-			if got != adminKey {
+			if subtle.ConstantTimeCompare([]byte(got), []byte(adminKey)) != 1 {
 				writeJSONError(w, http.StatusUnauthorized, "invalid admin key")
 				return
 			}
@@ -132,7 +177,8 @@ func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 	secret := extractAPIKey(r)
-	if _, _, err := s.router.Authenticate(secret); err != nil {
+	auth, err := s.router.AuthenticateWithSnapshot(secret)
+	if err != nil {
 		writeJSONError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
@@ -153,6 +199,9 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 
 	data := make([]modelObj, 0, len(entries))
 	for _, e := range entries {
+		if !auth.AllowsModel(e.ID) {
+			continue
+		}
 		if healthyOnly && e.Status != catalog.StatusHealthy {
 			continue
 		}
@@ -179,15 +228,22 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	start := time.Now()
 	reqID := newRequestID()
 
+	// Authenticate once against one immutable snapshot and reuse it through routing.
 	secret := extractAPIKey(r)
-	vkID, vkCfg, authErr := s.router.Authenticate(secret)
+	auth, authErr := s.router.AuthenticateWithSnapshot(secret)
 	if authErr != nil {
 		writeJSONError(w, http.StatusUnauthorized, authErr.Error())
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes))
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds %d byte limit", maxRequestBodyBytes))
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
 		return
 	}
@@ -205,32 +261,31 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		}
 	}
 
-	dec, routeErr := s.router.Route(r.Context(), router.Request{
-		VirtualKeySecret: secret,
-		RequestedModel:   ins.Model,
-		Headers:          headers,
-		Capabilities:     ins.Capabilities,
-		PromptExcerpt:    ins.ClassifierExcerpt,
-	})
+	routeReq := router.Request{
+		Auth:           auth,
+		RequestedModel: ins.Model,
+		Dialect:        clientDialect,
+		Headers:        headers,
+		Capabilities:   ins.Capabilities,
+		PromptExcerpt:  ins.ClassifierExcerpt,
+	}
+	dec, routeErr := s.router.Route(r.Context(), routeReq)
+
+	// Redact debug body if local-only is active OR if the request failed modifier parsing
+	// (e.g. a typo'd `:local-onyl` where caller intended local-only privacy).
+	redactDebug := auth.VirtualKey.ForceLocalOnly ||
+		(dec != nil && dec.LocalOnly) ||
+		errors.Is(routeErr, config.ErrUnknownModifier) ||
+		strings.Contains(strings.ToLower(ins.Model), ":local")
 
 	rec := telemetry.DecisionRecord{
 		Timestamp:        start.UTC(),
 		RequestID:        reqID,
-		VirtualKeyID:     vkID,
+		VirtualKeyID:     auth.VirtualKeyID,
 		RequestedModel:   ins.Model,
-		RequestBodyDebug: s.telemetry.SanitizeDebugBody(body, dec != nil && dec.LocalOnly, vkCfg.DebugLogging),
+		RequestBodyDebug: s.telemetry.SanitizeDebugBody(body, redactDebug, auth.VirtualKey.DebugLogging),
 	}
-	if dec != nil {
-		rec.LocalOnly = dec.LocalOnly
-		rec.MatchedRule = dec.MatchedRule
-		rec.UsedTopCatchAll = dec.UsedTopCatchAll
-		rec.VirtualPath = dec.VirtualPath
-		rec.PrunedClasses = dec.PrunedClasses
-		rec.ClassifierModel = dec.ClassifierModel
-		rec.ClassifierChoice = dec.ClassifierChoice
-		rec.ClassifierMs = dec.ClassifierLatency.Milliseconds()
-		rec.UsedCatchAll = dec.UsedCatchAll
-	}
+	syncDecisionToRecord(&rec, dec)
 
 	if routeErr != nil {
 		status := mapRoutingErrorStatus(routeErr)
@@ -242,17 +297,53 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		return
 	}
 
-	// Attempt candidates in order with pre-first-byte runtime fallback!
+	// Execute dispatch plan lazily: concrete candidates run first; deferred virtual-model
+	// fallbacks are only resolved (and classified) if earlier candidates fail pre-first-byte.
+	queue := append([]router.PlanStep(nil), dec.Plan...)
+
 	var lastErr error
 	var lastRespStatus int
 	var lastRespBody []byte
-	var lastRespContentType string
+	var lastRespHeaders http.Header
+	prevCandidateID := ""
+	attempts := 0
 
-	for i, cand := range dec.Candidates {
-		rec.Attempts = i + 1
+	for len(queue) > 0 {
+		step := queue[0]
+		queue = queue[1:]
+
+		if step.Deferred != nil {
+			expanded, expErr := s.router.ResolveDeferred(r.Context(), routeReq, dec, step.Deferred)
+			syncDecisionToRecord(&rec, dec)
+			if expErr != nil {
+				lastErr = expErr
+				if errors.Is(expErr, router.ErrLocalOnlyViolation) {
+					rec.StatusCode = http.StatusForbidden
+					rec.Error = expErr.Error()
+					rec.DurationMs = time.Since(start).Milliseconds()
+					s.telemetry.RecordDecision(rec)
+					writeJSONError(w, http.StatusForbidden, expErr.Error())
+					return
+				}
+				continue
+			}
+			// Prepend resolved steps in order so they execute before later fallbacks.
+			queue = append(expanded, queue...)
+			continue
+		}
+
+		if step.Target == nil {
+			continue
+		}
+		cand := *step.Target
+
+		if prevCandidateID != "" {
+			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fallbackReason(lastRespStatus, lastErr))
+		}
+		prevCandidateID = cand.CanonicalID
 
 		// HARD PRE-EGRESS PRIVACY INVARIANT (defense-in-depth, spec §2.7).
-		if dec.LocalOnly && !cand.Local {
+		if dec.LocalOnly && (!cand.Local || cand.ProviderCfg == nil || !cand.ProviderCfg.Local) {
 			rec.StatusCode = http.StatusForbidden
 			rec.Error = "pre-egress local-only invariant violation"
 			rec.DurationMs = time.Since(start).Milliseconds()
@@ -264,11 +355,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// Phase 1 supports lossless same-dialect passthrough; cross-dialect arrives in Phase 3.
 		if cand.ProviderCfg.Dialect != clientDialect {
 			lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) not yet enabled for %s", clientDialect, cand.ProviderCfg.Dialect, cand.CanonicalID)
-			if i+1 < len(dec.Candidates) {
-				s.telemetry.RecordFallback(cand.CanonicalID, dec.Candidates[i+1].CanonicalID, "dialect_mismatch")
-				continue
-			}
-			break
+			continue
 		}
 
 		rewritten, err := rewriteJSONModel(body, cand.UpstreamModel)
@@ -277,125 +364,188 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			return
 		}
 
-		upstreamURL := cand.ProviderCfg.BaseURL + endpointPath
-		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		upReq.Header.Set("Content-Type", "application/json")
-		if accept := r.Header.Get("Accept"); accept != "" {
-			upReq.Header.Set("Accept", accept)
-		}
-		// Forward Anthropic version/beta headers losslessly on Anthropic passthrough.
-		if clientDialect == "anthropic" {
-			if v := r.Header.Get("anthropic-version"); v != "" {
-				upReq.Header.Set("anthropic-version", v)
-			} else {
-				upReq.Header.Set("anthropic-version", "2023-06-01")
-			}
-			if beta := r.Header.Get("anthropic-beta"); beta != "" {
-				upReq.Header.Set("anthropic-beta", beta)
-			}
-		}
-		// Inject upstream key (or strip completely for keyless providers).
-		if upKey := s.catalog.SelectKey(cand.ProviderID); upKey != "" {
-			if cand.ProviderCfg.Dialect == "anthropic" {
-				upReq.Header.Set("x-api-key", upKey)
-			} else {
-				upReq.Header.Set("Authorization", "Bearer "+upKey)
+		// For multi-key providers, allow rotating past a freshly-quarantined 401/402/403 key
+		// on the same candidate before abandoning the candidate.
+		maxKeyTries := 1
+		if n := len(cand.ProviderCfg.Keys); n > 1 {
+			maxKeyTries = n
+			if maxKeyTries > 3 {
+				maxKeyTries = 3
 			}
 		}
 
-		attemptStart := time.Now()
-		upResp, err := s.client.Do(upReq)
-		if err != nil {
-			// If downstream client disconnected, abort immediately without falling back.
-			if r.Context().Err() != nil {
-				rec.StatusCode = 499
-				rec.Error = "client disconnected"
+		for keyTry := 0; keyTry < maxKeyTries; keyTry++ {
+			attempts++
+			rec.Attempts = attempts
+
+			attemptCtx, attemptCancel := s.attemptContext(r.Context(), ins.Stream)
+			upstreamURL := cand.ProviderCfg.BaseURL + endpointPath
+			upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
+			if err != nil {
+				attemptCancel()
+				lastErr = err
+				break
+			}
+			upReq.Header.Set("Content-Type", "application/json")
+			if accept := r.Header.Get("Accept"); accept != "" {
+				upReq.Header.Set("Accept", accept)
+			}
+			if clientDialect == "anthropic" {
+				if v := r.Header.Get("anthropic-version"); v != "" {
+					upReq.Header.Set("anthropic-version", v)
+				} else {
+					upReq.Header.Set("anthropic-version", "2023-06-01")
+				}
+				if beta := r.Header.Get("anthropic-beta"); beta != "" {
+					upReq.Header.Set("anthropic-beta", beta)
+				}
+			}
+			// Inject upstream key (or strip completely for keyless providers).
+			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
+			if upKey != "" {
+				if cand.ProviderCfg.Dialect == "anthropic" {
+					upReq.Header.Set("x-api-key", upKey)
+				} else {
+					upReq.Header.Set("Authorization", "Bearer "+upKey)
+				}
+			}
+
+			client := s.nonStreamClient
+			if ins.Stream {
+				client = s.streamClient
+			}
+
+			attemptStart := time.Now()
+			upResp, err := client.Do(upReq)
+			if err != nil {
+				attemptCancel()
+				// If downstream client disconnected, abort immediately without falling back.
+				if r.Context().Err() != nil {
+					rec.StatusCode = 499
+					rec.Error = "client disconnected"
+					rec.DurationMs = time.Since(start).Milliseconds()
+					s.telemetry.RecordDecision(rec)
+					return
+				}
+				s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, err)
+				lastErr = err
+				break
+			}
+
+			// Pre-first-byte retryable status check (401/402/403/408/429/5xx/529).
+			if isRetryableStatus(upResp.StatusCode) {
+				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
+				retryAfter := catalog.ParseRetryAfterHeader(upResp.Header)
+				respHeaders := upResp.Header.Clone()
+				upResp.Body.Close()
+				attemptCancel()
+
+				s.catalog.RecordPassiveFailure(cand.ProviderID, cand.UpstreamModel, keyIdx, upResp.StatusCode, retryAfter)
+				lastRespStatus = upResp.StatusCode
+				lastRespBody = errBody
+				lastRespHeaders = respHeaders
+				lastErr = fmt.Errorf("upstream HTTP %d", upResp.StatusCode)
+
+				// If auth/billing error on a multi-key provider, try the next key on this candidate.
+				if isKeyAuthStatus(upResp.StatusCode) && keyTry+1 < maxKeyTries {
+					continue
+				}
+				break
+			}
+
+			// Commit boundary reached!
+			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+			}
+
+			rec.UpstreamProvider = cand.ProviderID
+			rec.UpstreamModel = cand.UpstreamModel
+			rec.StatusCode = upResp.StatusCode
+			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
+
+			isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
+			if isSSE {
+				copySafeResponseHeaders(w.Header(), upResp.Header)
+				setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-Accel-Buffering", "no")
+				w.WriteHeader(upResp.StatusCode)
+
+				rewriteModel := ""
+				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
+					rewriteModel = dec.RequestedModel
+				}
+				streamErr := s.streamSSE(r.Context(), attemptCancel, w, upResp.Body, rewriteModel, clientDialect)
+				upResp.Body.Close()
+				attemptCancel()
+
+				if streamErr != nil {
+					if r.Context().Err() != nil {
+						rec.StatusCode = 499
+						rec.Error = "client disconnected mid-stream"
+					} else {
+						rec.StatusCode = http.StatusBadGateway
+						rec.Error = streamErr.Error()
+						s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, streamErr)
+					}
+				}
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
 				return
 			}
-			lastErr = err
-			if i+1 < len(dec.Candidates) {
-				s.telemetry.RecordFallback(cand.CanonicalID, dec.Candidates[i+1].CanonicalID, "transport_error")
-				continue
+
+			// Non-SSE response: read with strict error + size-cap verification BEFORE writing status 200!
+			respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, maxResponseBodyBytes+1))
+			upResp.Body.Close()
+			attemptCancel()
+
+			if readErr != nil || len(respBody) > maxResponseBodyBytes {
+				if r.Context().Err() != nil {
+					rec.StatusCode = 499
+					rec.Error = "client disconnected"
+					rec.DurationMs = time.Since(start).Milliseconds()
+					s.telemetry.RecordDecision(rec)
+					return
+				}
+				if readErr != nil {
+					rec.Error = fmt.Sprintf("upstream response read error: %v", readErr)
+					s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, readErr)
+				} else {
+					rec.Error = fmt.Sprintf("upstream response exceeded %d byte limit", maxResponseBodyBytes)
+				}
+				rec.StatusCode = http.StatusBadGateway
+				rec.DurationMs = time.Since(start).Milliseconds()
+				s.telemetry.RecordDecision(rec)
+				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
+				return
 			}
-			break
-		}
 
-		// Pre-first-byte retryable status check (429 / 5xx / 529 / 408).
-		if isRetryableStatus(upResp.StatusCode) {
-			errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
-			retryAfter := parseRetryAfterHeader(upResp.Header.Get("Retry-After"))
-			upResp.Body.Close()
-
-			s.catalog.RecordPassiveFailure(cand.ProviderID, upResp.StatusCode, retryAfter)
-			lastRespStatus = upResp.StatusCode
-			lastRespBody = errBody
-			lastRespContentType = upResp.Header.Get("Content-Type")
-			lastErr = fmt.Errorf("upstream HTTP %d", upResp.StatusCode)
-
-			if i+1 < len(dec.Candidates) {
-				s.telemetry.RecordFallback(cand.CanonicalID, dec.Candidates[i+1].CanonicalID, strconv.Itoa(upResp.StatusCode))
-				continue
-			}
-			break
-		}
-
-		// Commit boundary reached! Stream or return this upstream response to the client.
-		rec.UpstreamProvider = cand.ProviderID
-		rec.UpstreamModel = cand.UpstreamModel
-		rec.StatusCode = upResp.StatusCode
-		rec.TTFTMs = time.Since(attemptStart).Milliseconds()
-
-		// Set routing transparency headers.
-		w.Header().Set("X-Marv-Request-ID", reqID)
-		w.Header().Set("X-Marv-Model", cand.CanonicalID)
-		w.Header().Set("X-Marv-Route", dec.FormatRouteHeader())
-		if dec.LocalOnly {
-			w.Header().Set("X-Marv-Local-Only", "true")
-		}
-		if ct := upResp.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
-		}
-
-		isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
-		if isSSE {
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(upResp.StatusCode)
-			s.streamSSE(r.Context(), w, upResp.Body)
-			upResp.Body.Close()
-		} else {
-			respBody, _ := io.ReadAll(io.LimitReader(upResp.Body, maxRequestBodyBytes))
-			upResp.Body.Close()
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
 				if patched, err := rewriteJSONModel(respBody, dec.RequestedModel); err == nil {
 					respBody = patched
 				}
 			}
-			rec.ResponseBodyDebug = s.telemetry.SanitizeDebugBody(respBody, dec.LocalOnly, vkCfg.DebugLogging)
+			rec.ResponseBodyDebug = s.telemetry.SanitizeDebugBody(respBody, redactDebug, auth.VirtualKey.DebugLogging)
+			copySafeResponseHeaders(w.Header(), upResp.Header)
+			setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 			w.WriteHeader(upResp.StatusCode)
 			_, _ = w.Write(respBody)
-		}
 
-		rec.DurationMs = time.Since(start).Milliseconds()
-		s.telemetry.RecordDecision(rec)
-		return
+			rec.DurationMs = time.Since(start).Milliseconds()
+			s.telemetry.RecordDecision(rec)
+			return
+		}
 	}
 
 	// All candidates exhausted.
 	if lastRespStatus > 0 {
 		rec.StatusCode = lastRespStatus
-		rec.Error = lastErr.Error()
+		if lastErr != nil {
+			rec.Error = lastErr.Error()
+		}
 		rec.DurationMs = time.Since(start).Milliseconds()
 		s.telemetry.RecordDecision(rec)
-		if lastRespContentType != "" {
-			w.Header().Set("Content-Type", lastRespContentType)
-		}
+		copySafeResponseHeaders(w.Header(), lastRespHeaders)
 		w.WriteHeader(lastRespStatus)
 		_, _ = w.Write(lastRespBody)
 		return
@@ -409,43 +559,384 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	}
 	rec.DurationMs = time.Since(start).Milliseconds()
 	s.telemetry.RecordDecision(rec)
-	writeJSONError(w, http.StatusBadGateway, rec.Error)
+	// Never leak internal upstream URLs or Go transport errors to clients.
+	writeJSONError(w, http.StatusBadGateway, "upstream request failed")
 }
 
-func (s *Server) streamSSE(ctx context.Context, w http.ResponseWriter, body io.Reader) {
+func (s *Server) attemptContext(parent context.Context, isStream bool) (context.Context, context.CancelFunc) {
+	if isStream {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, s.nonStreamTTL)
+}
+
+func setMarvHeaders(dst http.Header, reqID, canonicalModel string, dec *router.Decision) {
+	dst.Set("X-Marv-Request-ID", reqID)
+	dst.Set("X-Marv-Model", canonicalModel)
+	dst.Set("X-Marv-Route", dec.FormatRouteHeader())
+	if dec.LocalOnly {
+		dst.Set("X-Marv-Local-Only", "true")
+	}
+}
+
+func copySafeResponseHeaders(dst, src http.Header) {
+	if src == nil {
+		return
+	}
+	for k, vals := range src {
+		if len(vals) == 0 {
+			continue
+		}
+		lk := strings.ToLower(k)
+		switch {
+		case lk == "content-type",
+			lk == "retry-after",
+			lk == "retry-after-ms",
+			lk == "x-request-id",
+			lk == "request-id",
+			lk == "anthropic-organization-id",
+			strings.HasPrefix(lk, "x-ratelimit-"),
+			strings.HasPrefix(lk, "anthropic-ratelimit-"):
+			dst.Set(k, vals[0])
+		}
+	}
+}
+
+func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
+	if dec == nil {
+		return
+	}
+	rec.RouteModel = dec.RouteModel
+	rec.LocalOnly = dec.LocalOnly
+	rec.MatchedRule = dec.MatchedRule
+	rec.UsedTopCatchAll = dec.UsedTopCatchAll
+	rec.VirtualPath = append([]string(nil), dec.VirtualPath...)
+	if len(dec.PrunedClasses) > 0 {
+		rec.PrunedClasses = make([]telemetry.PrunedClass, len(dec.PrunedClasses))
+		for i, p := range dec.PrunedClasses {
+			rec.PrunedClasses[i] = telemetry.PrunedClass{
+				VirtualModel: p.VirtualModel,
+				Class:        p.Class,
+				Reason:       p.Reason,
+			}
+		}
+	}
+	rec.ClassifierModel = dec.ClassifierModel
+	rec.ClassifierChoice = dec.ClassifierChoice
+	rec.ClassifierError = dec.ClassifierError
+	rec.ClassifierMs = dec.ClassifierLatency.Milliseconds()
+	rec.UsedCatchAll = dec.UsedCatchAll
+}
+
+func fallbackReason(status int, err error) string {
+	if status > 0 {
+		return strconv.Itoa(status)
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "cross-dialect") {
+			return "dialect_mismatch"
+		}
+		return "transport_error"
+	}
+	return "fallback"
+}
+
+// streamSSE forwards an upstream SSE stream, enforcing stream_idle timeouts,
+// flushing on SSE event boundaries (blank lines), and optionally rewriting the
+// `model` field in SSE JSON data payloads to match response_model_mode=requested.
+func (s *Server) streamSSE(
+	ctx context.Context,
+	cancelAttempt context.CancelFunc,
+	w http.ResponseWriter,
+	body io.Reader,
+	rewriteModel string,
+	dialect string,
+) error {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{}) // disable write deadline for long-running SSE streams
 
+	var idleTimer *time.Timer
+	idleTimedOut := make(chan struct{}, 1)
+	if s.streamIdleTTL > 0 {
+		idleTimer = time.AfterFunc(s.streamIdleTTL, func() {
+			select {
+			case idleTimedOut <- struct{}{}:
+			default:
+			}
+			cancelAttempt()
+		})
+		defer idleTimer.Stop()
+	}
+
 	reader := bufio.NewReaderSize(body, 32*1024)
+	pendingFlush := false
+
 	for {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			if _, wErr := w.Write(line); wErr != nil {
-				return
+			if idleTimer != nil {
+				idleTimer.Reset(s.streamIdleTTL)
 			}
-			_ = rc.Flush()
+			if rewriteModel != "" {
+				line = rewriteSSEDataLineModel(line, rewriteModel, dialect)
+			}
+			if _, wErr := w.Write(line); wErr != nil {
+				return wErr
+			}
+			pendingFlush = true
+			// Flush at SSE event boundary (blank line: "\n" or "\r\n").
+			if bytes.Equal(line, []byte("\n")) || bytes.Equal(line, []byte("\r\n")) {
+				_ = rc.Flush()
+				pendingFlush = false
+			}
 		}
 		if err != nil {
-			return
+			if pendingFlush {
+				_ = rc.Flush()
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			select {
+			case <-idleTimedOut:
+				return errStreamIdleTimeout
+			default:
+			}
+			return err
 		}
 	}
 }
 
-// rewriteJSONModel replaces only the top-level `"model"` key while preserving all other fields verbatim.
-func rewriteJSONModel(body []byte, newModel string) ([]byte, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return nil, err
+func rewriteSSEDataLineModel(line []byte, newModel, dialect string) []byte {
+	const prefix = "data:"
+	if !bytes.HasPrefix(line, []byte(prefix)) {
+		return line
 	}
-	encodedModel, err := json.Marshal(newModel)
+	// Preserve trailing line ending (\r\n or \n).
+	ending := []byte(nil)
+	body := line
+	if bytes.HasSuffix(body, []byte("\r\n")) {
+		ending = []byte("\r\n")
+		body = body[:len(body)-2]
+	} else if bytes.HasSuffix(body, []byte("\n")) {
+		ending = []byte("\n")
+		body = body[:len(body)-1]
+	}
+
+	rest := body[len(prefix):]
+	leadingWS := len(rest) - len(bytes.TrimLeft(rest, " \t"))
+	jsonBytes := rest[leadingWS:]
+	if len(jsonBytes) == 0 || jsonBytes[0] != '{' {
+		return line
+	}
+
+	patched, err := rewriteJSONModel(jsonBytes, newModel)
+	if err != nil && dialect == "anthropic" {
+		// Anthropic message_start carries model nested inside {"type":"message_start","message":{"model":...}}.
+		patched, err = rewriteNestedMessageModel(jsonBytes, newModel)
+	}
+	if err != nil {
+		return line
+	}
+
+	out := make([]byte, 0, len(prefix)+leadingWS+len(patched)+len(ending))
+	out = append(out, prefix...)
+	out = append(out, rest[:leadingWS]...)
+	out = append(out, patched...)
+	out = append(out, ending...)
+	return out
+}
+
+// rewriteJSONModel performs a byte-preserving splice of ONLY the top-level `"model"`
+// JSON string value, keeping all other keys, whitespace, numbers, and characters
+// (including `<`, `>`, `&`) strictly byte-identical.
+func rewriteJSONModel(body []byte, newModel string) ([]byte, error) {
+	start, end, err := findObjectKeyStringValueSpan(body, "model")
 	if err != nil {
 		return nil, err
 	}
-	obj["model"] = encodedModel
-	return json.Marshal(obj)
+	encoded, err := marshalJSONStringNoEscapeHTML(newModel)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(body)-(end-start)+len(encoded))
+	out = append(out, body[:start]...)
+	out = append(out, encoded...)
+	out = append(out, body[end:]...)
+	return out, nil
+}
+
+// rewriteNestedMessageModel splices `"message":{"model":"..."}` in Anthropic message_start SSE events.
+func rewriteNestedMessageModel(body []byte, newModel string) ([]byte, error) {
+	msgStart, msgEnd, err := findObjectKeyValueSpan(body, "message")
+	if err != nil {
+		return nil, err
+	}
+	patchedMsg, err := rewriteJSONModel(body[msgStart:msgEnd], newModel)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(body)-(msgEnd-msgStart)+len(patchedMsg))
+	out = append(out, body[:msgStart]...)
+	out = append(out, patchedMsg...)
+	out = append(out, body[msgEnd:]...)
+	return out, nil
+}
+
+func marshalJSONStringNoEscapeHTML(s string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// findObjectKeyStringValueSpan locates the exact byte range [start, end) of a top-level
+// key's JSON string value inside a JSON object without re-serializing the document.
+func findObjectKeyStringValueSpan(data []byte, targetKey string) (int, int, error) {
+	start, end, err := findObjectKeyValueSpan(data, targetKey)
+	if err != nil {
+		return 0, 0, err
+	}
+	if start >= end || data[start] != '"' {
+		return 0, 0, fmt.Errorf("field %q is not a JSON string", targetKey)
+	}
+	return start, end, nil
+}
+
+// findObjectKeyValueSpan locates the exact byte range [start, end) of a top-level key's
+// JSON value inside a JSON object.
+func findObjectKeyValueSpan(data []byte, targetKey string) (int, int, error) {
+	i := skipJSONWS(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return 0, 0, errors.New("expected JSON object")
+	}
+	i = skipJSONWS(data, i+1)
+	if i < len(data) && data[i] == '}' {
+		return 0, 0, errModelKeyNotFound
+	}
+
+	for i < len(data) {
+		if data[i] != '"' {
+			return 0, 0, errors.New("expected JSON object key string")
+		}
+		keyEnd, err := scanJSONString(data, i)
+		if err != nil {
+			return 0, 0, err
+		}
+		var key string
+		if err := json.Unmarshal(data[i:keyEnd], &key); err != nil {
+			return 0, 0, err
+		}
+		i = skipJSONWS(data, keyEnd)
+		if i >= len(data) || data[i] != ':' {
+			return 0, 0, errors.New("expected ':' after object key")
+		}
+		valStart := skipJSONWS(data, i+1)
+		valEnd, err := scanJSONValue(data, valStart)
+		if err != nil {
+			return 0, 0, err
+		}
+		if key == targetKey {
+			return valStart, valEnd, nil
+		}
+		i = skipJSONWS(data, valEnd)
+		if i >= len(data) {
+			return 0, 0, errors.New("unexpected end of JSON object")
+		}
+		if data[i] == '}' {
+			return 0, 0, errModelKeyNotFound
+		}
+		if data[i] != ',' {
+			return 0, 0, errors.New("expected ',' or '}' in JSON object")
+		}
+		i = skipJSONWS(data, i+1)
+	}
+	return 0, 0, errModelKeyNotFound
+}
+
+func skipJSONWS(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONString(data []byte, i int) (int, error) {
+	if i >= len(data) || data[i] != '"' {
+		return 0, errors.New("expected string start")
+	}
+	i++
+	for i < len(data) {
+		switch data[i] {
+		case '\\':
+			i += 2
+		case '"':
+			return i + 1, nil
+		default:
+			i++
+		}
+	}
+	return 0, errors.New("unterminated JSON string")
+}
+
+func scanJSONValue(data []byte, i int) (int, error) {
+	if i >= len(data) {
+		return 0, errors.New("unexpected end of JSON value")
+	}
+	switch data[i] {
+	case '"':
+		return scanJSONString(data, i)
+	case '{', '[':
+		depth := 0
+		for i < len(data) {
+			switch data[i] {
+			case '"':
+				next, err := scanJSONString(data, i)
+				if err != nil {
+					return 0, err
+				}
+				i = next
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+				if depth == 0 {
+					return i, nil
+				}
+			default:
+				i++
+			}
+		}
+		return 0, errors.New("unterminated JSON container")
+	default:
+		// number, true, false, null
+		start := i
+		for i < len(data) {
+			switch data[i] {
+			case ' ', '\t', '\r', '\n', ',', '}', ']':
+				if i == start {
+					return 0, errors.New("empty JSON primitive")
+				}
+				return i, nil
+			default:
+				i++
+			}
+		}
+		return i, nil
+	}
 }
 
 func extractAPIKey(r *http.Request) string {
@@ -457,8 +948,15 @@ func extractAPIKey(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("x-api-key"))
 }
 
+func isKeyAuthStatus(code int) bool {
+	return code == http.StatusUnauthorized ||
+		code == http.StatusPaymentRequired ||
+		code == http.StatusForbidden
+}
+
 func isRetryableStatus(code int) bool {
-	return code == http.StatusRequestTimeout ||
+	return isKeyAuthStatus(code) ||
+		code == http.StatusRequestTimeout ||
 		code == http.StatusTooManyRequests ||
 		code == http.StatusInternalServerError ||
 		code == http.StatusBadGateway ||
@@ -475,18 +973,13 @@ func mapRoutingErrorStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, router.ErrModelNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, config.ErrUnknownModifier):
+	case errors.Is(err, config.ErrUnknownModifier),
+		errors.Is(err, router.ErrCapabilityMismatch),
+		errors.Is(err, router.ErrDialectMismatch):
 		return http.StatusBadRequest
 	default:
 		return http.StatusServiceUnavailable
 	}
-}
-
-func parseRetryAfterHeader(raw string) time.Duration {
-	if secs, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	return 0
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
