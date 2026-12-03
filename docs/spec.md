@@ -32,7 +32,7 @@
   - **Capability-Aware Routing Guardrails**:
     - Never route a request with an image attachment to a model without vision support.
     - Never route a prompt whose `estimated_input_tokens + effective_max_output_tokens` exceeds a model's active context window (accounting for system prompts, tool schemas, image tile budgets, and a safety margin).
-    - Use a fast 2-tier estimator (O(1) heuristic when clearly inside/outside bounds + offline BPE `tiktoken-go` near boundaries).
+    - Use `github.com/infinigence/tokenestimate` (zero-allocation linear regression over character classes with sampling for huge prompts) plus multimodal image token budgets for fast, dependency-light token estimation.
 - **Non-Local Passthrough**:
   - Optionally pass through non-local provider models with glob/wildcard patterns so downstream consumers can query and invoke them directly under `<provider>/<upstream_id>`:
     ```yaml

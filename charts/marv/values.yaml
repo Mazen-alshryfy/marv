@@ -1,0 +1,33 @@
+# Default values for marv (single-replica stateless Deployment in v1).
+replicaCount: 1
+
+image:
+  repository: ghcr.io/mwpastore/marv
+  pullPolicy: IfNotPresent
+  tag: ""
+
+service:
+  type: ClusterIP
+  dataPort: 8080
+  adminPort: 9090
+
+# Secret name containing provider and virtual API key env vars (e.g. ANTHROPIC_API_KEY).
+envFromSecrets: []
+
+# Inline YAML configuration mounted at /etc/marv/marv.yaml.
+config: |
+  version: 1
+  providers: {}
+  virtual_keys: {}
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "9090"
+  prometheus.io/path: "/metrics"
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: marv
+description: Privacy-aware, local-first LLM model router with composable virtual models
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

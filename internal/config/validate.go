@@ -1,0 +1,349 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"cel.dev/cel-go/cel"
+	"github.com/gobwas/glob"
+)
+
+// Validate performs full static validation on a decoded Config, including:
+// - Schema & required fields
+// - Glob & CEL expression compilation
+// - Fallback weight sum == 100
+// - local_fallback locality enforcement (must reference a local: true provider)
+// - Disallowing simple virtual models as direct targets inside virtual models
+// - Full DFS cycle detection & max_nesting_depth enforcement
+func Validate(cfg *Config) error {
+	var errs []error
+
+	if cfg.Version != 1 {
+		errs = append(errs, fmt.Errorf("unsupported config version %d (expected 1)", cfg.Version))
+	}
+	if cfg.Server.MaxNestingDepth < 1 {
+		errs = append(errs, fmt.Errorf("server.max_nesting_depth must be >= 1"))
+	}
+	if cfg.Server.ResponseModelMode != "requested" && cfg.Server.ResponseModelMode != "upstream" {
+		errs = append(errs, fmt.Errorf("server.response_model_mode must be 'requested' or 'upstream', got %q", cfg.Server.ResponseModelMode))
+	}
+
+	// Validate providers.
+	if len(cfg.Providers) == 0 {
+		errs = append(errs, fmt.Errorf("at least one provider must be defined"))
+	}
+	for id, p := range cfg.Providers {
+		if !providerIDPattern.MatchString(id) {
+			errs = append(errs, fmt.Errorf("provider %q has invalid ID characters", id))
+		}
+		if p == nil {
+			errs = append(errs, fmt.Errorf("provider %q must not be empty", id))
+			continue
+		}
+		if p.Dialect != "openai" && p.Dialect != "anthropic" {
+			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai' or 'anthropic')", id, p.Dialect))
+		}
+		for _, pat := range p.Passthrough {
+			if _, err := glob.Compile(pat); err != nil {
+				errs = append(errs, fmt.Errorf("provider %q: invalid passthrough glob %q: %w", id, pat, err))
+			}
+		}
+		for i, a := range p.Aliases {
+			if a.Match == "" || a.As == "" {
+				errs = append(errs, fmt.Errorf("provider %q: alias[%d] requires both 'match' and 'as'", id, i))
+				continue
+			}
+			if _, err := glob.Compile(a.Match); err != nil {
+				errs = append(errs, fmt.Errorf("provider %q: invalid alias glob %q: %w", id, a.Match, err))
+			}
+		}
+	}
+
+	// Check namespace collisions between real and virtual providers.
+	for vpName, vp := range cfg.VirtualProviders {
+		if !providerIDPattern.MatchString(vpName) {
+			errs = append(errs, fmt.Errorf("virtual provider %q has invalid ID characters", vpName))
+		}
+		if _, clash := cfg.Providers[vpName]; clash {
+			errs = append(errs, fmt.Errorf("virtual provider %q collides with real provider of the same name", vpName))
+		}
+		if vp == nil {
+			errs = append(errs, fmt.Errorf("virtual provider %q must not be empty", vpName))
+		}
+	}
+
+	// Validate virtual keys.
+	seenKeySecrets := make(map[string]string)
+	for id, vk := range cfg.VirtualKeys {
+		if vk == nil || strings.TrimSpace(vk.Key) == "" {
+			errs = append(errs, fmt.Errorf("virtual_keys.%s: key must not be empty", id))
+			continue
+		}
+		if prev, dup := seenKeySecrets[vk.Key]; dup {
+			errs = append(errs, fmt.Errorf("virtual_keys.%s: duplicate secret key shared with %q", id, prev))
+		}
+		seenKeySecrets[vk.Key] = id
+		for _, pat := range vk.AllowedModels {
+			if _, err := glob.Compile(pat); err != nil {
+				errs = append(errs, fmt.Errorf("virtual_keys.%s: invalid allowed_models glob %q: %w", id, pat, err))
+			}
+		}
+	}
+
+	// Build virtual model index for reference validation & cycle detection.
+	vmIndex := make(map[string]*VirtualModel)
+	for vpName, vp := range cfg.VirtualProviders {
+		if vp == nil {
+			continue
+		}
+		for mName, vm := range vp.Models {
+			fullID := vpName + "/" + mName
+			if vm == nil {
+				errs = append(errs, fmt.Errorf("virtual model %q must not be empty", fullID))
+				continue
+			}
+			vmIndex[fullID] = vm
+		}
+	}
+
+	// Helper: validate a target reference string.
+	validateTarget := func(ctx string, raw string, allowSimpleVirtual bool) {
+		ref, err := ParseModelRef(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", ctx, err))
+			return
+		}
+		if _, isReal := cfg.Providers[ref.Provider]; isReal {
+			return
+		}
+		vm, isVirtual := vmIndex[ref.String()]
+		if !isVirtual {
+			errs = append(errs, fmt.Errorf("%s: unknown provider or virtual model %q", ctx, raw))
+			return
+		}
+		if vm.Type == "simple" && !allowSimpleVirtual {
+			errs = append(errs, fmt.Errorf("%s: cannot reference simple virtual model %q as a target (use YAML anchor/alias on its route block instead)", ctx, raw))
+		}
+	}
+
+	// Helper: validate local_fallback (must point to a local: true real provider).
+	validateLocalFallback := func(ctx string, raw string) {
+		if raw == "" {
+			return
+		}
+		ref, err := ParseModelRef(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s.local_fallback: %w", ctx, err))
+			return
+		}
+		p, isReal := cfg.Providers[ref.Provider]
+		if !isReal {
+			errs = append(errs, fmt.Errorf("%s.local_fallback: %q must reference a real local provider", ctx, raw))
+			return
+		}
+		if !p.Local {
+			errs = append(errs, fmt.Errorf("%s.local_fallback: provider %q has local=false; local_fallback must point to a local: true provider", ctx, ref.Provider))
+		}
+	}
+
+	// Helper: validate a RouteSpec.
+	validateRoute := func(ctx string, r *RouteSpec, allowSimpleVirtual bool) {
+		if r == nil || strings.TrimSpace(r.Target) == "" {
+			errs = append(errs, fmt.Errorf("%s: target is required", ctx))
+			return
+		}
+		validateTarget(ctx+".target", r.Target, allowSimpleVirtual)
+		validateLocalFallback(ctx, r.LocalFallback)
+		if len(r.Fallbacks) > 0 {
+			sum := 0
+			for i, fb := range r.Fallbacks {
+				fbCtx := fmt.Sprintf("%s.fallbacks[%d]", ctx, i)
+				validateTarget(fbCtx, fb.Target, allowSimpleVirtual)
+				if fb.Weight <= 0 {
+					errs = append(errs, fmt.Errorf("%s: weight must be > 0, got %d", fbCtx, fb.Weight))
+				}
+				sum += fb.Weight
+			}
+			if sum != 100 {
+				errs = append(errs, fmt.Errorf("%s.fallbacks: weights must sum to 100, got %d", ctx, sum))
+			}
+		}
+	}
+
+	// Validate top-level routing rules & catch_all.
+	celEnv, err := NewRoutingCELEnv()
+	if err != nil {
+		return fmt.Errorf("init CEL environment: %w", err)
+	}
+	for i, rule := range cfg.Routing.Rules {
+		rCtx := fmt.Sprintf("routing.rules[%d](%s)", i, rule.Name)
+		if rule.When == "" {
+			errs = append(errs, fmt.Errorf("%s: 'when' CEL expression is required", rCtx))
+		} else if err := ValidateCELExpr(celEnv, rule.When); err != nil {
+			errs = append(errs, fmt.Errorf("%s: invalid CEL expression %q: %w", rCtx, rule.When, err))
+		}
+		if !rule.Scope.All {
+			for _, vkID := range rule.Scope.Keys {
+				if _, ok := cfg.VirtualKeys[vkID]; !ok {
+					errs = append(errs, fmt.Errorf("%s: scope references unknown virtual key %q", rCtx, vkID))
+				}
+			}
+		}
+		validateTarget(rCtx+".target", rule.Target, true)
+	}
+	if cfg.Routing.CatchAll != "" {
+		validateTarget("routing.catch_all", cfg.Routing.CatchAll, true)
+	}
+
+	// Validate virtual models.
+	for fullID, vm := range vmIndex {
+		if vm.ResponseModelMode != "" && vm.ResponseModelMode != "requested" && vm.ResponseModelMode != "upstream" {
+			errs = append(errs, fmt.Errorf("virtual model %q: response_model_mode must be 'requested' or 'upstream'", fullID))
+		}
+		switch vm.Type {
+		case "simple":
+			validateRoute(fullID+".route", vm.Route, false)
+		case "complex":
+			if vm.Classifier == nil || vm.Classifier.Target == "" {
+				errs = append(errs, fmt.Errorf("virtual model %q: complex model requires classifier.target", fullID))
+			} else {
+				validateRoute(fullID+".classifier", vm.Classifier, false)
+			}
+			if vm.CatchAll == nil || vm.CatchAll.Target == "" {
+				errs = append(errs, fmt.Errorf("virtual model %q: complex model requires catch_all.target", fullID))
+			} else {
+				validateRoute(fullID+".catch_all", vm.CatchAll, false)
+			}
+			if len(vm.Classes) < 2 {
+				errs = append(errs, fmt.Errorf("virtual model %q: complex model requires at least 2 classes (n > 1), got %d", fullID, len(vm.Classes)))
+			}
+			seenClassNames := make(map[string]struct{})
+			for i, cls := range vm.Classes {
+				cCtx := fmt.Sprintf("%s.classes[%d]", fullID, i)
+				if strings.TrimSpace(cls.Name) == "" {
+					errs = append(errs, fmt.Errorf("%s: name is required", cCtx))
+				} else {
+					if cls.Name == "bail_out" {
+						errs = append(errs, fmt.Errorf("%s: class name 'bail_out' is reserved", cCtx))
+					}
+					if _, dup := seenClassNames[cls.Name]; dup {
+						errs = append(errs, fmt.Errorf("%s: duplicate class name %q", cCtx, cls.Name))
+					}
+					seenClassNames[cls.Name] = struct{}{}
+				}
+				if len(cls.Signals) == 0 {
+					errs = append(errs, fmt.Errorf("%s(%s): at least one signal is required", cCtx, cls.Name))
+				}
+				if len(cls.Examples) == 0 {
+					errs = append(errs, fmt.Errorf("%s(%s): at least one example is required", cCtx, cls.Name))
+				}
+				validateRoute(cCtx+".route", cls.Route, false)
+			}
+		default:
+			errs = append(errs, fmt.Errorf("virtual model %q: invalid type %q (expected 'simple' or 'complex')", fullID, vm.Type))
+		}
+	}
+
+	// Static DFS cycle detection & max nesting depth over virtual model DAG.
+	if err := validateDAG(vmIndex, cfg.Server.MaxNestingDepth); err != nil {
+		errs = append(errs, err)
+	}
+
+	return errors.Join(errs...)
+}
+
+// NewRoutingCELEnv returns the standard CEL environment used by top-level routing rules.
+func NewRoutingCELEnv() (*cel.Env, error) {
+	return cel.NewEnv(
+		cel.Variable("model", cel.StringType),
+		cel.Variable("virtual_key", cel.StringType),
+		cel.Variable("headers", cel.MapType(cel.StringType, cel.StringType)),
+		cel.Variable("local_only", cel.BoolType),
+	)
+}
+
+// ValidateCELExpr compiles and type-checks a CEL expression, verifying it evaluates to bool.
+func ValidateCELExpr(env *cel.Env, expr string) error {
+	ast, iss := env.Compile(expr)
+	if iss != nil && iss.Err() != nil {
+		return iss.Err()
+	}
+	if ast.OutputType() != cel.BoolType {
+		return fmt.Errorf("expression must evaluate to bool, got %s", ast.OutputType())
+	}
+	return nil
+}
+
+func validateDAG(vmIndex map[string]*VirtualModel, maxDepth int) error {
+	// Collect outgoing virtual-model edges for each virtual model.
+	edges := make(map[string][]string, len(vmIndex))
+	addEdge := func(from, target string) {
+		if _, ok := vmIndex[target]; ok {
+			edges[from] = append(edges[from], target)
+		}
+	}
+	addRouteEdges := func(from string, r *RouteSpec) {
+		if r == nil {
+			return
+		}
+		addEdge(from, r.Target)
+		addEdge(from, r.LocalFallback)
+		for _, fb := range r.Fallbacks {
+			addEdge(from, fb.Target)
+		}
+	}
+
+	for id, vm := range vmIndex {
+		addRouteEdges(id, vm.Route)
+		addRouteEdges(id, vm.Classifier)
+		addRouteEdges(id, vm.CatchAll)
+		for _, cls := range vm.Classes {
+			addRouteEdges(id, cls.Route)
+		}
+	}
+
+	// 0 = unvisited, 1 = on recursion stack, 2 = fully checked (memoized max depth)
+	state := make(map[string]int, len(vmIndex))
+	depthMemo := make(map[string]int, len(vmIndex))
+
+	var dfs func(node string, path []string) (int, error)
+	dfs = func(node string, path []string) (int, error) {
+		if state[node] == 1 {
+			cycle := append(append([]string(nil), path...), node)
+			return 0, fmt.Errorf("routing cycle detected: %s", strings.Join(cycle, " -> "))
+		}
+		if state[node] == 2 {
+			return depthMemo[node], nil
+		}
+
+		state[node] = 1
+		path = append(path, node)
+		maxChild := 0
+		for _, next := range edges[node] {
+			d, err := dfs(next, path)
+			if err != nil {
+				return 0, err
+			}
+			if d+1 > maxChild {
+				maxChild = d + 1
+			}
+		}
+		state[node] = 2
+		depthMemo[node] = maxChild
+
+		if maxChild > maxDepth {
+			return maxChild, fmt.Errorf("virtual model %q exceeds server.max_nesting_depth (%d > %d)", node, maxChild, maxDepth)
+		}
+		return maxChild, nil
+	}
+
+	for id := range vmIndex {
+		if state[id] == 0 {
+			if _, err := dfs(id, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
