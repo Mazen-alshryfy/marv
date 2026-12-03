@@ -10,20 +10,46 @@ service:
   type: ClusterIP
   dataPort: 8080
   adminPort: 9090
+  # Keep the admin listener out of the cluster Service by default.
+  # Before setting exposeAdmin: true, set server.admin_listen: ":9090" AND
+  # configure server.admin_key: ${env.MARV_ADMIN_KEY} (required for non-loopback).
+  exposeAdmin: false
 
 # Secret name containing provider and virtual API key env vars (e.g. ANTHROPIC_API_KEY).
 envFromSecrets: []
 
 # Inline YAML configuration mounted at /etc/marv/marv.yaml.
+# Ships with a minimal valid local stub so the chart renders and validates cleanly;
+# replace with your real providers and virtual_keys before production use.
 config: |
   version: 1
-  providers: {}
-  virtual_keys: {}
+  server:
+    listen: ":8080"
+    admin_listen: "127.0.0.1:9090"
+    allow_anonymous: true
+  providers:
+    local-stub:
+      type: llamacpp
+      dialect: openai
+      local: true
+      base_url: http://127.0.0.1:8081
+      discover: false
 
-podAnnotations:
-  prometheus.io/scrape: "true"
-  prometheus.io/port: "9090"
-  prometheus.io/path: "/metrics"
+# Set Prometheus scrape annotations only when admin_listen is non-loopback (with admin_key)
+# or when scraping via a sidecar on loopback.
+podAnnotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
 
 resources:
   requests:

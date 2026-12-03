@@ -16,15 +16,24 @@ spec:
       labels:
         app.kubernetes.io/name: marv
         app.kubernetes.io/instance: {{ .Release.Name }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.podSecurityContext }}
+      securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-    spec:
       containers:
         - name: marv
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           args:
             - "-config"
             - "/etc/marv/marv.yaml"
@@ -45,13 +54,13 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: admin
+              port: http
             initialDelaySeconds: 2
             periodSeconds: 10
           readinessProbe:
             httpGet:
               path: /readyz
-              port: admin
+              port: http
             initialDelaySeconds: 2
             periodSeconds: 5
           volumeMounts:

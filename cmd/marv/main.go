@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -21,44 +22,64 @@ import (
 )
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "marv error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("marv", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	var (
-		configPath      = flag.String("config", "marv.yaml", "path to marv YAML configuration file")
-		validateOnly    = flag.Bool("validate", false, "validate configuration and exit")
-		allowMissingEnv = flag.Bool("allow-missing-env", false, "substitute placeholders for missing ${env.VAR} (useful with -validate)")
+		configPath      = fs.String("config", "marv.yaml", "path to marv YAML configuration file")
+		validateOnly    = fs.Bool("validate", false, "validate configuration and exit")
+		allowMissingEnv = fs.Bool("allow-missing-env", false, "substitute placeholders for missing ${env.VAR} (only permitted with -validate)")
 	)
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *allowMissingEnv && !*validateOnly {
+		return errors.New("-allow-missing-env is only permitted together with -validate")
+	}
 
 	cfg, err := config.LoadFile(*configPath, config.LoadOptions{AllowMissingEnv: *allowMissingEnv})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("config error: %w", err)
 	}
 	if *validateOnly {
-		fmt.Printf("config %s is valid (%d providers, %d virtual keys, %d routing rules)\n",
+		fmt.Fprintf(stdout, "config %s is valid (%d providers, %d virtual keys, %d routing rules)\n",
 			*configPath, len(cfg.Providers), len(cfg.VirtualKeys), len(cfg.Routing.Rules))
-		return
+		return nil
+	}
+	if cfg.HasPlaceholderEnv {
+		return errors.New("refusing to serve configuration containing placeholder environment variables")
 	}
 
-	logger := newLogger(cfg.Telemetry.LogLevel)
+	logger := newLogger(cfg.Telemetry.LogLevel, stdout)
 	slog.SetDefault(logger)
+
+	for _, warn := range cfg.UnimplementedWarnings() {
+		logger.Warn("unimplemented config section", "detail", warn)
+	}
 
 	cat, err := catalog.New(cfg, logger)
 	if err != nil {
-		logger.Error("failed to initialize catalog", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize catalog: %w", err)
 	}
 
 	rt, err := router.New(cfg, cat, nil)
 	if err != nil {
-		logger.Error("failed to initialize router", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize router: %w", err)
 	}
+	rt.SetLogger(logger)
 
 	tel := telemetry.New(cfg.Telemetry, logger)
 	srv := proxy.New(rt, cat, tel)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// Perform initial discovery & health check sweep before serving readyz=200.
 	initCtx, cancelInit := context.WithTimeout(ctx, 10*time.Second)
@@ -66,15 +87,19 @@ func main() {
 	cancelInit()
 	cat.StartPolling(ctx, 30*time.Second)
 
+	// ReadTimeout bounds total request body read duration against slow-body trickling
+	// while WriteTimeout stays 0 so long-running SSE streams are never killed.
 	dataHTTP := &http.Server{
 		Addr:              cfg.Server.Listen,
 		Handler:           srv.DataHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
 	}
 	adminHTTP := &http.Server{
 		Addr:              cfg.Server.AdminListen,
 		Handler:           srv.AdminHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 	}
 
 	errCh := make(chan error, 2)
@@ -91,20 +116,24 @@ func main() {
 		}
 	}()
 
+	var serveErr error
 	select {
 	case <-ctx.Done():
 		logger.Info("shutdown signal received")
 	case err := <-errCh:
 		logger.Error("server error", "error", err)
+		serveErr = err
 	}
 
 	shutCtx, cancelShut := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelShut()
 	_ = dataHTTP.Shutdown(shutCtx)
 	_ = adminHTTP.Shutdown(shutCtx)
+
+	return serveErr
 }
 
-func newLogger(level string) *slog.Logger {
+func newLogger(level string, w io.Writer) *slog.Logger {
 	var lvl slog.Level
 	switch strings.ToLower(level) {
 	case "debug":
@@ -116,5 +145,5 @@ func newLogger(level string) *slog.Logger {
 	default:
 		lvl = slog.LevelInfo
 	}
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lvl}))
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lvl}))
 }
