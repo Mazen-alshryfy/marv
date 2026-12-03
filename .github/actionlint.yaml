@@ -1,0 +1,6 @@
+# actionlint config: `shire` is the marv ARC scale-set label
+# (homelab k8s/gitops/ci-marv/runners.yaml), not a GitHub-hosted one.
+# Run locally with: go run github.com/rhysd/actionlint/cmd/actionlint@latest
+self-hosted-runner:
+  labels:
+    - shire

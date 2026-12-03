@@ -1,0 +1,70 @@
+# Composite action: install the pinned `just` task runner.
+#
+# marv's toolchain comes from the golang:1.27-bookworm container image (the
+# Dockerfile's builder), so unlike bejazzler there is no setup-* action for
+# the language itself -- only for `just`, which is not preinstalled and which
+# every CI job that calls a recipe needs.
+name: Set up just
+description: Install the pinned `just` task runner, verified by SHA-256.
+
+inputs:
+  just-version:
+    description: >-
+      Version of the `just` task runner to install. Pinned by checksum below;
+      changing this without changing the checksum will fail the install.
+    required: false
+    default: 1.58.0
+
+runs:
+  using: composite
+  steps:
+    # --------------------------------------------------------------------
+    # We download the pinned release and verify its SHA-256 rather than use
+    # an installer action (ported verbatim from bejazzler's setup-just):
+    #   * `just` runs every build command in this pipeline. It is the most
+    #     privileged thing here after the runner itself.
+    #   * The usual installer, extractions/setup-just, is a thin wrapper over
+    #     extractions/setup-crate: two more third-party actions in the chain,
+    #     and neither verifies a checksum.
+    #   * Renovate's github-actions manager cannot bump a tool version passed
+    #     as an action input unless the action is in its `uses-with` list, so
+    #     no installer would have given automatic `just` updates anyway.
+    #
+    # amd64 only: this repository builds and ships linux/amd64 only, and the
+    # shire scale set's nodes are amd64. An arm64 runner would need a pin
+    # added here on purpose, not discovered by accident at 3am.
+    #
+    # To refresh the checksum:
+    #   curl -sSL https://github.com/casey/just/releases/download/<ver>/SHA256SUMS \
+    #     | grep x86_64-unknown-linux-musl
+    # --------------------------------------------------------------------
+    - name: Install just
+      shell: bash
+      env:
+        JUST_VERSION: ${{ inputs.just-version }}
+      run: |
+        set -euo pipefail
+        case "$(uname -m)" in
+          x86_64)
+            arch=x86_64
+            sum=4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d ;;
+          *)
+            echo "::error::No pinned just checksum for architecture $(uname -m) (this repo is amd64-only)"
+            exit 1 ;;
+        esac
+        if [ "${JUST_VERSION}" != "1.58.0" ]; then
+          echo "::error::just-version is ${JUST_VERSION} but the pinned checksum is for 1.58.0. Update both together."
+          exit 1
+        fi
+        tarball="just-${JUST_VERSION}-${arch}-unknown-linux-musl.tar.gz"
+        tmp="$(mktemp -d)"
+        curl --fail --silent --show-error --location \
+          --retry 3 --retry-connrefused \
+          -o "${tmp}/${tarball}" \
+          "https://github.com/casey/just/releases/download/${JUST_VERSION}/${tarball}"
+        echo "${sum}  ${tmp}/${tarball}" | sha256sum --check --strict
+        mkdir -p "${HOME}/.local/bin"
+        tar -xzf "${tmp}/${tarball}" -C "${HOME}/.local/bin" just
+        rm -rf "${tmp}"
+        echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+        "${HOME}/.local/bin/just" --version

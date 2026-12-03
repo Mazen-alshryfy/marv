@@ -1,0 +1,94 @@
+# Release pipeline. Re-runs the same reusable workflows as CI, then publishes
+# the image to GHCR with semver tags, and the chart at the same version.
+#
+# Scope note: this workflow *builds and publishes release artifacts*. It does
+# not deploy them anywhere -- deployment is Flux on the homelab cluster.
+#
+# A release is ONE NUMBER: the tag's semver becomes both the image's
+# `{{version}}`/`{{major}}.{{minor}}` tags (docker/metadata-action) and the
+# chart version (_chart.yaml strips the `v` the same way metadata-action
+# does), so the GitOps overlay pins once.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push image and chart to GHCR
+        type: boolean
+        default: true
+      chart-version:
+        description: >-
+          Chart version for a dispatched run (e.g. v0.1.0). On a real release
+          the tag supplies this; a dispatch has no tag, so leaving it empty
+          falls back to the justfile's continuous stamp.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# Never cancel a release mid-flight.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-test:
+    name: Build & test
+    uses: ./.github/workflows/_build-test.yaml
+    permissions:
+      contents: read
+
+  # The single definition of what a release contains: the same _container.yaml
+  # CI builds on every PR, called with push on. On a dispatched run the `push`
+  # input decides -- the same affordance that lets the whole release path be
+  # exercised from any branch without publishing.
+  containers:
+    name: Container
+    needs: build-test
+    uses: ./.github/workflows/_container.yaml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      image-name: marv
+      dockerfile: Dockerfile
+      push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+
+  # ------------------------------------------------------------------------
+  # The Helm chart, release channel -- the version passed is the tag's own
+  # semver, which is exactly what docker/metadata-action stamps on the images
+  # as `{{version}}`, so chart and images agree.
+  #
+  # ALLOW_OFFMAIN, and why it is honest here (ported from bejazzler). The
+  # recipe's gate refuses to package a chart whose version names a commit that
+  # is not on `origin/main`, because a hand-push from a branch once produced a
+  # chart naming a commit no image set existed for. A `release: published`
+  # event is not that: its commit is the tag's, chosen deliberately by a human
+  # cutting a release, and it may legitimately sit off the current `main` -- a
+  # patch release from a maintenance branch is the ordinary case. The gate is
+  # protecting against an accident this trigger cannot have. It stays exactly
+  # as written for every other caller; only this one, where the trigger
+  # already guarantees what the gate checks, overrides it.
+  # ------------------------------------------------------------------------
+  chart:
+    name: Helm chart
+    needs: [build-test, containers]
+    uses: ./.github/workflows/_chart.yaml
+    # No id-token/attestations: the chart is not attested. See _chart.yaml.
+    permissions:
+      contents: read
+      packages: write
+    with:
+      # Written release-first rather than dispatch-first so the real path is
+      # the short-circuit: on a dispatch there is no tag, and
+      # `inputs.chart-version` is a declared input with an empty default, so
+      # this is always a string.
+      version: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.chart-version }}
+      push: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+      allow-offmain: true
