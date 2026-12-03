@@ -3,6 +3,7 @@ package tokenest
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -31,7 +32,11 @@ type Inspection struct {
 	Capabilities catalog.RequestCapabilities
 	// ClassifierExcerpt is a bounded, text-only projection safe to feed to small classifiers.
 	ClassifierExcerpt string
-	// SessionHint is extracted from prompt_cache_key, metadata.session_id, or a hash of the first user turn.
+	// SessionHint is a hashed, source-prefixed sticky-session hint. First match wins:
+	// prompt_cache_key ("pck:"), metadata.session_id ("meta:"), the session component Claude Code
+	// embeds in metadata.user_id ("ccsess:"), metadata.user_id + first user turn ("uturn0:"),
+	// then system prompt + first user turn once there are >= 2 user turns ("turn0:").
+	// Raw identifiers are never stored.
 	SessionHint string
 	UserTurns   int
 }
@@ -168,18 +173,25 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	ins.UserTurns = len(userTurns)
 
 	// Session hint hierarchy: hashed prompt_cache_key -> hashed metadata.session_id ->
-	// multi-turn prefix hash (requires >=2 user turns and mixes in system prompt to avoid
-	// accidental pin sharing across unrelated single-turn or generic opening prompts).
+	// hashed session component embedded in metadata.user_id (Claude Code) ->
+	// hash of metadata.user_id + first user turn (from turn one; system prompt deliberately
+	// excluded so volatile system prompts do not break the pin) -> multi-turn prefix hash
+	// (requires >=2 user turns and mixes in system prompt to avoid accidental pin sharing
+	// across unrelated single-turn or generic opening prompts).
 	var promptCacheKey string
 	if rawPCK, ok := top["prompt_cache_key"]; ok && isNonNullJSON(rawPCK) {
 		_ = json.Unmarshal(rawPCK, &promptCacheKey)
 	}
-	var metaSessionID string
+	var metaSessionID, metaUserID string
 	if rawMeta, ok := top["metadata"]; ok && isNonNullJSON(rawMeta) {
 		var meta map[string]any
 		if json.Unmarshal(rawMeta, &meta) == nil {
 			if sid, ok := meta["session_id"].(string); ok {
 				metaSessionID = sid
+			}
+			// Non-string user_id values are not valid Anthropic metadata; ignore them.
+			if uid, ok := meta["user_id"].(string); ok && strings.TrimSpace(uid) != "" {
+				metaUserID = uid
 			}
 		}
 	}
@@ -189,6 +201,18 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	} else if metaSessionID != "" {
 		h := sha256.Sum256([]byte(metaSessionID))
 		ins.SessionHint = "meta:" + hex.EncodeToString(h[:16])
+	} else if sid := userIDSessionComponent(metaUserID); sid != "" {
+		h := sha256.Sum256([]byte(sid))
+		ins.SessionHint = "ccsess:" + hex.EncodeToString(h[:16])
+	} else if metaUserID != "" && len(userTurns) >= 1 {
+		// Length-prefix the user ID so (user_id, first turn) pairs cannot collide by
+		// shifting bytes across the boundary.
+		hasher := sha256.New()
+		hasher.Write(binary.BigEndian.AppendUint64(nil, uint64(len(metaUserID))))
+		hasher.Write([]byte(metaUserID))
+		hasher.Write([]byte(userTurns[0]))
+		sum := hasher.Sum(nil)
+		ins.SessionHint = "uturn0:" + hex.EncodeToString(sum[:16])
 	} else if len(userTurns) >= 2 {
 		hasher := sha256.New()
 		for _, sp := range systemParts {
@@ -271,6 +295,41 @@ func jsonObject(raw json.RawMessage) map[string]json.RawMessage {
 func jsonTrue(raw json.RawMessage) bool {
 	var b bool
 	return isNonNullJSON(raw) && json.Unmarshal(raw, &b) == nil && b
+}
+
+// maxParsedUserIDLen bounds how much of a client-controlled metadata.user_id is parsed for an
+// embedded session component. Claude Code's values are ~150 bytes; longer values are still
+// usable (hashed) as a plain user ID, just never parsed.
+const maxParsedUserIDLen = 1024
+
+// userIDSessionComponent extracts the per-conversation session identifier that Claude Code
+// embeds in metadata.user_id, or returns "" when none is recognisable. Known formats:
+//   - JSON-encoded object (current): {"device_id":"<64 hex>","account_uuid":"...","session_id":"<uuid>"}
+//   - legacy string: user_<hash>_account_<uuid or empty>_session_<uuid>
+//
+// The device and account parts identify the installation or user, not the conversation, so
+// only the session part is returned.
+func userIDSessionComponent(userID string) string {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || len(userID) > maxParsedUserIDLen {
+		return ""
+	}
+	if strings.HasPrefix(userID, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(userID), &obj) != nil {
+			return ""
+		}
+		sid, _ := obj["session_id"].(string)
+		return strings.TrimSpace(sid)
+	}
+	if !strings.HasPrefix(userID, "user_") {
+		return ""
+	}
+	i := strings.LastIndex(userID, "_session_")
+	if i < 0 || !strings.Contains(userID[:i], "_account_") {
+		return ""
+	}
+	return strings.TrimSpace(userID[i+len("_session_"):])
 }
 
 // inspectContent recursively inspects an OpenAI/Anthropic message content payload
