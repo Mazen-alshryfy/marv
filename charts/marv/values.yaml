@@ -34,6 +34,19 @@ service:
 # and org-level access; allowed_users alone needs no scopes. Put the env vars in
 # a Secret listed under envFromSecrets. The admin Service port is exposed
 # automatically when dashboard.enabled is true.
+#
+# This value only controls the Service port; the dashboard itself is turned on
+# by dashboard.enabled in the marv config below, and the two can disagree (a
+# Service port pointing at a dashboard that answers 404, or a dashboard with no
+# port). Set both.
+#
+# Enabling it is not by itself enough to reach the dashboard: the shipped config
+# binds admin_listen: "127.0.0.1:9090", so the new Service port forwards to a
+# loopback-only listener. To publish the dashboard, also set
+# server.admin_listen: ":9090", server.admin_key (required for non-loopback),
+# and route to this port — then restrict any ingress to the /dashboard/ path,
+# because the same listener also serves unauthenticated /metrics, /healthz and
+# /readyz plus the admin-key-gated control plane.
 dashboard:
   enabled: false
 
