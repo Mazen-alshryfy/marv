@@ -24,10 +24,10 @@ telemetry:
 dashboard:
   enabled: true
   base_url: https://marv.example.com
-  # 32 random bytes, base64-encoded. Required to be high-entropy:
-  # /dashboard/login serves sealed ciphertext to unauthenticated callers.
-  # In production use env, e.g. ${env.MARV_DASHBOARD_SESSION_SECRET} from `openssl rand -base64 32`.
-  session_secret: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+  # 32 random bytes, base64-encoded (e.g. `openssl rand -base64 32`).
+  # Required to be high-entropy: /dashboard/login serves sealed ciphertext to
+  # unauthenticated callers.
+  session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}
   session_ttl: 8h
   github:
     client_id: ${env.MARV_GITHUB_CLIENT_ID}

@@ -191,6 +191,72 @@ func TestDashboardValidation(t *testing.T) {
 			t.Fatalf("expected disabled dashboard to validate, got: %v", err)
 		}
 	})
+
+	t.Run("session_ttl bounds enforced", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			ttl     string
+			wantErr string
+		}{
+			{"negative ttl rejected", "-1h", "session_ttl"},
+			{"sub-second ttl rejected", "500ms", "session_ttl"},
+			{"over 7d rejected", "169h", "session_ttl"},
+			{"multi-year ttl rejected", "87600h", "session_ttl"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				block := dashboardValid + "  session_ttl: " + tc.ttl + "\n"
+				if _, err := Load([]byte(dashboardTestBase+block), LoadOptions{}); err == nil ||
+					!strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q for session_ttl=%s, got: %v", tc.wantErr, tc.ttl, err)
+				}
+			})
+		}
+
+		for _, ttl := range []string{"1s", "12h", "168h"} {
+			block := dashboardValid + "  session_ttl: " + ttl + "\n"
+			if _, err := Load([]byte(dashboardTestBase+block), LoadOptions{}); err != nil {
+				t.Fatalf("expected session_ttl=%s to validate, got: %v", ttl, err)
+			}
+		}
+
+		// Explicit invalid session_ttl is rejected even when disabled.
+		disabledBadTTL := dashboardTestBase + "dashboard:\n  enabled: false\n  session_ttl: -5s\n"
+		if _, err := Load([]byte(disabledBadTTL), LoadOptions{}); err == nil ||
+			!strings.Contains(err.Error(), "session_ttl") {
+			t.Fatalf("expected invalid session_ttl rejected even when disabled, got: %v", err)
+		}
+	})
+
+	t.Run("AllowMissingEnv accepts env placeholder secret while rejecting literal bad secrets", func(t *testing.T) {
+		envBlock := strings.Replace(dashboardValid, dashSessionSecret, "${env.MARV_DASHBOARD_SESSION_SECRET}", 1)
+		cfg, err := Load([]byte(dashboardTestBase+envBlock), LoadOptions{
+			AllowMissingEnv: true,
+			LookupEnv:       func(string) (string, bool) { return "", false },
+		})
+		if err != nil {
+			t.Fatalf("expected ${env.MARV_DASHBOARD_SESSION_SECRET} to pass with AllowMissingEnv=true, got: %v", err)
+		}
+		if !cfg.HasPlaceholderEnv {
+			t.Fatalf("expected HasPlaceholderEnv=true")
+		}
+
+		// Literal placeholder string without AllowMissingEnv must still fail!
+		literalPlaceholder := strings.Replace(dashboardValid, dashSessionSecret, "placeholder-MARV_DASHBOARD_SESSION_SECRET", 1)
+		if _, err := Load([]byte(dashboardTestBase+literalPlaceholder), LoadOptions{}); err == nil ||
+			!strings.Contains(err.Error(), "session_secret") {
+			t.Fatalf("expected literal placeholder- string to be rejected when AllowMissingEnv=false, got: %v", err)
+		}
+
+		// Hardcoded bad secret must STILL fail even when AllowMissingEnv=true and another env var triggered HasPlaceholderEnv!
+		badWithOtherPlaceholder := strings.Replace(dashboardValid, dashSessionSecret, "not-valid-base64!!!", 1)
+		badWithOtherPlaceholder = strings.Replace(badWithOtherPlaceholder, "client-1", "${env.MARV_GITHUB_CLIENT_ID}", 1)
+		if _, err := Load([]byte(dashboardTestBase+badWithOtherPlaceholder), LoadOptions{
+			AllowMissingEnv: true,
+			LookupEnv:       func(string) (string, bool) { return "", false },
+		}); err == nil || !strings.Contains(err.Error(), "session_secret") {
+			t.Fatalf("expected non-placeholder bad session_secret to fail even with AllowMissingEnv=true, got: %v", err)
+		}
+	})
 }
 
 func TestInvalidFixturesRejected(t *testing.T) {
