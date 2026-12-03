@@ -74,7 +74,35 @@ check: fmt-check vet test validate-config
 # claim stays true without anyone remembering. The version is pinned here
 # and CI calls this recipe (ci.yaml's lint job), so local and CI agree.
 # .github/actionlint.yaml declares the self-hosted runner labels.
+#
+# Two things this recipe refuses to leave to chance:
+#   * shellcheck must be on PATH. actionlint only checks `run:` scripts when
+#     it finds one and SKIPS THAT PASS SILENTLY otherwise, so a machine
+#     without it would lint less and still print "clean". Pinned at 0.11.0 in
+#     mise.toml (local) and in ci.yaml's lint job (CI).
+#   * every `image:` / `FROM` that names the golang toolchain must carry the
+#     SAME digest. The pin lives in four places (Dockerfile builder,
+#     _build-test, _audit, the lint job); a bump that misses one silently
+#     ends "tests and the shipped binary share a toolchain".
+
+# Lint the workflows (actionlint + shellcheck) and the golang digest lockstep.
 lint-workflows actionlint-version="v1.7.12":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v shellcheck >/dev/null; then
+        echo "shellcheck is not on PATH: actionlint would silently skip every run: script."
+        echo "Install the pinned one (mise install) and re-run."
+        exit 1
+    fi
+    refs="$(grep -rhE '^[[:space:]]*(image:|FROM)[[:space:]]+golang:' Dockerfile .github/workflows \
+        | grep -oE 'golang:[^[:space:]]+' | sort -u)"
+    if [ "$(grep -c . <<<"${refs}")" -ne 1 ] || [[ "${refs}" != *@sha256:* ]]; then
+        echo "The golang toolchain image must be ONE digest-pinned reference everywhere; found:"
+        echo "${refs:-<none>}"
+        grep -rnE '^[[:space:]]*(image:|FROM)[[:space:]]+golang:' Dockerfile .github/workflows || true
+        exit 1
+    fi
+    echo "golang image lockstep: ${refs}"
     go run github.com/rhysd/actionlint/cmd/actionlint@{{ actionlint-version }}
 
 # ------------------------------------------------------------------------------ audit

@@ -129,7 +129,11 @@ as bejazzler. Container images (`golang:1.27-bookworm`, distroless
 `nonroot`) are digest-pinned in both the workflows and the Dockerfile —
 Renovate's `docker` manager bumps them. Tools (`just` 1.58.0, `helm` 4.2.4)
 are version+sha256 pinned with a matching-version guard; refresh commands are
-in the step comments. `actionlint` (v1.7.12) and `govulncheck` are
+in the step comments. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
+and version-pinned in `mise.toml`; `just lint-workflows` refuses to run
+without it (actionlint otherwise skips `run:` scripts silently) and also
+fails unless every golang `image:`/`FROM` carries one identical digest.
+`actionlint` (v1.7.12) and `govulncheck` are
 version-pinned in the justfile recipes CI calls; govulncheck additionally
 pins an x/tools bump because x/vuln v1.1.4's bundled one panics on go1.27
 stdlib — rationale in the recipe, verification via the Go module checksum

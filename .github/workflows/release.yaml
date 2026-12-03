@@ -81,7 +81,7 @@ jobs:
           set -euo pipefail
           semver='^(v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?)$'
           if [ "$EVENT" = "release" ]; then
-            if ! printf '%s' "$TAG" | grep -Eq "$semver"; then
+            if ! grep -Eq "$semver" <<<"$TAG"; then
               echo "::error::Release tag '$TAG' is not vMAJOR.MINOR.PATCH (a leading v is optional). Fix the tag; nothing has been published."
               exit 1
             fi

@@ -187,8 +187,9 @@ jobs:
           # Helm parses versions with Masterminds/semver and refuses anything
           # it cannot order. Catching a malformed tag here names the tag;
           # catching it in `helm package` names a temp file, later.
-          if ! printf '%s' "${version}" \
-            | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+          # Here-string, not a pipe: under pipefail `printf | grep -q` can
+          # fail on grep's early exit (shellcheck SC2337).
+          if ! grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' <<<"${version}"; then
             echo "::error::'${RAW}' is not a semantic version. A release tag must be vMAJOR.MINOR.PATCH (a leading v is optional)."
             exit 1
           fi

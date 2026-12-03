@@ -108,6 +108,10 @@ jobs:
             workflows:
               - '.github/**'
               - 'justfile'
+              # lint-workflows also enforces that the Dockerfile's golang
+              # digest matches the job containers', so a Dockerfile-only
+              # bump must run it too.
+              - 'Dockerfile'
 
   # ------------------------------------------------------------------------
   # Post-merge cancels pre-merge.
@@ -251,6 +255,43 @@ jobs:
 
       - name: Set up just
         uses: ./.github/actions/setup-just
+
+      # shellcheck, pinned by version AND SHA-256 like just and helm. The
+      # golang image does not ship it, and without it actionlint silently
+      # skips the pass that checks every `run:` script -- the recipe refuses
+      # to run in that state. Same pin as mise.toml, so local and CI lint
+      # with the same rule set.
+      #
+      # amd64 only, matching the repo's platform policy. To refresh the
+      # checksum: sha256sum the release tarball (upstream publishes none
+      # beside it; the release API's asset `digest` field is the cross-check).
+      - name: Install shellcheck
+        shell: bash
+        env:
+          SHELLCHECK_VERSION: 0.11.0
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              arch=x86_64
+              sum=b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6 ;;
+            *)
+              echo "::error::No pinned shellcheck checksum for architecture $(uname -m) (this repo is amd64-only)"
+              exit 1 ;;
+          esac
+          tarball="shellcheck-v${SHELLCHECK_VERSION}.linux.${arch}.tar.gz"
+          tmp="$(mktemp -d)"
+          curl --fail --silent --show-error --location \
+            --retry 3 --retry-connrefused \
+            -o "${tmp}/${tarball}" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${tarball}"
+          echo "${sum}  ${tmp}/${tarball}" | sha256sum --check --strict
+          tar -xzf "${tmp}/${tarball}" -C "${tmp}"
+          mkdir -p "${HOME}/.local/bin"
+          install -m 0755 "${tmp}/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "${HOME}/.local/bin/shellcheck"
+          rm -rf "${tmp}"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          "${HOME}/.local/bin/shellcheck" --version
 
       - name: Lint workflows
         run: just lint-workflows

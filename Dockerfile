@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# Digest-pinned bases: the CI container image in .github/workflows/_build-test.yaml
-# carries the same golang digest, so tests run against the exact toolchain that
-# builds the shipped binary. Renovate's docker manager bumps both in lockstep.
+# Digest-pinned bases: the CI job containers (_build-test.yaml, _audit.yaml and
+# ci.yaml's lint job) carry the same golang digest, so tests run against the
+# exact toolchain that builds the shipped binary. `just lint-workflows` fails
+# if the four references ever differ; bump them together.
 FROM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
 WORKDIR /src
 
