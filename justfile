@@ -70,6 +70,13 @@ validate-config:
 # Everything a pre-push check should be.
 check: fmt-check vet test validate-config
 
+# Static analysis of the workflow suite itself, so the "actionlint clean"
+# claim stays true without anyone remembering. The version is pinned here
+# and CI calls this recipe (ci.yaml's lint job), so local and CI agree.
+# .github/actionlint.yaml declares the self-hosted runner labels.
+lint-workflows actionlint-version="v1.7.12":
+    go run github.com/rhysd/actionlint/cmd/actionlint@{{ actionlint-version }}
+
 # ------------------------------------------------------------------------------ audit
 
 # Report vulnerabilities in dependencies that are actually REACHABLE from the
@@ -119,28 +126,41 @@ audit vuln-version="v1.1.4" tools-version="v0.53.0":
 # version a local render produces and the version CI produces for the same
 # commit are the SAME STRING.
 #
-# THE DEFAULT VERSION'S SHAPE IS LOAD-BEARING (inherited from bejazzler, where
-# the analysis lives; see bejazzler justfile `publish-chart` and its Masterminds
-# note). Helm and Flux both select versions with Masterminds/semver, where a
-# numeric prerelease identifier ALWAYS sorts below an alphanumeric one, so:
+# THE DEFAULT VERSION'S SHAPE IS LOAD-BEARING. Helm and Flux both select
+# versions with Masterminds/semver, where a numeric prerelease identifier
+# ALWAYS sorts below an alphanumeric one, so:
 #   * a bare short SHA does not order chronologically at all;
 #   * the FIRST identifier must be numeric and monotonic -- the commit's own
 #     unix time is both, and unlike a CI run number is reproducible from the
 #     commit alone, which is what lets local and CI agree;
 #   * the SHA carries a `g` prefix, git-describe style, so an all-digit short
 #     SHA can never land as a numeric identifier with a leading zero, which
-#     Masterminds rejects outright.
+#     Masterminds rejects outright;
+#   * the abbreviation length is FIXED at 12 (`--short=12`), because git's
+#     default is to scale it to the object count of the local repository:
+#     a long-lived laptop clone may print 8 where CI's fresh clone prints 7,
+#     and two renderings of one commit would then be two different versions
+#     -- destroying the same-string property this recipe exists to guarantee.
 # The matching Helm/Flux constraint for the continuous channel is
 # `>=0.0.0-0 <0.0.1`.
 #
 # APP_VERSION doubles as the image tag in charts/marv/templates/deployment.yaml
 # (`{{ .Values.image.tag | default .Chart.AppVersion }}`), so it must name a
-# tag that actually exists when someone installs the chart: release versions
-# match the images' `{{version}}` tag (docker/metadata-action strips the `v`,
-# and we do too); the continuous channel maps to `latest`, which
-# container-publish has pushed for the same commit before chart-publish runs.
+# tag that actually exists when someone installs the chart, and one that
+# cannot silently mean something else later:
+#   * release versions match the images' `{{version}}` tag (docker/
+#     metadata-action strips the `v`, and we do too);
+#   * the continuous channel maps to `sha-<full sha>` -- the immutable tag
+#     container-publish pushes for the very commit it stamps, before
+#     chart-publish runs. NOT `latest`: with the chart's `pullPolicy:
+#     IfNotPresent`, a node holding an old `latest` would not pull the new
+#     one on `helm upgrade`, and a chart version documented as a commit
+#     would not even identify the image it runs.
 # GitOps overlays pin image.tag explicitly; this default is what a bare
-# `helm install` of a downloaded chart gets.
+# `helm install` of a downloaded chart gets. (A local dry run from an
+# unbuilt commit names a `sha-` tag that does not exist yet -- the
+# off-main gate already refuses to publish that case, and the tarball
+# itself renders fine.)
 #
 # CHART_PUSH=0 stops at the packaged tarball -- CI's dry-run affordance, and
 # the way to check a chart builds without touching the registry.
@@ -150,7 +170,7 @@ audit vuln-version="v1.1.4" tools-version="v0.53.0":
 # gate. It is never a way to get a stuck run green.
 
 # Lint, gate, package and (unless CHART_PUSH=0) push the Helm chart.
-publish-chart version=("0.0.0-" + `git show -s --format=%ct HEAD` + ".g" + `git rev-parse --short HEAD`):
+publish-chart version=("0.0.0-" + `git show -s --format=%ct HEAD` + ".g" + `git rev-parse --short=12 HEAD`):
     #!/usr/bin/env bash
     set -euo pipefail
     # The version names a commit, so the tree being packaged must BE that
@@ -173,7 +193,7 @@ publish-chart version=("0.0.0-" + `git show -s --format=%ct HEAD` + ".g" + `git 
     fi
     helm lint charts/marv
     case "{{ version }}" in
-        0.0.0-*) app_version="latest" ;;
+        0.0.0-*) app_version="sha-$(git rev-parse HEAD)" ;;
         *)       app_version="{{ version }}" ;;
     esac
     mkdir -p {{ artifacts }}
