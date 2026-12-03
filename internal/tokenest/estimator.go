@@ -97,11 +97,7 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	}
 	ins.Capabilities.HasTools = len(tools) > 0 || len(functions) > 0
 
-	if rf, ok := top["response_format"]; ok && isNonNullJSON(rf) {
-		if strings.Contains(string(rf), "json_schema") {
-			ins.Capabilities.HasStructuredOutput = true
-		}
-	}
+	ins.Capabilities.HasStructuredOutput = needsStructuredOutput(top, tools)
 
 	imageCount := 0
 	estTokens := 0
@@ -206,6 +202,75 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	}
 
 	return ins, nil
+}
+
+// needsStructuredOutput reports whether the request asks for schema-constrained decoding,
+// which is what the structured_outputs capability describes. Detection is by request shape,
+// so one pass covers both dialects:
+//
+//   - OpenAI Chat Completions: response_format.type == "json_schema".
+//   - Anthropic Messages: output_config.format.type == "json_schema", or the deprecated beta
+//     form, top-level output_format.type == "json_schema".
+//   - Either dialect: a tool definition with strict: true (Anthropic and flat function tools
+//     carry it on the tool; OpenAI Chat Completions carries it on tools[].function).
+//
+// Deliberately not signals:
+//   - Forced tool use (Anthropic tool_choice type "tool"/"any", OpenAI tool_choice "required"
+//     or a named function). That is a tools requirement, already covered by HasTools; treating
+//     it as structured output would over-prune models that call tools well without
+//     schema-constrained decoding.
+//   - OpenAI response_format type "json_object" (JSON mode). It promises syntactically valid
+//     JSON only, not schema adherence, and is far more widely supported.
+//
+// Every field is client-controlled, so values of the wrong JSON type are ignored.
+func needsStructuredOutput(top map[string]json.RawMessage, tools []json.RawMessage) bool {
+	if isJSONSchemaFormat(top["response_format"]) || isJSONSchemaFormat(top["output_format"]) {
+		return true
+	}
+	if outCfg := jsonObject(top["output_config"]); outCfg != nil && isJSONSchemaFormat(outCfg["format"]) {
+		return true
+	}
+	for _, t := range tools {
+		tool := jsonObject(t)
+		if tool == nil {
+			continue
+		}
+		if jsonTrue(tool["strict"]) {
+			return true
+		}
+		if fn := jsonObject(tool["function"]); fn != nil && jsonTrue(fn["strict"]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isJSONSchemaFormat reports whether raw is an object whose "type" is the string "json_schema".
+func isJSONSchemaFormat(raw json.RawMessage) bool {
+	obj := jsonObject(raw)
+	if obj == nil {
+		return false
+	}
+	var typ string
+	return json.Unmarshal(obj["type"], &typ) == nil && typ == "json_schema"
+}
+
+// jsonObject decodes raw as a JSON object, returning nil for absent, null or non-object values.
+func jsonObject(raw json.RawMessage) map[string]json.RawMessage {
+	if !isNonNullJSON(raw) {
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil
+	}
+	return obj
+}
+
+// jsonTrue reports whether raw is the JSON literal true.
+func jsonTrue(raw json.RawMessage) bool {
+	var b bool
+	return isNonNullJSON(raw) && json.Unmarshal(raw, &b) == nil && b
 }
 
 // inspectContent recursively inspects an OpenAI/Anthropic message content payload
