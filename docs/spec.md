@@ -104,7 +104,7 @@
 - **Privacy as a core invariant**: Guarantee requests marked local-only never transmit data off-prem / outside the VPC (`local: true` providers only).
 - **Model-Name Modifier (`:local-only`)**:
   - Downstream callers can append `:local-only` to a model name (e.g., `virtual/coder:local-only`, `virtual/system-1:local-only`).
-  - Parsed strictly from the right against an explicit modifier allowlist (preventing collisions with model tags like `ollama/llama3:8b` and rejecting unrecognized modifier typos rather than letting passthrough globs match them).
+  - Parsed strictly from the right against an explicit modifier allowlist (preventing collisions with model tags like `ollama/llama3:8b` and rejecting unrecognized `:` modifier typos rather than letting passthrough globs or `routing.catch_all` match them). Note: in-band modifier typo detection keys on the `:` delimiter (colon-less slips like `virtual/coder-local-only` are indistinguishable from unknown model names and reach `routing.catch_all`); for sensitive workloads, issue dedicated virtual keys with `force_local_only: true`.
   - **Tree Pruning & `local_fallback` Activation**: Before normal routing runs, prune all non-local providers/models from the entire routing tree (primaries, fallbacks, catch-alls, classifiers, nested virtual models). Where a pruned route/classifier defines a `local_fallback` (which must itself be `local: true`), promote it.
   - **Fail-Closed Guarantee**: If no eligible local target or local classifier remains after pruning (and `local_fallback` substitution), fail closed with an explicit HTTP error (`403`/`503`).
   - **Defense-in-Depth**:

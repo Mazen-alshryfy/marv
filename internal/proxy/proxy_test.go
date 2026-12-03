@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -502,5 +503,370 @@ func TestRewriteJSONModelBytePreserving(t *testing.T) {
 	sseGot := rewriteSSEDataLineModel(sseIn, "virtual/reviewer", "anthropic")
 	if !strings.Contains(string(sseGot), `"model":"virtual/reviewer"`) {
 		t.Fatalf("expected Anthropic SSE message_start model rewritten, got %q", string(sseGot))
+	}
+}
+
+func TestRewriteJSONModelHostileInputs(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		newMod  string
+		wantErr bool
+		wantOut string
+	}{
+		{
+			name:    "duplicate top-level model smuggling rejected",
+			in:      `{"model":"decoy","messages":[],"model":"openai/gpt-5-pro"}`,
+			newMod:  "cheap",
+			wantErr: true,
+		},
+		{
+			name:    "unicode-escaped duplicate model key rejected",
+			in:      `{"model":"decoy","\u006dodel":"openai/gpt-5-pro"}`,
+			newMod:  "cheap",
+			wantErr: true,
+		},
+		{
+			name:    "unicode-escaped single model key spliced safely",
+			in:      `{"\u006dodel":"old","messages":[{"model":"nested"}]}`,
+			newMod:  "new-m",
+			wantOut: `{"\u006dodel":"new-m","messages":[{"model":"nested"}]}`,
+		},
+		{
+			name:    "nested model keys untouched",
+			in:      `{"messages":[{"content":"{\"model\":\"inner\"}","model":"nested"}],"model":"orig","meta":{"model":"deep"}}`,
+			newMod:  "target",
+			wantOut: `{"messages":[{"content":"{\"model\":\"inner\"}","model":"nested"}],"model":"target","meta":{"model":"deep"}}`,
+		},
+		{
+			name:    "non-string model number rejected",
+			in:      `{"model":123,"messages":[]}`,
+			newMod:  "target",
+			wantErr: true,
+		},
+		{
+			name:    "non-string model null rejected",
+			in:      `{"model":null,"messages":[]}`,
+			newMod:  "target",
+			wantErr: true,
+		},
+		{
+			name:    "non-string model object rejected",
+			in:      `{"model":{"id":"a"}}`,
+			newMod:  "target",
+			wantErr: true,
+		},
+		{
+			name:    "missing model key rejected",
+			in:      `{"messages":[{"model":"nested"}]}`,
+			newMod:  "target",
+			wantErr: true,
+		},
+		{
+			name:    "trailing garbage after object rejected",
+			in:      `{"model":"a"}{"model":"b"}`,
+			newMod:  "target",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rewriteJSONModel([]byte(tc.in), tc.newMod)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %q", tc.in, string(got))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.in, err)
+			}
+			if string(got) != tc.wantOut {
+				t.Fatalf("got %s, want %s", string(got), tc.wantOut)
+			}
+			// Cross-check decoded semantics against encoding/json.
+			var decIn, decOut map[string]any
+			if err := json.Unmarshal([]byte(tc.in), &decIn); err != nil {
+				t.Fatalf("unmarshal input: %v", err)
+			}
+			if err := json.Unmarshal(got, &decOut); err != nil {
+				t.Fatalf("unmarshal output: %v", err)
+			}
+			if decOut["model"] != tc.newMod {
+				t.Fatalf("decoded model=%v, want %q", decOut["model"], tc.newMod)
+			}
+			decIn["model"] = tc.newMod
+			if !reflect.DeepEqual(decIn, decOut) {
+				t.Fatalf("decoded JSON mismatch:\nin:  %#v\nout: %#v", decIn, decOut)
+			}
+		})
+	}
+}
+
+func FuzzRewriteJSONModel(f *testing.F) {
+	f.Add([]byte(`{"model":"a","x":1}`), "b")
+	f.Add([]byte(`{"model":"a","model":"b"}`), "c")
+	f.Add([]byte(`{"z":[1,{"model":"nested"}],"model":"a<b&c>"}`), "x/y:1")
+	f.Add([]byte(`{"\u006dodel":"a"}`), "b")
+	f.Fuzz(func(t *testing.T, body []byte, newModel string) {
+		out, err := rewriteJSONModel(body, newModel)
+		if err != nil {
+			return
+		}
+		var decIn, decOut map[string]any
+		if json.Unmarshal(body, &decIn) != nil {
+			// If input itself wasn't valid JSON for encoding/json, skip semantic compare.
+			return
+		}
+		if err := json.Unmarshal(out, &decOut); err != nil {
+			t.Fatalf("rewriteJSONModel produced invalid JSON %q from %q: %v", string(out), string(body), err)
+		}
+		// Compute JSON-normalized expected string (encoding/json replaces invalid UTF-8 with U+FFFD).
+		wantBytes, _ := json.Marshal(newModel)
+		var wantModel string
+		_ = json.Unmarshal(wantBytes, &wantModel)
+		if decOut["model"] != wantModel {
+			t.Fatalf("rewritten model=%v, want %q (out=%q)", decOut["model"], wantModel, string(out))
+		}
+		// Verify top-level "model" key appears exactly once in rewritten output (no smuggling).
+		if countTopLevelJSONKey(out, "model") != 1 {
+			t.Fatalf("expected exactly 1 top-level model key in rewritten output %q", string(out))
+		}
+		decIn["model"] = wantModel
+		if !reflect.DeepEqual(decIn, decOut) {
+			t.Fatalf("semantic mismatch after rewrite:\nin:  %#v\nout: %#v", decIn, decOut)
+		}
+	})
+}
+
+func countTopLevelJSONKey(data []byte, target string) int {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return -1
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return -1
+	}
+	count := 0
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return -1
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return -1
+		}
+		if key == target {
+			count++
+		}
+		var discard json.RawMessage
+		if err := dec.Decode(&discard); err != nil {
+			return -1
+		}
+	}
+	return count
+}
+
+func TestDuplicateModelSmugglingAndUpstream401MappingAndDeferredLocalFallback(t *testing.T) {
+	var upstreamHits atomic.Int32
+	auth401Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+			return
+		}
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":"invalid x-api-key: sk-upstream-secret"}`))
+	}))
+	defer auth401Srv.Close()
+
+	localOKSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"ok-local"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"ok","model":"ok-local","choices":[{"message":{"content":"survived"}}]}`))
+	}))
+	defer localOKSrv.Close()
+
+	localClfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"clf"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"clf","model":"clf","choices":[{"message":{"content":"a"}}]}`))
+	}))
+	defer localClfSrv.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  authfail:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: ` + auth401Srv.URL + `
+    keys: ["bad-up-key"]
+    discover: true
+  cloud:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + auth401Srv.URL + `
+    keys: ["cloud-key"]
+    passthrough: ["cloud-clf"]
+  localok:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: ` + localOKSrv.URL + `
+    discover: true
+  localclf:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: ` + localClfSrv.URL + `
+    discover: true
+virtual_providers:
+  virtual:
+    models:
+      # Complex VM with NO local classifier -> fails local-only resolution when deferred!
+      broken-local-vm:
+        type: complex
+        classifier: { target: cloud/cloud-clf }
+        catch_all: { target: localok/ok-local }
+        classes:
+          - name: a
+            signals: ["a"]
+            examples: ["a"]
+            route: { target: localok/ok-local }
+          - name: b
+            signals: ["b"]
+            examples: ["b"]
+            route: { target: localok/ok-local }
+      # Inner complex VM: local classifier picks class "a" -> primary fails (401),
+      # deferred complex VM fails local-only.
+      mid-local:
+        type: complex
+        classifier: { target: localclf/clf }
+        catch_all: { target: localok/ok-local }
+        classes:
+          - name: a
+            signals: ["a"]
+            examples: ["a"]
+            route:
+              target: authfail/m1
+              fallbacks:
+                - target: virtual/broken-local-vm
+                  weight: 100
+          - name: b
+            signals: ["b"]
+            examples: ["b"]
+            route: { target: localok/ok-local }
+      # Outer simple VM: expands mid-local first (authfail/m1 -> deferred broken-local-vm),
+      # then appends localok/ok-local. Queue must survive the deferred local-only failure!
+      resilient-local:
+        type: simple
+        route:
+          target: virtual/mid-local
+          fallbacks:
+            - target: localok/ok-local
+              weight: 100
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.RefreshAll(context.Background())
+	rt, _ := router.New(cfg, cat, nil)
+	tel := telemetry.New(cfg.Telemetry, nil)
+	srv := New(rt, cat, tel)
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	defer dataSrv.Close()
+
+	// 1. Duplicate top-level "model" key MUST be rejected with 400 before contacting any upstream!
+	before := upstreamHits.Load()
+	resp, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+		bytes.NewReader([]byte(`{"model":"authfail/m1","messages":[],"model":"openai/gpt-5-pro"}`)))
+	if err != nil {
+		t.Fatalf("smuggle POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on duplicate model key, got %d", resp.StatusCode)
+	}
+	if upstreamHits.Load() != before {
+		t.Fatalf("duplicate model request should never contact upstream")
+	}
+
+	// 2. Exhausted upstream 401 MUST NOT replay 401 or upstream auth body to client;
+	// must return 502 with X-Marv-Request-ID header!
+	resp2, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+		bytes.NewReader([]byte(`{"model":"authfail/m1","messages":[{"role":"user","content":"hi"}]}`)))
+	if err != nil {
+		t.Fatalf("401 POST: %v", err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected upstream 401 mapped to 502, got %d (%s)", resp2.StatusCode, string(b2))
+	}
+	if strings.Contains(string(b2), "sk-upstream-secret") {
+		t.Fatalf("upstream auth error body leaked to client: %s", string(b2))
+	}
+	if resp2.Header.Get("X-Marv-Request-ID") == "" {
+		t.Fatalf("expected X-Marv-Request-ID on exhausted error response")
+	}
+
+	// 3. Deferred fallback failing local-only MUST continue to next valid local candidate in queue!
+	// Lift authfail/m1 quarantine from test 2 so primary attempts first and falls through to queue.
+	cat.RecordSuccess("authfail", "m1", 0)
+	resp3, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+		bytes.NewReader([]byte(`{"model":"virtual/resilient-local:local-only","messages":[{"role":"user","content":"hi"}]}`)))
+	if err != nil {
+		t.Fatalf("deferred local POST: %v", err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || resp3.Header.Get("X-Marv-Model") != "localok/ok-local" {
+		t.Fatalf("expected deferred local-only failure to continue to localok/ok-local, got status=%d model=%q", resp3.StatusCode, resp3.Header.Get("X-Marv-Model"))
+	}
+
+	// 4. When local primary fails (401) and deferred local-only fallback is the only remaining
+	// candidate, queue exhausts cleanly to 502 (not cloud leak) with X-Marv-* headers.
+	cat.RecordSuccess("authfail", "m1", 0)
+	resp4, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+		bytes.NewReader([]byte(`{"model":"virtual/mid-local:local-only","messages":[{"role":"user","content":"hi"}]}`)))
+	if err != nil {
+		t.Fatalf("deferred local exhausted POST: %v", err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 when local primary returned 401 and deferred fallback failed local-only, got %d", resp4.StatusCode)
+	}
+	if resp4.Header.Get("X-Marv-Request-ID") == "" || resp4.Header.Get("X-Marv-Local-Only") != "true" {
+		t.Fatalf("expected X-Marv-Request-ID and X-Marv-Local-Only headers on exhausted response")
+	}
+
+	// 5. Direct request to broken-local-vm:local-only with no local candidates must fail closed with 403.
+	resp5, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+		bytes.NewReader([]byte(`{"model":"virtual/broken-local-vm:local-only","messages":[{"role":"user","content":"hi"}]}`)))
+	if err != nil {
+		t.Fatalf("broken local-only POST: %v", err)
+	}
+	resp5.Body.Close()
+	if resp5.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for broken-local-vm:local-only, got %d", resp5.StatusCode)
+	}
+	if resp5.Header.Get("X-Marv-Request-ID") == "" {
+		t.Fatalf("expected X-Marv-Request-ID on 403 routing error response")
 	}
 }

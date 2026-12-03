@@ -113,9 +113,10 @@ type Catalog struct {
 	logger    *slog.Logger
 	providers map[string]*providerRuntime
 
-	mu     sync.RWMutex
-	models map[string]*ModelEntry // canonical `<provider>/<model>` -> entry
-	ready  bool
+	rebuildMu sync.Mutex // serializes rebuildEntries so overlapping polls cannot publish a stale table
+	mu        sync.RWMutex
+	models    map[string]*ModelEntry // canonical `<provider>/<model>` -> entry
+	ready     bool
 }
 
 // New initializes a Catalog from a validated Config.
@@ -382,22 +383,30 @@ func (c *Catalog) RecordPassiveFailure(providerID, upstreamModel string, keyIdx 
 	switch {
 	case statusCode == http.StatusTooManyRequests:
 		wait := clampRetryAfter(retryAfter, defaultRateLimitBackoff)
+		markModel := true
 		if keyIdx >= 0 && keyIdx < len(pr.keyBackoffUntil) && len(pr.cfg.Keys) > 1 {
-			// Multi-key provider: cool down this specific key so subsequent attempts rotate.
-			keyWait := wait
-			if keyWait > 30*time.Second {
-				keyWait = 30 * time.Second
+			// Multi-key provider: cool down this specific key and only mark the model
+			// rate_limited once every key on the provider is cooled or quarantined.
+			pr.keyBackoffUntil[keyIdx] = now.Add(wait)
+			allKeysUnavailable := true
+			for i := range pr.keyBackoffUntil {
+				if !pr.keyQuarantined[i] && !now.Before(pr.keyBackoffUntil[i]) {
+					allKeysUnavailable = false
+					break
+				}
 			}
-			pr.keyBackoffUntil[keyIdx] = now.Add(keyWait)
+			markModel = allKeysUnavailable
 		}
-		if upstreamModel != "" {
+		if markModel && upstreamModel != "" {
 			mh := pr.ensureModelHealthLocked(upstreamModel)
 			mh.status = StatusRateLimited
 			mh.backoffUntil = now.Add(wait)
 			mh.reason = fmt.Sprintf("429 rate limited until %s", mh.backoffUntil.Format(time.RFC3339))
 		}
 
-	case statusCode == http.StatusUnauthorized || statusCode == http.StatusPaymentRequired || statusCode == http.StatusForbidden:
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusPaymentRequired:
+		// Quarantine the credential on 401/402 only; 403 is often request- or
+		// moderation-scoped and must not take down a single-key provider for all callers.
 		if keyIdx >= 0 && keyIdx < len(pr.keyBackoffUntil) {
 			pr.keyQuarantined[keyIdx] = true
 			pr.keyBackoffUntil[keyIdx] = now.Add(defaultKeyQuarantine)
@@ -526,7 +535,7 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		return
 	}
 
-	discovered, rateLimitedWait, err := c.fetchAllModels(ctx, pr)
+	discovered, usedKeyIdx, rateLimitedWait, err := c.fetchAllModels(ctx, pr)
 	if rateLimitedWait > 0 {
 		wait := clampRetryAfter(rateLimitedWait, 30*time.Second)
 		pr.mu.Lock()
@@ -567,6 +576,11 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	pr.probeBackoffUntil = time.Time{}
 	pr.lastChecked = now
 	pr.discovered = discovered
+	// A successful authenticated /v1/models probe lifts quarantine on the key that succeeded.
+	if usedKeyIdx >= 0 && usedKeyIdx < len(pr.keyQuarantined) {
+		pr.keyQuarantined[usedKeyIdx] = false
+		pr.keyBackoffUntil[usedKeyIdx] = time.Time{}
+	}
 	if slots.Total > 0 {
 		pr.slots = slots
 	}
@@ -575,9 +589,10 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 
 // fetchAllModels queries GET /v1/models (following pagination for Anthropic's
 // cursor-based list-models API) without incurring inference tokens or billing.
-func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[string]*discoveredModel, time.Duration, error) {
+func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[string]*discoveredModel, int, time.Duration, error) {
 	all := make(map[string]*discoveredModel)
 	afterID := ""
+	usedKeyIdx := -1
 
 	for page := 0; page < maxModelPages; page++ {
 		modelsURL := pr.cfg.BaseURL + "/v1/models"
@@ -592,9 +607,10 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 		if err != nil {
-			return nil, 0, fmt.Errorf("build request: %w", err)
+			return nil, usedKeyIdx, 0, fmt.Errorf("build request: %w", err)
 		}
-		if key, _ := c.SelectKeyWithIndex(pr.id); key != "" {
+		if key, idx := c.SelectKeyWithIndex(pr.id); key != "" {
+			usedKeyIdx = idx
 			if pr.cfg.Dialect == "anthropic" {
 				req.Header.Set("x-api-key", key)
 				req.Header.Set("anthropic-version", "2023-06-01")
@@ -605,7 +621,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 
 		resp, err := c.client.Do(req)
 		if err != nil {
-			return nil, 0, fmt.Errorf("endpoint unreachable: %w", err)
+			return nil, usedKeyIdx, 0, fmt.Errorf("endpoint unreachable: %w", err)
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
@@ -614,23 +630,23 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 				wait = 30 * time.Second
 			}
 			resp.Body.Close()
-			return nil, wait, nil
+			return nil, usedKeyIdx, wait, nil
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			resp.Body.Close()
-			return nil, 0, fmt.Errorf("/v1/models returned HTTP %d", resp.StatusCode)
+			return nil, usedKeyIdx, 0, fmt.Errorf("/v1/models returned HTTP %d", resp.StatusCode)
 		}
 
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 		resp.Body.Close()
 		if err != nil {
-			return nil, 0, fmt.Errorf("read /v1/models: %w", err)
+			return nil, usedKeyIdx, 0, fmt.Errorf("read /v1/models: %w", err)
 		}
 
 		pageModels, hasMore, lastID, err := parseModelsResponse(body)
 		if err != nil {
-			return nil, 0, fmt.Errorf("parse /v1/models: %w", err)
+			return nil, usedKeyIdx, 0, fmt.Errorf("parse /v1/models: %w", err)
 		}
 		for k, v := range pageModels {
 			all[k] = v
@@ -642,7 +658,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		afterID = lastID
 	}
 
-	return all, 0, nil
+	return all, usedKeyIdx, 0, nil
 }
 
 func (c *Catalog) markProbeError(pr *providerRuntime, now time.Time, reason string) {
@@ -814,6 +830,9 @@ func clampRetryAfter(d, fallback time.Duration) time.Duration {
 // rebuildEntries synthesizes the canonical model table from provider state, aliases,
 // passthrough globs, routing-referenced models, and virtual models.
 func (c *Catalog) rebuildEntries() {
+	c.rebuildMu.Lock()
+	defer c.rebuildMu.Unlock()
+
 	next := make(map[string]*ModelEntry)
 
 	for id, pr := range c.providers {

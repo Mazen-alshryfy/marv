@@ -146,6 +146,7 @@ type Snapshot struct {
 	KeyBySecret   map[string]*compiledVirtualKey
 	Rules         []compiledRule
 	VirtualModels map[string]*config.VirtualModel
+	celWarned     *sync.Map // scoped per snapshot so SwapConfig resets once-per-rule CEL warnings
 }
 
 type compiledVirtualKey struct {
@@ -165,7 +166,6 @@ type Router struct {
 	catalog    *catalog.Catalog
 	classifier Classifier
 	logger     *slog.Logger
-	celWarned  sync.Map
 	sessions   SessionStore
 	breaker    *CircuitBreaker
 	randFloat  func() float64 // injectable for deterministic weighted tests
@@ -277,6 +277,7 @@ func compileSnapshot(cfg *config.Config, version uint64) (*Snapshot, error) {
 		KeyBySecret:   keyBySecret,
 		Rules:         rules,
 		VirtualModels: vms,
+		celWarned:     &sync.Map{},
 	}, nil
 }
 
@@ -426,9 +427,11 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		})
 		if err != nil {
 			warnKey := fmt.Sprintf("%d:%s", i, cr.cfg.Name)
-			if _, loaded := r.celWarned.LoadOrStore(warnKey, struct{}{}); !loaded {
-				r.logger.Warn("CEL routing rule evaluation error (logged once per rule)",
-					"rule", cr.cfg.Name, "expr", cr.cfg.When, "error", err.Error())
+			if s.celWarned != nil {
+				if _, loaded := s.celWarned.LoadOrStore(warnKey, struct{}{}); !loaded {
+					r.logger.Warn("CEL routing rule evaluation error (logged once per rule)",
+						"rule", cr.cfg.Name, "expr", cr.cfg.When, "error", err.Error())
+				}
 			}
 			continue
 		}
@@ -700,20 +703,23 @@ func (r *Router) resolveComplex(
 		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, req.Dialect, nil)
 	}
 
-	// Try all healthy classifier candidates in order before bailing out to catch_all.
+	// Try healthy classifier candidates under ONE shared classifier timeout budget
+	// so multi-fallback classifier chains never multiply latency before catch_all.
 	var choice string
 	var clfErr error
-	var totalLatency time.Duration
+	clfCtx, cancel := context.WithTimeout(ctx, s.Cfg.Server.Timeouts.Classifier.Duration)
+	clfStart := time.Now()
 	for _, clfTarget := range clfCandidates {
+		if clfCtx.Err() != nil {
+			if clfErr == nil {
+				clfErr = clfCtx.Err()
+			}
+			break
+		}
 		hop.ClassifierModel = clfTarget.CanonicalID
 		dec.ClassifierModel = clfTarget.CanonicalID
 
-		clfCtx, cancel := context.WithTimeout(ctx, s.Cfg.Server.Timeouts.Classifier.Duration)
-		start := time.Now()
 		c, err := r.classifier.Classify(clfCtx, clfTarget, dec.LocalOnly, req.PromptExcerpt, surviving)
-		totalLatency += time.Since(start)
-		cancel()
-
 		if err == nil {
 			choice = c
 			clfErr = nil
@@ -721,9 +727,12 @@ func (r *Router) resolveComplex(
 		}
 		clfErr = err
 		if errors.Is(err, ErrLocalOnlyViolation) {
+			cancel()
 			return nil, err
 		}
 	}
+	totalLatency := time.Since(clfStart)
+	cancel()
 	hop.ClassifierLatency = totalLatency
 	dec.ClassifierLatency = totalLatency
 

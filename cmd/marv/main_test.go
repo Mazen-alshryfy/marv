@@ -46,12 +46,15 @@ func TestValidateRealWorldAndDefaultHelmConfig(t *testing.T) {
 	if err := yaml.Unmarshal(valuesBytes, &vals); err != nil {
 		t.Fatalf("parse values.yaml: %v", err)
 	}
+	if strings.Contains(vals.Config, "allow_anonymous: true") {
+		t.Fatalf("default Helm values.yaml must not enable allow_anonymous: true")
+	}
 	tmpCfg := filepath.Join(t.TempDir(), "helm-default.yaml")
 	if err := os.WriteFile(tmpCfg, []byte(vals.Config), 0600); err != nil {
 		t.Fatalf("write temp helm config: %v", err)
 	}
 	out.Reset()
-	if err := run(context.Background(), []string{"-config", tmpCfg, "-validate"}, &out, &errBuf); err != nil {
+	if err := run(context.Background(), []string{"-config", tmpCfg, "-validate", "-allow-missing-env"}, &out, &errBuf); err != nil {
 		t.Fatalf("default Helm chart config failed validation: %v", err)
 	}
 }

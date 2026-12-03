@@ -178,19 +178,38 @@ providers:
 	}
 	cat.RefreshAll(context.Background())
 
-	// 1. 429 with huge Retry-After on m-limited MUST NOT bench m-fine AND must clamp backoff!
+	// 1. Single-key 429 with huge Retry-After on m-limited MUST NOT bench m-fine AND must clamp backoff!
 	if got := ParseRetryAfter("3600"); got != MaxRetryAfterBackoff {
 		t.Fatalf("expected Retry-After 3600 clamped to %s, got %s", MaxRetryAfterBackoff, got)
 	}
+	// Multi-key provider: 429 on key-a cools key-a, keeps m-limited healthy for key-b!
 	cat.RecordPassiveFailure("cloud", "m-limited", 0, http.StatusTooManyRequests, time.Hour)
-
+	if k, idx := cat.SelectKeyWithIndex("cloud"); k != "key-b" || idx != 1 {
+		t.Fatalf("expected 429 on key-a to rotate to key-b, got %q (idx=%d)", k, idx)
+	}
 	limited, _ := cat.Get("cloud/m-limited")
+	if limited.Status != StatusHealthy {
+		t.Fatalf("expected cloud/m-limited to stay healthy while key-b is uncooled, got %s", limited.Status)
+	}
+	// Once ALL keys are cooled by 429, m-limited transitions to rate_limited while m-fine stays healthy!
+	cat.RecordPassiveFailure("cloud", "m-limited", 1, http.StatusTooManyRequests, time.Hour)
+	limited, _ = cat.Get("cloud/m-limited")
 	fine, _ := cat.Get("cloud/m-fine")
 	if limited.Status != StatusRateLimited {
-		t.Fatalf("expected cloud/m-limited rate_limited, got %s", limited.Status)
+		t.Fatalf("expected cloud/m-limited rate_limited after all keys cooled, got %s", limited.Status)
 	}
 	if fine.Status != StatusHealthy {
 		t.Fatalf("expected cloud/m-fine to remain healthy, got %s", fine.Status)
+	}
+	cat.RecordSuccess("cloud", "m-limited", 0)
+	cat.RecordSuccess("cloud", "m-limited", 1)
+
+	// 1b. 403 MUST NOT quarantine a key or take down sibling models!
+	cat.RecordPassiveFailure("cloud", "m-limited", 0, http.StatusForbidden, 0)
+	cat.RecordPassiveFailure("cloud", "m-limited", 1, http.StatusForbidden, 0)
+	fine, _ = cat.Get("cloud/m-fine")
+	if fine.Status != StatusHealthy {
+		t.Fatalf("expected 403 NOT to quarantine keys or bench m-fine, got %s", fine.Status)
 	}
 
 	// 2. Quarantining key-a (401) causes SelectKeyWithIndex to skip key-a and serve key-b.
@@ -212,11 +231,11 @@ providers:
 	if fine.Status != StatusUnhealthy {
 		t.Fatalf("expected m-fine unhealthy when all keys quarantined, got %s", fine.Status)
 	}
-	// RecordSuccess clears quarantine and model backoff.
-	cat.RecordSuccess("cloud", "m-fine", 1)
+	// A successful authenticated /v1/models probe lifts quarantine on the probed key!
+	cat.RefreshAll(context.Background())
 	fine, _ = cat.Get("cloud/m-fine")
 	if fine.Status != StatusHealthy {
-		t.Fatalf("expected m-fine healthy after RecordSuccess, got %s", fine.Status)
+		t.Fatalf("expected successful authenticated probe to lift key quarantine, got %s", fine.Status)
 	}
 
 	// 3. 5xx / 529 / transport errors trip model-scoped unhealthy state.

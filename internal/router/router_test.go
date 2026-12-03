@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
@@ -483,5 +484,97 @@ func TestPreClassificationPruningAndCatchAllSemantics(t *testing.T) {
 	})
 	if !errors.Is(err, ErrCapabilityMismatch) {
 		t.Fatalf("expected ErrCapabilityMismatch on direct real model, got %v", err)
+	}
+}
+
+type slowClassifier struct {
+	delay  time.Duration
+	called int
+}
+
+func (s *slowClassifier) Classify(ctx context.Context, _ ResolvedTarget, _ bool, _ string, _ []config.ClassConfig) (string, error) {
+	s.called++
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(s.delay):
+		return "", errors.New("classifier failed")
+	}
+}
+
+func TestClassifierSharedTimeoutBudgetAndCELWarnResetOnSwap(t *testing.T) {
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+  timeouts:
+    classifier: 120ms
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://127.0.0.1:8081
+routing:
+  rules:
+    - name: hdr-rule
+      when: 'headers["x-missing"] == "yes"'
+      target: local/a
+virtual_providers:
+  virtual:
+    models:
+      cx:
+        type: complex
+        classifier:
+          target: local/clf-1
+          fallbacks:
+            - target: local/clf-2
+              weight: 50
+            - target: local/clf-3
+              weight: 50
+        catch_all: { target: local/ca }
+        classes:
+          - name: a
+            signals: ["a"]
+            examples: ["a"]
+            route: { target: local/a }
+          - name: b
+            signals: ["b"]
+            examples: ["b"]
+            route: { target: local/b }
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	for _, m := range []string{"local/clf-1", "local/clf-2", "local/clf-3", "local/ca", "local/a", "local/b"} {
+		cat.SetModelHealthForTest(m, catalog.StatusHealthy, nil)
+	}
+
+	// 1. Shared classifier timeout budget: 3 candidates each taking 90ms MUST stop at ~120ms, not 270ms!
+	clf := &slowClassifier{delay: 90 * time.Millisecond}
+	rt, _ := New(cfg, cat, clf)
+	start := time.Now()
+	dec, err := rt.Route(context.Background(), Request{RequestedModel: "virtual/cx"})
+	elapsed := time.Since(start)
+	if err != nil || !dec.UsedCatchAll {
+		t.Fatalf("expected catch_all after shared classifier timeout, got dec=%+v err=%v", dec, err)
+	}
+	if elapsed > 220*time.Millisecond {
+		t.Fatalf("expected shared classifier timeout budget (~120ms), took %s (calls=%d)", elapsed, clf.called)
+	}
+
+	// 2. celWarned lives on Snapshot, so SwapConfig gets a fresh map.
+	snap1 := rt.Snapshot()
+	if _, ok := snap1.celWarned.Load("0:hdr-rule"); !ok {
+		t.Fatalf("expected CEL eval error recorded on snap1")
+	}
+	if err := rt.SwapConfig(cfg); err != nil {
+		t.Fatalf("SwapConfig: %v", err)
+	}
+	snap2 := rt.Snapshot()
+	if _, ok := snap2.celWarned.Load("0:hdr-rule"); ok {
+		t.Fatalf("expected fresh celWarned map after SwapConfig")
 	}
 }

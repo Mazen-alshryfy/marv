@@ -19,14 +19,15 @@ service:
 envFromSecrets: []
 
 # Inline YAML configuration mounted at /etc/marv/marv.yaml.
-# Ships with a minimal valid local stub so the chart renders and validates cleanly;
-# replace with your real providers and virtual_keys before production use.
+# Ships with a minimal local stub and a Secret-sourced virtual key so the chart
+# never defaults to an open anonymous proxy; create a Secret providing
+# MARV_DEFAULT_KEY (listed in envFromSecrets) and replace the stub provider
+# before production use.
 config: |
   version: 1
   server:
     listen: ":8080"
     admin_listen: "127.0.0.1:9090"
-    allow_anonymous: true
   providers:
     local-stub:
       type: llamacpp
@@ -34,6 +35,10 @@ config: |
       local: true
       base_url: http://127.0.0.1:8081
       discover: false
+  virtual_keys:
+    default:
+      name: Default Key
+      key: "${env.MARV_DEFAULT_KEY}"
 
 # Set Prometheus scrape annotations only when admin_listen is non-loopback (with admin_key)
 # or when scraping via a sidecar on loopback.

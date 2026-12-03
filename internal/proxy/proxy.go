@@ -33,6 +33,7 @@ const (
 var (
 	errStreamIdleTimeout = errors.New("upstream SSE stream idle timeout exceeded")
 	errModelKeyNotFound  = errors.New("top-level model field not found")
+	errDuplicateJSONKey  = errors.New("duplicate top-level JSON key")
 )
 
 // Server wires the inference data plane and isolated admin control plane.
@@ -263,6 +264,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Reject requests with missing, non-string, or duplicate top-level `"model"` keys
+	// before routing so a client cannot smuggle a second `"model"` key past model selection.
+	if _, _, err := findObjectKeyStringValueSpan(body, "model"); err != nil {
+		if errors.Is(err, errDuplicateJSONKey) {
+			writeJSONError(w, http.StatusBadRequest, "duplicate top-level 'model' field is not permitted")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid 'model' field: %v", err))
+		return
+	}
 
 	headers := make(map[string]string, len(r.Header))
 	for k, vals := range r.Header {
@@ -312,6 +323,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		rec.Error = routeErr.Error()
 		rec.DurationMs = time.Since(start).Milliseconds()
 		s.telemetry.RecordDecision(rec)
+		setMarvErrorHeaders(w.Header(), reqID, dec)
 		writeJSONError(w, status, routeErr.Error())
 		return
 	}
@@ -335,15 +347,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			expanded, expErr := s.router.ResolveDeferred(r.Context(), routeReq, dec, step.Deferred)
 			syncDecisionToRecord(&rec, dec)
 			if expErr != nil {
+				// Record error and continue trying any remaining candidates in queue;
+				// pre-egress local-only checks guard every dial.
 				lastErr = expErr
-				if errors.Is(expErr, router.ErrLocalOnlyViolation) {
-					rec.StatusCode = http.StatusForbidden
-					rec.Error = expErr.Error()
-					rec.DurationMs = time.Since(start).Milliseconds()
-					s.telemetry.RecordDecision(rec)
-					writeJSONError(w, http.StatusForbidden, expErr.Error())
-					return
-				}
 				continue
 			}
 			// Prepend resolved steps in order so they execute before later fallbacks.
@@ -383,8 +389,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			return
 		}
 
-		// For multi-key providers, allow rotating past a freshly-quarantined 401/402/403 key
-		// on the same candidate before abandoning the candidate.
+		// For multi-key providers, allow rotating past a freshly-quarantined 401/402
+		// or rate-limited 429 key on the same candidate before abandoning the candidate.
 		maxKeyTries := 1
 		if n := len(cand.ProviderCfg.Keys); n > 1 {
 			maxKeyTries = n
@@ -466,7 +472,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
-			// Pre-first-byte retryable status check (401/402/403/408/429/5xx/529).
+			// Pre-first-byte retryable status check (401/402/408/429/5xx/529).
 			if isRetryableStatus(upResp.StatusCode) {
 				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
 				retryAfter := catalog.ParseRetryAfterHeader(upResp.Header)
@@ -483,8 +489,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				lastRespHeaders = respHeaders
 				lastErr = fmt.Errorf("upstream HTTP %d", upResp.StatusCode)
 
-				// If auth/billing error on a multi-key provider, try the next key on this candidate.
-				if isKeyAuthStatus(upResp.StatusCode) && keyTry+1 < maxKeyTries {
+				// On a multi-key provider, rotate to another key for 401/402/429 before giving up on this candidate.
+				if (isKeyAuthStatus(upResp.StatusCode) || upResp.StatusCode == http.StatusTooManyRequests) && keyTry+1 < maxKeyTries {
 					continue
 				}
 				break
@@ -587,7 +593,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	}
 
 	// All candidates exhausted.
+	setMarvErrorHeaders(w.Header(), reqID, dec)
 	if lastRespStatus > 0 {
+		// Upstream 401/402 credential/billing failures are marv's upstream problem, not the
+		// caller's virtual key — map to 502 with a generic message instead of replaying 401/402.
+		if isKeyAuthStatus(lastRespStatus) {
+			rec.StatusCode = http.StatusBadGateway
+			rec.Error = fmt.Sprintf("upstream HTTP %d: %s", lastRespStatus, strings.TrimSpace(string(lastRespBody)))
+			rec.DurationMs = time.Since(start).Milliseconds()
+			s.telemetry.RecordDecision(rec)
+			writeJSONError(w, http.StatusBadGateway, "upstream authentication or billing error")
+			return
+		}
 		rec.StatusCode = lastRespStatus
 		if lastErr != nil {
 			rec.Error = lastErr.Error()
@@ -597,6 +614,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		copySafeResponseHeaders(w.Header(), lastRespHeaders)
 		w.WriteHeader(lastRespStatus)
 		_, _ = w.Write(lastRespBody)
+		return
+	}
+
+	if errors.Is(lastErr, router.ErrLocalOnlyViolation) {
+		rec.StatusCode = http.StatusForbidden
+		rec.Error = lastErr.Error()
+		rec.DurationMs = time.Since(start).Milliseconds()
+		s.telemetry.RecordDecision(rec)
+		writeJSONError(w, http.StatusForbidden, lastErr.Error())
 		return
 	}
 
@@ -625,6 +651,18 @@ func setMarvHeaders(dst http.Header, reqID, canonicalModel string, dec *router.D
 	dst.Set("X-Marv-Route", dec.FormatRouteHeader())
 	if dec.LocalOnly {
 		dst.Set("X-Marv-Local-Only", "true")
+	}
+}
+
+func setMarvErrorHeaders(dst http.Header, reqID string, dec *router.Decision) {
+	dst.Set("X-Marv-Request-ID", reqID)
+	if dec != nil {
+		if route := dec.FormatRouteHeader(); route != "" {
+			dst.Set("X-Marv-Route", route)
+		}
+		if dec.LocalOnly {
+			dst.Set("X-Marv-Local-Only", "true")
+		}
 	}
 }
 
@@ -858,8 +896,9 @@ func findObjectKeyStringValueSpan(data []byte, targetKey string) (int, int, erro
 	return start, end, nil
 }
 
-// findObjectKeyValueSpan locates the exact byte range [start, end) of a top-level key's
-// JSON value inside a JSON object.
+// findObjectKeyValueSpan locates the exact byte range [start, end) of a unique
+// top-level key's JSON value inside a JSON object, walking the entire object to
+// reject duplicate top-level keys (preventing model-selection smuggling).
 func findObjectKeyValueSpan(data []byte, targetKey string) (int, int, error) {
 	i := skipJSONWS(data, 0)
 	if i >= len(data) || data[i] != '{' {
@@ -867,8 +906,14 @@ func findObjectKeyValueSpan(data []byte, targetKey string) (int, int, error) {
 	}
 	i = skipJSONWS(data, i+1)
 	if i < len(data) && data[i] == '}' {
+		if skipJSONWS(data, i+1) != len(data) {
+			return 0, 0, errors.New("unexpected trailing data after JSON object")
+		}
 		return 0, 0, errModelKeyNotFound
 	}
+
+	found := false
+	foundStart, foundEnd := 0, 0
 
 	for i < len(data) {
 		if data[i] != '"' {
@@ -892,21 +937,31 @@ func findObjectKeyValueSpan(data []byte, targetKey string) (int, int, error) {
 			return 0, 0, err
 		}
 		if key == targetKey {
-			return valStart, valEnd, nil
+			if found {
+				return 0, 0, fmt.Errorf("%w: %q", errDuplicateJSONKey, targetKey)
+			}
+			found = true
+			foundStart, foundEnd = valStart, valEnd
 		}
 		i = skipJSONWS(data, valEnd)
 		if i >= len(data) {
 			return 0, 0, errors.New("unexpected end of JSON object")
 		}
 		if data[i] == '}' {
-			return 0, 0, errModelKeyNotFound
+			if skipJSONWS(data, i+1) != len(data) {
+				return 0, 0, errors.New("unexpected trailing data after JSON object")
+			}
+			if !found {
+				return 0, 0, errModelKeyNotFound
+			}
+			return foundStart, foundEnd, nil
 		}
 		if data[i] != ',' {
 			return 0, 0, errors.New("expected ',' or '}' in JSON object")
 		}
 		i = skipJSONWS(data, i+1)
 	}
-	return 0, 0, errModelKeyNotFound
+	return 0, 0, errors.New("unterminated JSON object")
 }
 
 func skipJSONWS(data []byte, i int) int {
@@ -999,8 +1054,7 @@ func extractAPIKey(r *http.Request) string {
 
 func isKeyAuthStatus(code int) bool {
 	return code == http.StatusUnauthorized ||
-		code == http.StatusPaymentRequired ||
-		code == http.StatusForbidden
+		code == http.StatusPaymentRequired
 }
 
 func isRetryableStatus(code int) bool {
