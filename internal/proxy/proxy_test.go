@@ -1073,6 +1073,123 @@ virtual_providers:
 	}
 }
 
+// An Anthropic conversation carrying Claude Code's metadata.user_id is pinned from its first
+// turn, and the pin survives a changed system prompt on later turns.
+func TestAnthropicUserIDPinsSessionFromFirstTurn(t *testing.T) {
+	var failPrimary atomic.Bool
+	upstream := func(id string, fail *atomic.Bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				w.Write([]byte(`{"data":[{"id":"` + id + `"}]}`))
+				return
+			}
+			if fail != nil && fail.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write([]byte(`{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"` + id + `","content":[{"type":"text","text":"ok"}]}`))
+		}))
+	}
+	primary := upstream("a", &failPrimary)
+	defer primary.Close()
+	secondary := upstream("b", nil)
+	defer secondary.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+sessions:
+  enabled: true
+providers:
+  p1:
+    type: openai
+    dialects: [openai, anthropic]
+    base_url: ` + primary.URL + `
+    keys: ["k1"]
+    passthrough: ["a"]
+  p2:
+    type: openai
+    dialects: [openai, anthropic]
+    base_url: ` + secondary.URL + `
+    keys: ["k2"]
+    passthrough: ["b"]
+virtual_providers:
+  virtual:
+    models:
+      resilient:
+        type: simple
+        route:
+          target: p1/a
+          fallbacks:
+            - target: p2/b
+              weight: 100
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	defer srv.Close()
+
+	userID := func(session string) string {
+		b, _ := json.Marshal(map[string]string{"device_id": strings.Repeat("d", 64), "account_uuid": "", "session_id": session})
+		return string(b)
+	}
+	post := func(system, uid string, turns ...string) string {
+		t.Helper()
+		var msgs []map[string]any
+		for i, u := range turns {
+			if i > 0 {
+				msgs = append(msgs, map[string]any{"role": "assistant", "content": "ok"})
+			}
+			msgs = append(msgs, map[string]any{"role": "user", "content": u})
+		}
+		body, _ := json.Marshal(map[string]any{
+			"model": "virtual/resilient", "max_tokens": 8, "system": system,
+			"metadata": map[string]any{"user_id": uid}, "messages": msgs,
+		})
+		resp, err := http.Post(srv.URL+"/v1/messages", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+		return resp.Header.Get("X-Marv-Model")
+	}
+
+	// Turn 1 of session A: the primary fails, so the fallback serves it and must be pinned.
+	failPrimary.Store(true)
+	if got := post("sys at 12:00", userID("session-a"), "hello"); got != "p2/b" {
+		t.Fatalf("turn 1 expected fallback p2/b, got %q", got)
+	}
+	failPrimary.Store(false)
+	cat.RecordSuccess("p1", "a", 0)
+
+	// Turn 2 of session A, with a changed system prompt: still pinned to p2/b.
+	if got := post("sys at 12:05", userID("session-a"), "hello", "next"); got != "p2/b" {
+		t.Fatalf("turn 2 expected the turn-1 pin p2/b, got %q", got)
+	}
+	// A different session of the same device does not inherit session A's pin.
+	if got := post("sys at 12:00", userID("session-b"), "hello"); got != "p1/a" {
+		t.Fatalf("unrelated session expected primary p1/a, got %q", got)
+	}
+}
+
 func TestSSEPreCommitTTFTTimeoutFallsBackAndMeasuresContentDelta(t *testing.T) {
 	// Primary SSE server: sends HTTP 200 headers immediately, then stalls 300ms before any SSE data: line.
 	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
