@@ -139,6 +139,7 @@ type Collector struct {
 	fbTotal    *prometheus.CounterVec
 	pruneTotal *prometheus.CounterVec
 	dialectNS  *prometheus.CounterVec
+	countTok   *prometheus.CounterVec
 }
 
 func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
@@ -187,7 +188,14 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		Help: "Upstream 404/405 responses to a request in a non-primary dialect the provider declares natively.",
 	}, []string{"provider", "dialect", "status"})
 
-	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS)
+	// Token-count requests are kept out of marv_requests_total and the latency histograms
+	// so they do not skew inference metrics; this counter is their only metric.
+	countTok := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "marv_count_tokens_total",
+		Help: "POST /v1/messages/count_tokens requests by where the answer came from (upstream or marv's estimate) and why.",
+	}, []string{"source", "reason"})
+
+	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok)
 
 	return &Collector{
 		cfg:        cfg,
@@ -201,7 +209,14 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		fbTotal:    fbTotal,
 		pruneTotal: pruneTotal,
 		dialectNS:  dialectNS,
+		countTok:   countTok,
 	}
+}
+
+// RecordCountTokens counts one token-count request. source is "upstream", "estimated"
+// or "rejected"; reason is a small fixed vocabulary set by the proxy.
+func (c *Collector) RecordCountTokens(source, reason string) {
+	c.countTok.WithLabelValues(source, reason).Inc()
 }
 
 // RecordDeclaredDialectUnsupported counts an upstream 404/405 answer to a request sent

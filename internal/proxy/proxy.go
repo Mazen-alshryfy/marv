@@ -48,6 +48,9 @@ type Server struct {
 	telemetry       *telemetry.Collector
 	control         *control.Manager
 	dialectWarned   sync.Map // provider+dialect pairs already warned about
+	countAuthWarned sync.Map // providers already warned about for a count_tokens 401/402/403
+	// logger carries count_tokens logs; New sets slog.Default() and tests may replace it.
+	logger          *slog.Logger
 	streamClient    *http.Client
 	nonStreamClient *http.Client
 	ttftTTL         time.Duration
@@ -140,6 +143,7 @@ func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Ser
 		catalog:         cat,
 		estimator:       tokenest.New(),
 		telemetry:       tel,
+		logger:          slog.Default(),
 		streamClient:    &http.Client{Transport: streamTransport, CheckRedirect: noRedirect},
 		nonStreamClient: &http.Client{Transport: nonStreamTransport, CheckRedirect: noRedirect},
 		ttftTTL:         cfg.Server.Timeouts.TTFT.Duration,
@@ -164,6 +168,7 @@ func (s *Server) DataHandler() http.Handler {
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, "anthropic", "/v1/messages")
 	})
+	mux.HandleFunc("POST "+countTokensPath, s.handleCountTokens)
 	return mux
 }
 
@@ -244,40 +249,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds %d byte limit", maxRequestBodyBytes))
-			return
-		}
-		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+	body, ins, ok := s.readAndInspectBody(w, r)
+	if !ok {
 		return
 	}
-
-	ins, err := s.estimator.InspectBody(body)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	// Reject requests with missing, non-string, or duplicate top-level `"model"` keys
-	// before routing so a client cannot smuggle a second `"model"` key past model selection.
-	if _, _, err := findObjectKeyStringValueSpan(body, "model"); err != nil {
-		if errors.Is(err, errDuplicateJSONKey) {
-			writeJSONError(w, http.StatusBadRequest, "duplicate top-level 'model' field is not permitted")
-			return
-		}
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid 'model' field: %v", err))
-		return
-	}
-
-	headers := make(map[string]string, len(r.Header))
-	for k, vals := range r.Header {
-		if len(vals) > 0 {
-			headers[strings.ToLower(k)] = vals[0]
-		}
-	}
+	headers := lowerHeaderMap(r.Header)
 
 	// Only honor the namespaced X-Marv-Session-ID header (avoid generic X-Session-ID
 	// collisions from unrelated proxies/SDKs); all hints are hashed in router.NormalizeSessionID.
@@ -320,7 +296,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		rec.Error = routeErr.Error()
 		rec.DurationMs = time.Since(start).Milliseconds()
 		s.telemetry.RecordDecision(rec)
-		setMarvErrorHeaders(w.Header(), reqID, dec)
+		setMarvRouteHeaders(w.Header(), reqID, dec)
 		writeJSONError(w, status, routeErr.Error())
 		return
 	}
@@ -450,30 +426,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				upReq.Header.Set("Accept", accept)
 			}
 			if clientDialect == "anthropic" {
-				if v := r.Header.Get("anthropic-version"); v != "" {
-					upReq.Header.Set("anthropic-version", v)
-				} else {
-					upReq.Header.Set("anthropic-version", "2023-06-01")
-				}
-				if beta := r.Header.Get("anthropic-beta"); beta != "" {
-					upReq.Header.Set("anthropic-beta", beta)
-				}
+				copyAnthropicHeaders(upReq.Header, r.Header)
 			}
 			// Inject upstream key (or strip completely for keyless providers).
 			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
-			if upKey != "" {
-				// The header style comes from the provider's dialect_auth entry for the dialect
-				// being spoken, or the inferred default: bearer on the OpenAI wire, x-api-key on
-				// the Anthropic wire, and both when an OpenAI-primary provider serves Anthropic
-				// (such servers commonly accept only bearer auth on every route).
-				style := cand.ProviderCfg.AuthStyleFor(clientDialect)
-				if style == config.AuthStyleXAPIKey || style == config.AuthStyleBoth {
-					upReq.Header.Set("x-api-key", upKey)
-				}
-				if style == config.AuthStyleBearer || style == config.AuthStyleBoth {
-					upReq.Header.Set("Authorization", "Bearer "+upKey)
-				}
-			}
+			setUpstreamKey(upReq.Header, cand.ProviderCfg, clientDialect, upKey)
 
 			client := s.nonStreamClient
 			if ins.Stream {
@@ -710,7 +667,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	}
 
 	// All candidates exhausted.
-	setMarvErrorHeaders(w.Header(), reqID, dec)
+	setMarvRouteHeaders(w.Header(), reqID, dec)
 	if lastRespStatus > 0 {
 		// Upstream 401/402 credential/billing failures are marv's upstream problem, not the
 		// caller's virtual key — map to 502 with a generic message instead of replaying 401/402.
@@ -800,7 +757,10 @@ func setMarvHeaders(dst http.Header, reqID, canonicalModel string, dec *router.D
 	}
 }
 
-func setMarvErrorHeaders(dst http.Header, reqID string, dec *router.Decision) {
+// setMarvRouteHeaders sets the request ID and, when routing got that far, the route and
+// local-only headers, for responses no single upstream model answered (errors and
+// marv's own token estimates). It never sets X-Marv-Model.
+func setMarvRouteHeaders(dst http.Header, reqID string, dec *router.Decision) {
 	dst.Set("X-Marv-Request-ID", reqID)
 	if dec != nil {
 		if route := dec.FormatRouteHeader(); route != "" {
@@ -1340,6 +1300,81 @@ func scanJSONValue(data []byte, i int) (int, error) {
 			}
 		}
 		return i, nil
+	}
+}
+
+// readAndInspectBody reads the size-capped request body, inspects it for routing and
+// rejects a missing, non-string or duplicate top-level `"model"` key, so a client cannot
+// smuggle a second `"model"` key past model selection. On failure it has already written
+// the error response and returns ok=false.
+func (s *Server) readAndInspectBody(w http.ResponseWriter, r *http.Request) (body []byte, ins tokenest.Inspection, ok bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds %d byte limit", maxRequestBodyBytes))
+			return nil, ins, false
+		}
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return nil, ins, false
+	}
+
+	ins, err = s.estimator.InspectBody(body)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return nil, ins, false
+	}
+	if _, _, err := findObjectKeyStringValueSpan(body, "model"); err != nil {
+		if errors.Is(err, errDuplicateJSONKey) {
+			writeJSONError(w, http.StatusBadRequest, "duplicate top-level 'model' field is not permitted")
+			return nil, ins, false
+		}
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid 'model' field: %v", err))
+		return nil, ins, false
+	}
+	return body, ins, true
+}
+
+// lowerHeaderMap flattens request headers to lower-cased names and first values, the
+// shape CEL routing rules see as `headers`.
+func lowerHeaderMap(h http.Header) map[string]string {
+	headers := make(map[string]string, len(h))
+	for k, vals := range h {
+		if len(vals) > 0 {
+			headers[strings.ToLower(k)] = vals[0]
+		}
+	}
+	return headers
+}
+
+// copyAnthropicHeaders forwards the Anthropic protocol headers, defaulting the version.
+func copyAnthropicHeaders(dst, src http.Header) {
+	if v := src.Get("anthropic-version"); v != "" {
+		dst.Set("anthropic-version", v)
+	} else {
+		dst.Set("anthropic-version", "2023-06-01")
+	}
+	if beta := src.Get("anthropic-beta"); beta != "" {
+		dst.Set("anthropic-beta", beta)
+	}
+}
+
+// setUpstreamKey sets the upstream key in the header style the provider expects for the
+// dialect being spoken; an empty key (keyless provider) sets nothing. The style comes
+// from the provider's dialect_auth entry or the inferred default: bearer on the OpenAI
+// wire, x-api-key on the Anthropic wire, and both when an OpenAI-primary provider serves
+// Anthropic (such servers commonly accept only bearer auth on every route).
+func setUpstreamKey(h http.Header, p *config.ProviderConfig, dialect, key string) {
+	if key == "" {
+		return
+	}
+	style := p.AuthStyleFor(dialect)
+	if style == config.AuthStyleXAPIKey || style == config.AuthStyleBoth {
+		h.Set("x-api-key", key)
+	}
+	if style == config.AuthStyleBearer || style == config.AuthStyleBoth {
+		h.Set("Authorization", "Bearer "+key)
 	}
 }
 
