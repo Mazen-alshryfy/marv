@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -331,15 +332,25 @@ func Validate(cfg *Config) error {
 }
 
 // validateDashboard checks the opt-in read-only SSO admin dashboard config.
-// All checks fail closed: an enabled dashboard requires GitHub OAuth credentials,
-// a session-encryption secret, and at least one explicit allow-list entry.
+// All checks fail closed: an enabled dashboard requires an explicit public
+// origin, GitHub OAuth credentials, a high-entropy session-encryption secret,
+// and at least one explicit allow-list entry.
 func validateDashboard(d DashboardConfig) error {
 	var errs []error
 
 	if strings.TrimSpace(d.BaseURL) != "" {
 		parsed, err := url.Parse(d.BaseURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		switch {
+		case err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "":
 			errs = append(errs, fmt.Errorf("dashboard.base_url must be an absolute http:// or https:// URL, got %q", d.BaseURL))
+		case parsed.User != nil:
+			errs = append(errs, errors.New("dashboard.base_url must not contain userinfo credentials"))
+		case parsed.RawQuery != "" || parsed.Fragment != "":
+			errs = append(errs, errors.New("dashboard.base_url must be an origin without a query or fragment"))
+		case strings.TrimSuffix(parsed.Path, "/") != "":
+			errs = append(errs, fmt.Errorf("dashboard.base_url must be an origin without a path (marv serves the dashboard at %s://<host>/dashboard/), got path %q", parsed.Scheme, parsed.Path))
+		case parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()):
+			errs = append(errs, fmt.Errorf("dashboard.base_url %q uses http:// for a non-loopback host, which would send the dashboard session cookie in clear text; use https://", d.BaseURL))
 		}
 	}
 	if len(d.AllowedUsers)+len(d.AllowedOrgs) == 0 && d.Enabled {
@@ -356,17 +367,54 @@ func validateDashboard(d DashboardConfig) error {
 		}
 	}
 	if d.Enabled {
+		if strings.TrimSpace(d.BaseURL) == "" {
+			errs = append(errs, errors.New("dashboard.base_url is required when dashboard.enabled (the exact public origin of the OAuth callback, e.g. https://marv.example.com)"))
+		}
 		if strings.TrimSpace(d.GitHub.ClientID) == "" {
 			errs = append(errs, errors.New("dashboard.github.client_id is required when dashboard.enabled"))
 		}
 		if strings.TrimSpace(d.GitHub.ClientSecret) == "" {
 			errs = append(errs, errors.New("dashboard.github.client_secret is required when dashboard.enabled"))
 		}
-		if len(d.SessionSecret) < 16 {
-			errs = append(errs, fmt.Errorf("dashboard.session_secret must be at least 16 characters long when dashboard.enabled (got %d)", len(d.SessionSecret)))
+		// The session cookie is sealed with a key derived from this secret, and
+		// an unauthenticated endpoint hands out a sealed ciphertext for offline
+		// guessing, so a human-chosen passphrase is not enough entropy. Require a
+		// base64 value decoding to at least 32 random bytes.
+		if n, ok := DecodeSessionSecret(d.SessionSecret); !ok {
+			errs = append(errs, errors.New("dashboard.session_secret must be a base64-encoded random secret of at least 32 bytes when dashboard.enabled (generate one with `openssl rand -base64 32` or `head -c32 /dev/urandom | base64`)"))
+		} else if n < 32 {
+			errs = append(errs, fmt.Errorf("dashboard.session_secret must decode to at least 32 bytes of entropy when dashboard.enabled (got %d); generate one with `openssl rand -base64 32`", n))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// DecodeSessionSecret decodes a base64 session secret (standard, URL, or raw
+// variants, padded or unpadded) and reports the decoded byte length.
+func DecodeSessionSecret(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(raw); err == nil {
+			return len(b), true
+		}
+	}
+	return 0, false
+}
+
+// isLoopbackHost reports whether a bare hostname refers to this host only.
+func isLoopbackHost(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // IsLoopbackListenAddr reports whether a host:port listen address is strictly

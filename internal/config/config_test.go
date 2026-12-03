@@ -87,19 +87,27 @@ routing:
   catch_all: p/model
 `
 
-func TestDashboardValidation(t *testing.T) {
-	t.Run("valid enabled dashboard", func(t *testing.T) {
-		yamlStr := dashboardTestBase + `dashboard:
+// dashSessionSecret is 32 random bytes, base64-encoded — the shape the loader
+// requires when the dashboard is enabled.
+const dashSessionSecret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+
+// dashboardValid is a complete, valid dashboard block. Negative cases below
+// start from it and break exactly one field, so a newly required field cannot
+// quietly make them pass for the wrong reason.
+const dashboardValid = `dashboard:
   enabled: true
   base_url: https://marv.example.com
-  session_secret: long-enough-session-secret
+  session_secret: ` + dashSessionSecret + `
   github:
     client_id: client-1
     client_secret: shhh
   allowed_users:
     - mwp
 `
-		cfg, err := Load([]byte(yamlStr), LoadOptions{})
+
+func TestDashboardValidation(t *testing.T) {
+	t.Run("valid enabled dashboard", func(t *testing.T) {
+		cfg, err := Load([]byte(dashboardTestBase+dashboardValid), LoadOptions{})
 		if err != nil {
 			t.Fatalf("expected valid dashboard config, got: %v", err)
 		}
@@ -108,14 +116,22 @@ func TestDashboardValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("loopback http base_url is allowed", func(t *testing.T) {
+		yamlStr := dashboardTestBase + strings.Replace(dashboardValid, "https://marv.example.com", "http://127.0.0.1:9090", 1)
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err != nil {
+			t.Fatalf("expected a loopback http base_url to validate, got: %v", err)
+		}
+	})
+
+	t.Run("orgs alone satisfy the allow-list", func(t *testing.T) {
+		yamlStr := dashboardTestBase + strings.Replace(dashboardValid, "  allowed_users:\n    - mwp\n", "  allowed_orgs:\n    - my-org\n", 1)
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err != nil {
+			t.Fatalf("expected dashboard.allowed_orgs to satisfy the allow-list, got: %v", err)
+		}
+	})
+
 	t.Run("enabled without allow-list fails closed", func(t *testing.T) {
-		yamlStr := dashboardTestBase + `dashboard:
-  enabled: true
-  session_secret: long-enough-session-secret
-  github:
-    client_id: client-1
-    client_secret: shhh
-`
+		yamlStr := dashboardTestBase + strings.Replace(dashboardValid, "  allowed_users:\n    - mwp\n", "", 1)
 		if _, err := Load([]byte(yamlStr), LoadOptions{}); err == nil ||
 			!strings.Contains(err.Error(), "allowed_users or dashboard.allowed_orgs") {
 			t.Fatalf("expected allow-list requirement error, got: %v", err)
@@ -124,33 +140,43 @@ func TestDashboardValidation(t *testing.T) {
 
 	cases := []struct {
 		name    string
-		extra   string
+		mutate  string
 		wantErr string
 	}{
-		{"missing client_id", `allowed_users: [mwp]`, "client_id"},
-		{"missing client_secret", `github:
-    client_id: client-1
-  allowed_users: [mwp]`, "client_secret"},
-		{"short session secret", `github:
-    client_id: client-1
-    client_secret: shhh
-  allowed_users: [mwp]`, "session_secret"},
-		{"bad base_url", `base_url: not-a-url
-  session_secret: long-enough-session-secret
-  github:
-    client_id: c
-    client_secret: s
-  allowed_users: [mwp]`, "dashboard.base_url"},
-		{"empty allowed user", `session_secret: long-enough-session-secret
-  github:
-    client_id: c
-    client_secret: s
-  allowed_users: [" "]`, "allowed_users"},
+		{"missing client_id", "", "client_id"},
+		{"missing client_secret", "", "client_secret"},
+		{"missing session_secret", "", "session_secret"},
+		{"missing base_url", "", "dashboard.base_url"},
+		{"session_secret not base64", "Zm9vLXRlc3Rpbmctb25seS1yYW5kb20tMzIh!!", "session_secret"},
+		{"session_secret too short", "c2hvcnQ=", "session_secret"},
+		{"bad base_url", "not-a-url", "dashboard.base_url"},
+		{"base_url with a path", "https://marv.example.com/dashboard", "origin without a path"},
+		{"base_url with a query", "https://marv.example.com/?next=/x", "origin without a query"},
+		{"plaintext base_url off-loopback", "http://marv.example.com", "uses http:// for a non-loopback host"},
+		{"empty allowed user", "", "allowed_users"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			yamlStr := dashboardTestBase + "dashboard:\n  enabled: true\n  " + tc.extra + "\n"
-			if _, err := Load([]byte(yamlStr), LoadOptions{}); err == nil ||
+			block := dashboardValid
+			switch tc.name {
+			case "missing client_id":
+				block = strings.Replace(block, "    client_id: client-1\n", "", 1)
+			case "missing client_secret":
+				block = strings.Replace(block, "    client_secret: shhh\n", "", 1)
+			case "missing session_secret":
+				block = strings.Replace(block, "  session_secret: "+dashSessionSecret+"\n", "", 1)
+			case "missing base_url":
+				block = strings.Replace(block, "  base_url: https://marv.example.com\n", "", 1)
+			case "empty allowed user":
+				block = strings.Replace(block, "    - mwp\n", "    - \" \"\n", 1)
+			default:
+				if tc.name == "session_secret not base64" || tc.name == "session_secret too short" {
+					block = strings.Replace(block, dashSessionSecret, tc.mutate, 1)
+				} else {
+					block = strings.Replace(block, "https://marv.example.com", tc.mutate, 1)
+				}
+			}
+			if _, err := Load([]byte(dashboardTestBase+block), LoadOptions{}); err == nil ||
 				!strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
 			}

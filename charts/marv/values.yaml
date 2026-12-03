@@ -20,14 +20,20 @@ service:
 # the marv config:
 #   dashboard:
 #     enabled: true
-#     base_url: https://marv.example.com        # must match the GitHub app redirect URI
-#     session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}
+#     base_url: https://marv.example.com        # this deployment's public origin
+#     session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}   # `openssl rand -base64 32`
 #     github:
 #       client_id: ${env.MARV_GITHUB_CLIENT_ID}
 #       client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
 #     allowed_users: [mwp]                      # or allowed_orgs: [mwpastore]
-# Put the env vars in a Secret listed under envFromSecrets. The admin Service
-# port is exposed automatically when dashboard.enabled is true.
+# base_url is where users reach the dashboard: it must match both the OAuth
+# callback URL registered on the GitHub app (<base_url>/dashboard/auth/callback)
+# and any reverse-proxy route here, because the callback redirect_uri and the
+# cookie's Secure flag are derived from it. session_secret must decode to at
+# least 32 random bytes. With allowed_orgs the GitHub app also needs read:org
+# and org-level access; allowed_users alone needs no scopes. Put the env vars in
+# a Secret listed under envFromSecrets. The admin Service port is exposed
+# automatically when dashboard.enabled is true.
 dashboard:
   enabled: false
 
