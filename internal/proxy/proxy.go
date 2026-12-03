@@ -45,6 +45,7 @@ type Server struct {
 	control         *control.Manager
 	streamClient    *http.Client
 	nonStreamClient *http.Client
+	ttftTTL         time.Duration
 	nonStreamTTL    time.Duration
 	streamIdleTTL   time.Duration
 }
@@ -99,6 +100,7 @@ func New(rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) *Ser
 		telemetry:       tel,
 		streamClient:    &http.Client{Transport: streamTransport, CheckRedirect: noRedirect},
 		nonStreamClient: &http.Client{Transport: nonStreamTransport, CheckRedirect: noRedirect},
+		ttftTTL:         cfg.Server.Timeouts.TTFT.Duration,
 		nonStreamTTL:    nonStreamTTL,
 		streamIdleTTL:   streamIdleTTL,
 	}
@@ -282,10 +284,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		}
 	}
 
+	// Only honor the namespaced X-Marv-Session-ID header (avoid generic X-Session-ID
+	// collisions from unrelated proxies/SDKs); all hints are hashed in router.NormalizeSessionID.
 	sessionID := headers["x-marv-session-id"]
-	if sessionID == "" {
-		sessionID = headers["x-session-id"]
-	}
 	if sessionID == "" {
 		sessionID = ins.SessionHint
 	}
@@ -336,6 +337,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	var lastRespStatus int
 	var lastRespBody []byte
 	var lastRespHeaders http.Header
+	var lastBreakerBlocked bool
+	var lastBreakerRetryAfter time.Duration
 	prevCandidateID := ""
 	attempts := 0
 
@@ -389,6 +392,27 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			return
 		}
 
+		// Acquire circuit-breaker slot ONCE per candidate (outside multi-key retry loop so
+		// rotating across 3 rate-limited keys on one request cannot count as 3 breaker errors).
+		breaker := s.router.Breaker()
+		if breaker != nil {
+			if ok, reason, retryAfter := breaker.AcquireWithRetryAfter(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg); !ok {
+				lastErr = fmt.Errorf("circuit breaker blocked %s: %s", cand.CanonicalID, reason)
+				lastBreakerBlocked = true
+				if retryAfter > lastBreakerRetryAfter {
+					lastBreakerRetryAfter = retryAfter
+				}
+				continue
+			}
+		}
+		released := false
+		releaseBreaker := func(ttft time.Duration, outcome router.ReleaseOutcome, failReason string) {
+			if breaker != nil && !released {
+				released = true
+				breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, ttft, ins.Capabilities.EstimatedInputTokens, outcome, failReason)
+			}
+		}
+
 		// For multi-key providers, allow rotating past a freshly-quarantined 401/402
 		// or rate-limited 429 key on the same candidate before abandoning the candidate.
 		maxKeyTries := 1
@@ -399,27 +423,20 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 		}
 
-		breaker := s.router.Breaker()
+		candOutcome := router.OutcomeNeutral
+		candFailReason := ""
 
 		for keyTry := 0; keyTry < maxKeyTries; keyTry++ {
 			attempts++
 			rec.Attempts = attempts
 
-			if breaker != nil {
-				if ok, reason := breaker.Acquire(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg); !ok {
-					lastErr = fmt.Errorf("circuit breaker blocked %s: %s", cand.CanonicalID, reason)
-					break
-				}
-			}
-
 			attemptCtx, attemptCancel := s.attemptContext(r.Context(), ins.Stream)
 			upstreamURL := cand.ProviderCfg.BaseURL + endpointPath
 			upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
 			if err != nil {
-				if breaker != nil {
-					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, true, "request_build_error")
-				}
 				attemptCancel()
+				candOutcome = router.OutcomeTransportError
+				candFailReason = "request_build_error"
 				lastErr = err
 				break
 			}
@@ -455,12 +472,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			attemptStart := time.Now()
 			upResp, err := client.Do(upReq)
 			if err != nil {
-				if breaker != nil {
-					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, r.Context().Err() == nil, "transport_error")
-				}
 				attemptCancel()
-				// If downstream client disconnected, abort immediately without falling back.
+				// If downstream client disconnected, abort immediately without falling back
+				// and release the breaker as OutcomeAborted (neither success nor failure).
 				if r.Context().Err() != nil {
+					releaseBreaker(0, router.OutcomeAborted, "")
 					rec.StatusCode = 499
 					rec.Error = "client disconnected"
 					rec.DurationMs = time.Since(start).Milliseconds()
@@ -468,6 +484,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					return
 				}
 				s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, err)
+				candOutcome = router.OutcomeTransportError
+				candFailReason = "transport_error"
 				lastErr = err
 				break
 			}
@@ -480,32 +498,37 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				upResp.Body.Close()
 				attemptCancel()
 
-				if breaker != nil {
-					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, true, strconv.Itoa(upResp.StatusCode))
-				}
 				s.catalog.RecordPassiveFailure(cand.ProviderID, cand.UpstreamModel, keyIdx, upResp.StatusCode, retryAfter)
 				lastRespStatus = upResp.StatusCode
 				lastRespBody = errBody
 				lastRespHeaders = respHeaders
 				lastErr = fmt.Errorf("upstream HTTP %d", upResp.StatusCode)
 
-				// On a multi-key provider, rotate to another key for 401/402/429 before giving up on this candidate.
-				if (isKeyAuthStatus(upResp.StatusCode) || upResp.StatusCode == http.StatusTooManyRequests) && keyTry+1 < maxKeyTries {
-					continue
+				// 429/401/402 are owned by the catalog (Retry-After + key quarantine) and do NOT feed
+				// the circuit breaker. 5xx/529/408 feed ONLY the model scope (OutcomeModelError).
+				if isKeyAuthStatus(upResp.StatusCode) || upResp.StatusCode == http.StatusTooManyRequests {
+					candOutcome = router.OutcomeNeutral
+					candFailReason = ""
+					if keyTry+1 < maxKeyTries {
+						continue
+					}
+				} else {
+					candOutcome = router.OutcomeModelError
+					candFailReason = strconv.Itoa(upResp.StatusCode)
 				}
 				break
 			}
 
 			// Commit boundary reached!
-			ttft := time.Since(attemptStart)
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+				// Pin sticky session to the candidate that ACTUALLY served this request.
+				s.router.CommitSessionPin(dec, cand.CanonicalID)
 			}
 
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel
 			rec.StatusCode = upResp.StatusCode
-			rec.TTFTMs = ttft.Milliseconds()
 
 			isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 			if isSSE {
@@ -519,24 +542,28 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
 					rewriteModel = dec.RequestedModel
 				}
-				streamErr := s.streamSSE(r.Context(), attemptCancel, w, upResp.Body, rewriteModel, clientDialect)
+				// Measure true TTFT up to the first SSE `data:` event inside streamSSE.
+				firstTokenTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, upResp.Body, rewriteModel, clientDialect)
 				upResp.Body.Close()
 				attemptCancel()
 
+				if firstTokenTTFT > 0 {
+					rec.TTFTMs = firstTokenTTFT.Milliseconds()
+				}
+
 				if streamErr != nil {
-					if breaker != nil {
-						breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, ttft, ins.Capabilities.EstimatedInputTokens, r.Context().Err() == nil, "stream_error")
-					}
 					if r.Context().Err() != nil {
+						releaseBreaker(firstTokenTTFT, router.OutcomeAborted, "")
 						rec.StatusCode = 499
 						rec.Error = "client disconnected mid-stream"
 					} else {
+						releaseBreaker(firstTokenTTFT, router.OutcomeModelError, "stream_error")
 						rec.StatusCode = http.StatusBadGateway
 						rec.Error = streamErr.Error()
 						s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, streamErr)
 					}
-				} else if breaker != nil {
-					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, ttft, ins.Capabilities.EstimatedInputTokens, false, "")
+				} else {
+					releaseBreaker(firstTokenTTFT, router.OutcomeSuccess, "")
 				}
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
@@ -549,16 +576,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			attemptCancel()
 
 			if readErr != nil || len(respBody) > maxResponseBodyBytes {
-				if breaker != nil {
-					breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, r.Context().Err() == nil, "truncated_response")
-				}
 				if r.Context().Err() != nil {
+					releaseBreaker(0, router.OutcomeAborted, "")
 					rec.StatusCode = 499
 					rec.Error = "client disconnected"
 					rec.DurationMs = time.Since(start).Milliseconds()
 					s.telemetry.RecordDecision(rec)
 					return
 				}
+				releaseBreaker(0, router.OutcomeTransportError, "truncated_response")
 				if readErr != nil {
 					rec.Error = fmt.Sprintf("upstream response read error: %v", readErr)
 					s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, readErr)
@@ -571,10 +597,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
 				return
 			}
-			if breaker != nil {
-				// Non-streaming ttft is total generation latency, so pass 0 for TTFT breaker evaluation.
-				breaker.Release(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg, 0, ins.Capabilities.EstimatedInputTokens, false, "")
-			}
+			// Non-streaming total latency is not first-token latency; pass 0 for TTFT breaker evaluation.
+			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
+			releaseBreaker(0, router.OutcomeSuccess, "")
+
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
 				if patched, err := rewriteJSONModel(respBody, dec.RequestedModel); err == nil {
 					respBody = patched
@@ -590,6 +616,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			s.telemetry.RecordDecision(rec)
 			return
 		}
+
+		// Candidate exhausted all key tries without committing; release breaker slot once.
+		releaseBreaker(0, candOutcome, candFailReason)
 	}
 
 	// All candidates exhausted.
@@ -623,6 +652,24 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		rec.DurationMs = time.Since(start).Milliseconds()
 		s.telemetry.RecordDecision(rec)
 		writeJSONError(w, http.StatusForbidden, lastErr.Error())
+		return
+	}
+
+	if lastBreakerBlocked {
+		rec.StatusCode = http.StatusServiceUnavailable
+		if lastErr != nil {
+			rec.Error = lastErr.Error()
+		}
+		rec.DurationMs = time.Since(start).Milliseconds()
+		s.telemetry.RecordDecision(rec)
+		if lastBreakerRetryAfter > 0 {
+			secs := int((lastBreakerRetryAfter + time.Second - 1) / time.Second)
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "upstream circuit breaker open or saturated")
 		return
 	}
 
@@ -728,24 +775,36 @@ func fallbackReason(status int, err error) string {
 	return "fallback"
 }
 
-// streamSSE forwards an upstream SSE stream, enforcing stream_idle timeouts,
-// flushing on SSE event boundaries (blank lines), and optionally rewriting the
-// `model` field in SSE JSON data payloads to match response_model_mode=requested.
+// streamSSE forwards an upstream SSE stream, measuring real TTFT up to the first
+// `data:` event, enforcing ttft/stream_idle timeouts, flushing on SSE event boundaries,
+// and optionally rewriting the `model` field in SSE JSON data payloads.
 func (s *Server) streamSSE(
 	ctx context.Context,
 	cancelAttempt context.CancelFunc,
+	attemptStart time.Time,
 	w http.ResponseWriter,
 	body io.Reader,
 	rewriteModel string,
 	dialect string,
-) error {
+) (time.Duration, error) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{}) // disable write deadline for long-running SSE streams
 
+	initialTimeout := s.streamIdleTTL
+	if s.ttftTTL > 0 {
+		rem := s.ttftTTL - time.Since(attemptStart)
+		if rem < time.Millisecond {
+			rem = time.Millisecond
+		}
+		if initialTimeout <= 0 || rem < initialTimeout {
+			initialTimeout = rem
+		}
+	}
+
 	var idleTimer *time.Timer
 	idleTimedOut := make(chan struct{}, 1)
-	if s.streamIdleTTL > 0 {
-		idleTimer = time.AfterFunc(s.streamIdleTTL, func() {
+	if initialTimeout > 0 {
+		idleTimer = time.AfterFunc(initialTimeout, func() {
 			select {
 			case idleTimedOut <- struct{}{}:
 			default:
@@ -757,21 +816,48 @@ func (s *Server) streamSSE(
 
 	reader := bufio.NewReaderSize(body, 32*1024)
 	pendingFlush := false
+	var firstTokenTTFT time.Duration
+	sawFirstToken := false
 
 	for {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return firstTokenTTFT, ctx.Err()
 		}
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if !sawFirstToken && bytes.HasPrefix(trimmed, []byte("data:")) {
+				sawFirstToken = true
+				firstTokenTTFT = time.Since(attemptStart)
+				if firstTokenTTFT <= 0 {
+					firstTokenTTFT = time.Nanosecond
+				}
+			}
 			if idleTimer != nil {
-				idleTimer.Reset(s.streamIdleTTL)
+				if sawFirstToken && s.streamIdleTTL > 0 {
+					idleTimer.Reset(s.streamIdleTTL)
+				} else if !sawFirstToken && initialTimeout > 0 {
+					// Keep waiting within the TTFT/initial budget until the first data: event arrives.
+					rem := s.streamIdleTTL
+					if s.ttftTTL > 0 {
+						ttftRem := s.ttftTTL - time.Since(attemptStart)
+						if ttftRem < time.Millisecond {
+							ttftRem = time.Millisecond
+						}
+						if rem <= 0 || ttftRem < rem {
+							rem = ttftRem
+						}
+					}
+					if rem > 0 {
+						idleTimer.Reset(rem)
+					}
+				}
 			}
 			if rewriteModel != "" {
 				line = rewriteSSEDataLineModel(line, rewriteModel, dialect)
 			}
 			if _, wErr := w.Write(line); wErr != nil {
-				return wErr
+				return firstTokenTTFT, wErr
 			}
 			pendingFlush = true
 			// Flush at SSE event boundary (blank line: "\n" or "\r\n").
@@ -785,14 +871,14 @@ func (s *Server) streamSSE(
 				_ = rc.Flush()
 			}
 			if errors.Is(err, io.EOF) {
-				return nil
+				return firstTokenTTFT, nil
 			}
 			select {
 			case <-idleTimedOut:
-				return errStreamIdleTimeout
+				return firstTokenTTFT, errStreamIdleTimeout
 			default:
 			}
-			return err
+			return firstTokenTTFT, err
 		}
 	}
 }
@@ -913,6 +999,7 @@ func findObjectKeyValueSpan(data []byte, targetKey string) (int, int, error) {
 	}
 
 	found := false
+	seenFold := false
 	foundStart, foundEnd := 0, 0
 
 	for i < len(data) {
@@ -936,12 +1023,17 @@ func findObjectKeyValueSpan(data []byte, targetKey string) (int, int, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-		if key == targetKey {
-			if found {
+		// Match case-insensitively to reject smuggling like {"model":"x","Model":"y"}
+		// against Go-based upstreams (e.g. Ollama/LocalAI) whose JSON struct decoders fold case.
+		if strings.EqualFold(key, targetKey) {
+			if seenFold {
 				return 0, 0, fmt.Errorf("%w: %q", errDuplicateJSONKey, targetKey)
 			}
-			found = true
-			foundStart, foundEnd = valStart, valEnd
+			seenFold = true
+			if key == targetKey {
+				found = true
+				foundStart, foundEnd = valStart, valEnd
+			}
 		}
 		i = skipJSONWS(data, valEnd)
 		if i >= len(data) {

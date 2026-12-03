@@ -108,3 +108,37 @@ func TestTruncateMiddlePreservesUTF8(t *testing.T) {
 		t.Fatalf("expected truncation marker, got %q", got)
 	}
 }
+
+func TestSessionHintHashingAndMultiTurnGuard(t *testing.T) {
+	est := New()
+
+	// 1. Single-turn user prompt MUST NOT emit a turn0: hint (avoids accidental pin sharing on "hi").
+	single := []byte(`{"model":"virtual/s","messages":[{"role":"user","content":"hi"}]}`)
+	ins1, err := est.InspectBody(single)
+	if err != nil {
+		t.Fatalf("inspect single: %v", err)
+	}
+	if ins1.SessionHint != "" {
+		t.Fatalf("expected empty SessionHint on single-turn prompt without explicit key, got %q", ins1.SessionHint)
+	}
+
+	// 2. Multi-turn (>=2 user turns) emits bounded turn0: hash that differentiates system prompts!
+	multiA := []byte(`{"model":"virtual/s","system":"sys-A","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}`)
+	multiB := []byte(`{"model":"virtual/s","system":"sys-B","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}`)
+	insA, _ := est.InspectBody(multiA)
+	insB, _ := est.InspectBody(multiB)
+	if !strings.HasPrefix(insA.SessionHint, "turn0:") || insA.SessionHint == insB.SessionHint {
+		t.Fatalf("expected distinct turn0: hashes when system prompt differs, got A=%q B=%q", insA.SessionHint, insB.SessionHint)
+	}
+
+	// 3. Large prompt_cache_key and metadata.session_id MUST be hashed to bounded fixed-size hints!
+	bigKey := strings.Repeat("X", 4096)
+	insPCK, _ := est.InspectBody([]byte(`{"model":"virtual/s","prompt_cache_key":"` + bigKey + `","messages":[]}`))
+	if !strings.HasPrefix(insPCK.SessionHint, "pck:") || len(insPCK.SessionHint) > 40 {
+		t.Fatalf("expected bounded hashed pck: hint, got len=%d (%q)", len(insPCK.SessionHint), insPCK.SessionHint)
+	}
+	insMeta, _ := est.InspectBody([]byte(`{"model":"virtual/s","metadata":{"session_id":"` + bigKey + `"},"messages":[]}`))
+	if !strings.HasPrefix(insMeta.SessionHint, "meta:") || len(insMeta.SessionHint) > 40 {
+		t.Fatalf("expected bounded hashed meta: hint, got len=%d (%q)", len(insMeta.SessionHint), insMeta.SessionHint)
+	}
+}

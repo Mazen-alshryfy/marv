@@ -1,0 +1,168 @@
+package config
+
+// Clone returns a deep copy of Config without JSON/YAML round-trip serialization,
+// preserving all unexported fields (such as Scope.explicit) and pointer distinctions.
+func (c *Config) Clone() *Config {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	out.Telemetry.RedactLocalOnlyBodies = cloneBoolPtr(c.Telemetry.RedactLocalOnlyBodies)
+	out.Telemetry.Prometheus.Enabled = cloneBoolPtr(c.Telemetry.Prometheus.Enabled)
+	out.ControlPlane.RestEnabled = cloneBoolPtr(c.ControlPlane.RestEnabled)
+	out.ControlPlane.MCPEnabled = cloneBoolPtr(c.ControlPlane.MCPEnabled)
+
+	if c.CircuitBreakers.Pools != nil {
+		out.CircuitBreakers.Pools = make(map[string]CircuitBreakerPolicy, len(c.CircuitBreakers.Pools))
+		for k, v := range c.CircuitBreakers.Pools {
+			out.CircuitBreakers.Pools[k] = v
+		}
+	}
+
+	if c.Providers != nil {
+		out.Providers = make(map[string]*ProviderConfig, len(c.Providers))
+		for k, p := range c.Providers {
+			if p == nil {
+				out.Providers[k] = nil
+				continue
+			}
+			pc := *p
+			if p.Keys != nil {
+				pc.Keys = append([]string(nil), p.Keys...)
+			}
+			if p.Passthrough != nil {
+				pc.Passthrough = append([]string(nil), p.Passthrough...)
+			}
+			if p.Aliases != nil {
+				pc.Aliases = append([]AliasRule(nil), p.Aliases...)
+			}
+			pc.DefaultCapabilities = cloneCapabilities(p.DefaultCapabilities)
+			if p.Models != nil {
+				pc.Models = make(map[string]*ModelOverrideCfg, len(p.Models))
+				for mk, mv := range p.Models {
+					if mv == nil {
+						pc.Models[mk] = nil
+						continue
+					}
+					pc.Models[mk] = &ModelOverrideCfg{
+						Capabilities: cloneCapabilities(mv.Capabilities),
+					}
+				}
+			}
+			out.Providers[k] = &pc
+		}
+	}
+
+	if c.VirtualKeys != nil {
+		out.VirtualKeys = make(map[string]*VirtualKey, len(c.VirtualKeys))
+		for k, vk := range c.VirtualKeys {
+			if vk == nil {
+				out.VirtualKeys[k] = nil
+				continue
+			}
+			vc := *vk
+			if vk.AllowedModels != nil {
+				vc.AllowedModels = append([]string(nil), vk.AllowedModels...)
+			}
+			out.VirtualKeys[k] = &vc
+		}
+	}
+
+	if c.Routing.Rules != nil {
+		out.Routing.Rules = make([]RoutingRule, len(c.Routing.Rules))
+		for i, r := range c.Routing.Rules {
+			rc := r
+			if r.Scope.Keys != nil {
+				rc.Scope.Keys = append([]string(nil), r.Scope.Keys...)
+			}
+			out.Routing.Rules[i] = rc
+		}
+	}
+
+	if c.VirtualProviders != nil {
+		out.VirtualProviders = make(map[string]*VirtualProvider, len(c.VirtualProviders))
+		for vpName, vp := range c.VirtualProviders {
+			if vp == nil {
+				out.VirtualProviders[vpName] = nil
+				continue
+			}
+			vpc := &VirtualProvider{}
+			if vp.Models != nil {
+				vpc.Models = make(map[string]*VirtualModel, len(vp.Models))
+				for mName, vm := range vp.Models {
+					vpc.Models[mName] = cloneVirtualModel(vm)
+				}
+			}
+			out.VirtualProviders[vpName] = vpc
+		}
+	}
+
+	return &out
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneCapabilities(c *Capabilities) *Capabilities {
+	if c == nil {
+		return nil
+	}
+	return &Capabilities{
+		Vision:            cloneBoolPtr(c.Vision),
+		Tools:             cloneBoolPtr(c.Tools),
+		StructuredOutputs: cloneBoolPtr(c.StructuredOutputs),
+		Reasoning:         cloneBoolPtr(c.Reasoning),
+		ContextWindow:     cloneIntPtr(c.ContextWindow),
+		MaxInputTokens:    cloneIntPtr(c.MaxInputTokens),
+		MaxOutputTokens:   cloneIntPtr(c.MaxOutputTokens),
+	}
+}
+
+func cloneRouteSpec(r *RouteSpec) *RouteSpec {
+	if r == nil {
+		return nil
+	}
+	rc := *r
+	if r.Fallbacks != nil {
+		rc.Fallbacks = append([]FallbackTarget(nil), r.Fallbacks...)
+	}
+	return &rc
+}
+
+func cloneVirtualModel(vm *VirtualModel) *VirtualModel {
+	if vm == nil {
+		return nil
+	}
+	vc := *vm
+	vc.Route = cloneRouteSpec(vm.Route)
+	vc.Classifier = cloneRouteSpec(vm.Classifier)
+	vc.CatchAll = cloneRouteSpec(vm.CatchAll)
+	if vm.Classes != nil {
+		vc.Classes = make([]ClassConfig, len(vm.Classes))
+		for i, cls := range vm.Classes {
+			cc := cls
+			if cls.Signals != nil {
+				cc.Signals = append([]string(nil), cls.Signals...)
+			}
+			if cls.Examples != nil {
+				cc.Examples = append([]string(nil), cls.Examples...)
+			}
+			cc.Route = cloneRouteSpec(cls.Route)
+			vc.Classes[i] = cc
+		}
+	}
+	return &vc
+}

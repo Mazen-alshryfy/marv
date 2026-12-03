@@ -33,6 +33,12 @@ func Validate(cfg *Config) error {
 	if cfg.Server.AdminListen != "" && !IsLoopbackListenAddr(cfg.Server.AdminListen) && strings.TrimSpace(cfg.Server.AdminKey) == "" {
 		errs = append(errs, fmt.Errorf("server.admin_key is required when server.admin_listen (%q) is not bound to loopback", cfg.Server.AdminListen))
 	}
+	if cfg.ControlPlane.IsAnyEnabled() && strings.TrimSpace(cfg.Server.AdminKey) == "" {
+		errs = append(errs, fmt.Errorf("server.admin_key is required whenever control_plane (rest_enabled or mcp_enabled) is enabled"))
+	}
+	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
+		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
+	}
 	if len(cfg.VirtualKeys) == 0 && !cfg.Server.AllowAnonymous {
 		errs = append(errs, fmt.Errorf("no virtual_keys configured; define at least one virtual_key or set server.allow_anonymous: true to explicitly allow unauthenticated access"))
 	}

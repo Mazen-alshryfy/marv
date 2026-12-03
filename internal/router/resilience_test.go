@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,7 +13,6 @@ import (
 func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	clf := &stubClassifier{returnClass: "small-text"}
 	rt, _, cfg := loadTestRouter(t, "configs/testdata/valid-pruning-and-fallback.yaml", clf)
-	// Enable sessions for this test.
 	cfg.Sessions.Enabled = true
 	cfg.Sessions.EscalationPolicy = "high_water_mark"
 	if err := rt.SwapConfig(cfg); err != nil {
@@ -20,7 +20,7 @@ func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	}
 	key := cfg.VirtualKeys["tester"].Key
 
-	// Turn 1: classifies as `small-text` -> pins `local/tiny-16k`.
+	// Turn 1: classifies as `small-text` -> commits pin to `local/tiny-16k` after dispatch.
 	dec1, err := rt.Route(context.Background(), Request{
 		VirtualKeySecret: key,
 		RequestedModel:   "virtual/pruning-lab",
@@ -33,6 +33,7 @@ func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	if clf.called != 1 || dec1.Candidates[0].CanonicalID != "local/tiny-16k" {
 		t.Fatalf("expected turn 1 classified to local/tiny-16k, got called=%d cands=%+v", clf.called, dec1.Candidates)
 	}
+	rt.CommitSessionPin(dec1, dec1.Candidates[0].CanonicalID)
 
 	// Turn 2 (small prompt, same session): MUST hit sticky cache and skip classifier!
 	dec2, err := rt.Route(context.Background(), Request{
@@ -47,6 +48,7 @@ func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	if !dec2.SessionHit || clf.called != 1 || dec2.Candidates[0].CanonicalID != "local/tiny-16k" {
 		t.Fatalf("expected sticky hit skipping classifier, got hit=%v called=%d cands=%+v", dec2.SessionHit, clf.called, dec2.Candidates)
 	}
+	rt.CommitSessionPin(dec2, dec2.Candidates[0].CanonicalID)
 
 	// Turn 3: Prompt grows to 20k tokens (> 14k max_input_tokens on local/tiny-16k) ->
 	// MUST gracefully escalate (break pin, re-classify, and pin higher class `tools-text`)!
@@ -63,6 +65,7 @@ func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	if !dec3.SessionEscalated || clf.called != 2 || dec3.Candidates[0].CanonicalID != "local/mid-64k-tools" {
 		t.Fatalf("expected escalation to local/mid-64k-tools, got esc=%v called=%d cands=%+v", dec3.SessionEscalated, clf.called, dec3.Candidates)
 	}
+	rt.CommitSessionPin(dec3, dec3.Candidates[0].CanonicalID)
 
 	// Turn 4: Image arrives -> `local/mid-64k-tools` has vision=false -> escalates to `vision-local`!
 	// Also verifies high_water_mark prevented downgrading back to index 0 (`small-text`).
@@ -97,6 +100,7 @@ func TestStickySessionLocalOnlyNeverLeaksCloudPin(t *testing.T) {
 	if err != nil || dec1.Candidates[0].CanonicalID != "cloud-openai/gpt-5" {
 		t.Fatalf("expected turn 1 cloud pin, got dec=%+v err=%v", dec1, err)
 	}
+	rt.CommitSessionPin(dec1, dec1.Candidates[0].CanonicalID)
 
 	// Turn 2: same session switches to `:local-only` -> MUST NOT reuse cloud pin!
 	dec2, err := rt.Route(context.Background(), Request{
@@ -109,11 +113,118 @@ func TestStickySessionLocalOnlyNeverLeaksCloudPin(t *testing.T) {
 	}
 }
 
+func TestStickyHitPreservesFallbacksRulesRouteUpdatesAndResponseModelMode(t *testing.T) {
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+  response_model_mode: requested
+sessions:
+  enabled: true
+providers:
+  cloud:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: http://127.0.0.1:1
+    keys: ["k"]
+    passthrough: ["a", "b", "c"]
+routing:
+  rules:
+    - name: vip-override
+      scope: all
+      when: 'headers["x-tier"] == "vip"'
+      target: cloud/c
+virtual_providers:
+  virtual:
+    models:
+      s:
+        type: simple
+        response_model_mode: upstream
+        route:
+          target: cloud/a
+          fallbacks:
+            - target: cloud/b
+              weight: 100
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.SetModelHealthForTest("cloud/a", catalog.StatusHealthy, nil)
+	cat.SetModelHealthForTest("cloud/b", catalog.StatusHealthy, nil)
+	cat.SetModelHealthForTest("cloud/c", catalog.StatusHealthy, nil)
+	rt, err := New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	// Turn 1: pins cloud/a.
+	dec1, err := rt.Route(context.Background(), Request{
+		RequestedModel: "virtual/s",
+		SessionID:      "sess-sticky",
+	})
+	if err != nil || len(dec1.Candidates) != 2 || dec1.Candidates[0].CanonicalID != "cloud/a" {
+		t.Fatalf("turn 1 unexpected: dec=%+v err=%v", dec1, err)
+	}
+	rt.CommitSessionPin(dec1, "cloud/a")
+
+	// Turn 2 (sticky hit): MUST keep fallback cloud/b AND VM's response_model_mode="upstream"!
+	dec2, err := rt.Route(context.Background(), Request{
+		RequestedModel: "virtual/s",
+		SessionID:      "sess-sticky",
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if !dec2.SessionHit {
+		t.Fatalf("expected sticky hit on turn 2")
+	}
+	if len(dec2.Candidates) != 2 || dec2.Candidates[0].CanonicalID != "cloud/a" || dec2.Candidates[1].CanonicalID != "cloud/b" {
+		t.Fatalf("sticky hit must keep fallback plan [cloud/a cloud/b], got %+v", dec2.Candidates)
+	}
+	if dec2.ResponseModelMode != "upstream" {
+		t.Fatalf("sticky hit must preserve VM response_model_mode='upstream', got %q", dec2.ResponseModelMode)
+	}
+
+	// Turn 3 (per-request CEL rule): top-level rule MUST override sticky pin!
+	dec3, err := rt.Route(context.Background(), Request{
+		RequestedModel: "virtual/s",
+		SessionID:      "sess-sticky",
+		Headers:        map[string]string{"x-tier": "vip"},
+	})
+	if err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+	if dec3.MatchedRule != "vip-override" || dec3.Candidates[0].CanonicalID != "cloud/c" || dec3.SessionHit {
+		t.Fatalf("top-level rule must win over sticky pin, got rule=%q hit=%v cands=%+v", dec3.MatchedRule, dec3.SessionHit, dec3.Candidates)
+	}
+
+	// Turn 4 (live route update): moving virtual/s -> cloud/b (no cloud/a) MUST take effect on active session!
+	updated := cfg.Clone()
+	updated.VirtualProviders["virtual"].Models["s"].Route = &config.RouteSpec{Target: "cloud/b"}
+	if err := rt.SwapConfig(updated); err != nil {
+		t.Fatalf("swap config: %v", err)
+	}
+	dec4, err := rt.Route(context.Background(), Request{
+		RequestedModel: "virtual/s",
+		SessionID:      "sess-sticky",
+	})
+	if err != nil {
+		t.Fatalf("turn 4: %v", err)
+	}
+	if dec4.Candidates[0].CanonicalID != "cloud/b" || dec4.SessionHit {
+		t.Fatalf("live route update must reach active pinned session, got hit=%v cands=%+v", dec4.SessionHit, dec4.Candidates)
+	}
+}
+
 func TestCircuitBreakerErrorsTTFTHalfOpenAndDrain(t *testing.T) {
 	now := time.Now()
 	cb := NewCircuitBreaker(config.CircuitBreakersConfig{
 		Default: config.CircuitBreakerPolicy{
 			TTFTThreshold:     config.Duration{Duration: 2 * time.Second},
+			TTFTPer1kTokens:   config.Duration{Duration: 500 * time.Millisecond},
 			ConsecutiveErrors: 2,
 			Cooldown:          config.Duration{Duration: 30 * time.Second},
 		},
@@ -121,14 +232,14 @@ func TestCircuitBreakerErrorsTTFTHalfOpenAndDrain(t *testing.T) {
 	cb.now = func() time.Time { return now }
 	pCfg := &config.ProviderConfig{Local: true, GPUPool: "gpu-0"}
 
-	// 1. Two consecutive errors trip the breaker Open across the shared GPU pool.
-	cb.Release("p1/m1", "p1", pCfg, 0, 500, true, "503")
+	// 1. Two consecutive transport errors trip the breaker Open across the shared GPU pool.
+	cb.Release("p1/m1", "p1", pCfg, 0, 500, OutcomeTransportError, "dial_error")
 	if ok, _ := cb.Allow("p1/m1", "p1", pCfg); !ok {
 		t.Fatalf("expected closed after 1 error")
 	}
-	cb.Release("p1/m1", "p1", pCfg, 0, 500, true, "503")
+	cb.Release("p1/m1", "p1", pCfg, 0, 500, OutcomeTransportError, "dial_error")
 	if ok, _ := cb.Allow("p1/m1", "p1", pCfg); ok {
-		t.Fatalf("expected breaker OPEN after 2 consecutive errors")
+		t.Fatalf("expected breaker OPEN after 2 consecutive transport errors")
 	}
 	// Another model on the SAME shared GPU pool must also see the pool breaker open!
 	if ok, _ := cb.Allow("p1/m2", "p1", pCfg); ok {
@@ -144,21 +255,21 @@ func TestCircuitBreakerErrorsTTFTHalfOpenAndDrain(t *testing.T) {
 		t.Fatalf("expected second concurrent request blocked while half-open canary in flight")
 	}
 	// Canary succeeds -> breaker closes!
-	cb.Release("p1/m1", "p1", pCfg, 100*time.Millisecond, 500, false, "")
+	cb.Release("p1/m1", "p1", pCfg, 100*time.Millisecond, 500, OutcomeSuccess, "")
 	if ok, reason := cb.Allow("p1/m1", "p1", pCfg); !ok {
 		t.Fatalf("expected breaker closed after canary success, got %s", reason)
 	}
 
-	// 3. Slow TTFT on >16k long-context prefill must NOT trip breaker!
-	cb.Release("p1/m1", "p1", pCfg, 10*time.Second, 32000, false, "")
-	cb.Release("p1/m1", "p1", pCfg, 10*time.Second, 32000, false, "")
+	// 3. Token-normalized TTFT: 32k prompt has budget 2s + 32*500ms = 18s -> 10s TTFT must NOT trip!
+	cb.Release("p1/m1", "p1", pCfg, 10*time.Second, 32000, OutcomeSuccess, "")
+	cb.Release("p1/m1", "p1", pCfg, 10*time.Second, 32000, OutcomeSuccess, "")
 	if ok, reason := cb.Allow("p1/m1", "p1", pCfg); !ok {
-		t.Fatalf("expected long-context prefill exempt from raw TTFT trips, got %s", reason)
+		t.Fatalf("expected long-context prefill within token-normalized budget not to trip, got %s", reason)
 	}
 
-	// 4. Slow TTFT on small prompts DOES trip breaker!
-	cb.Release("p1/m1", "p1", pCfg, 3*time.Second, 500, false, "")
-	cb.Release("p1/m1", "p1", pCfg, 3*time.Second, 500, false, "")
+	// 4. Slow TTFT on small prompts (budget 2s) DOES trip breaker!
+	cb.Release("p1/m1", "p1", pCfg, 3*time.Second, 500, OutcomeSuccess, "")
+	cb.Release("p1/m1", "p1", pCfg, 3*time.Second, 500, OutcomeSuccess, "")
 	if ok, _ := cb.Allow("p1/m1", "p1", pCfg); ok {
 		t.Fatalf("expected breaker open after repeated slow TTFT on small prompts")
 	}
@@ -172,5 +283,283 @@ func TestCircuitBreakerErrorsTTFTHalfOpenAndDrain(t *testing.T) {
 	now = now.Add(11 * time.Second)
 	if ok, reason := cb.Allow("p1/m1", "p1", pCfg); !ok {
 		t.Fatalf("expected drain to auto-expire, got %s", reason)
+	}
+}
+
+func TestCircuitBreakerTwoPhaseAcquireConcurrentAndCanaryDeadline(t *testing.T) {
+	now := time.Now()
+	cb := NewCircuitBreaker(config.CircuitBreakersConfig{
+		Default: config.CircuitBreakerPolicy{
+			ConsecutiveErrors: 1,
+			Cooldown:          config.Duration{Duration: 10 * time.Second},
+		},
+	}, nil)
+	cb.now = func() time.Time { return now }
+	cb.canaryTTL = 30 * time.Second
+	pCfg := &config.ProviderConfig{Local: true}
+
+	// Trip BOTH p/a and p/b (and shared provider:p) open via transport errors.
+	cb.Release("p/a", "p", pCfg, 0, 100, OutcomeTransportError, "dial")
+	cb.Release("p/b", "p", pCfg, 0, 100, OutcomeTransportError, "dial")
+
+	// Advance past cooldown: p/a acquires provider canary; p/b is rejected by provider canary
+	// and MUST NOT strand model:p/b in half_open with halfOpenCanary=true!
+	now = now.Add(11 * time.Second)
+	if ok, reason := cb.Acquire("p/a", "p", pCfg); !ok {
+		t.Fatalf("expected p/a canary allowed, got %s", reason)
+	}
+	if ok, _ := cb.Acquire("p/b", "p", pCfg); ok {
+		t.Fatalf("expected p/b blocked while provider:p canary held by p/a")
+	}
+	// p/a canary succeeds -> closes model:p/a and provider:p.
+	cb.Release("p/a", "p", pCfg, 50*time.Millisecond, 100, OutcomeSuccess, "")
+
+	// p/b MUST NOT be permanently stuck in half_open! It should acquire its own canary and close cleanly.
+	if ok, reason := cb.Acquire("p/b", "p", pCfg); !ok {
+		t.Fatalf("REGRESSION: model:p/b stranded in half_open after failed Acquire: %s", reason)
+	}
+	cb.Release("p/b", "p", pCfg, 50*time.Millisecond, 100, OutcomeSuccess, "")
+	if ok, reason := cb.Allow("p/b", "p", pCfg); !ok {
+		t.Fatalf("expected p/b closed after recovery, got %s", reason)
+	}
+
+	// Canary deadline safety: simulate a lost Release; after canaryTTL elapses, scope must recover.
+	cb.Release("p/a", "p", pCfg, 0, 100, OutcomeTransportError, "dial")
+	now = now.Add(11 * time.Second)
+	if ok, _ := cb.Acquire("p/a", "p", pCfg); !ok {
+		t.Fatalf("expected canary acquired")
+	}
+	// Intentionally drop Release -> advance past canaryTTL -> next Acquire must succeed!
+	now = now.Add(31 * time.Second)
+	if ok, reason := cb.Acquire("p/a", "p", pCfg); !ok {
+		t.Fatalf("expected stale canary to expire after canaryTTL, got %s", reason)
+	}
+	cb.Release("p/a", "p", pCfg, 10*time.Millisecond, 100, OutcomeSuccess, "")
+
+	// Concurrent stress test across two models on one local provider: every scope must end closed.
+	cbLive := NewCircuitBreaker(config.CircuitBreakersConfig{
+		Default: config.CircuitBreakerPolicy{
+			ConsecutiveErrors: 1,
+			Cooldown:          config.Duration{Duration: 5 * time.Millisecond},
+		},
+	}, nil)
+	cbLive.Release("p/a", "p", pCfg, 0, 100, OutcomeTransportError, "dial")
+	cbLive.Release("p/b", "p", pCfg, 0, 100, OutcomeTransportError, "dial")
+	time.Sleep(10 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		model := "p/a"
+		if i%2 == 1 {
+			model = "p/b"
+		}
+		wg.Add(1)
+		go func(m string) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if ok, _ := cbLive.Acquire(m, "p", pCfg); ok {
+					time.Sleep(time.Millisecond)
+					cbLive.Release(m, "p", pCfg, 5*time.Millisecond, 100, OutcomeSuccess, "")
+				}
+			}
+		}(model)
+	}
+	wg.Wait()
+
+	// Do one final Acquire/Release per model in case a model was never selected during contention.
+	for _, m := range []string{"p/a", "p/b"} {
+		if ok, reason := cbLive.Acquire(m, "p", pCfg); !ok {
+			t.Fatalf("after concurrent stress, %s should be acquirable, got %s", m, reason)
+		}
+		cbLive.Release(m, "p", pCfg, 5*time.Millisecond, 100, OutcomeSuccess, "")
+	}
+	for _, st := range cbLive.Snapshot() {
+		if st.State != BreakerClosed || st.InFlight != 0 {
+			t.Fatalf("expected every scope closed with inFlight=0, got %+v", st)
+		}
+	}
+}
+
+func TestCircuitBreakerScopingCloudVsPhysicalNeutral429AndClientAbort(t *testing.T) {
+	now := time.Now()
+	cb := NewCircuitBreaker(config.CircuitBreakersConfig{
+		Default: config.CircuitBreakerPolicy{
+			ConsecutiveErrors: 2,
+			Cooldown:          config.Duration{Duration: 30 * time.Second},
+		},
+	}, nil)
+	cb.now = func() time.Time { return now }
+
+	cloudCfg := &config.ProviderConfig{Local: false} // multi-tenant cloud provider (no gpu_pool)
+
+	// 1. Neutral outcomes (429/401/402 handled by catalog) MUST NOT trip breaker.
+	for i := 0; i < 5; i++ {
+		cb.Release("cloud/limited", "cloud", cloudCfg, 0, 100, OutcomeNeutral, "429")
+	}
+	if ok, reason := cb.Allow("cloud/limited", "cloud", cloudCfg); !ok {
+		t.Fatalf("429/neutral outcomes must not trip breaker, got %s", reason)
+	}
+
+	// 2. Model errors (5xx) on cloud/a trip ONLY model:cloud/a, NEVER cloud/b!
+	cb.Release("cloud/a", "cloud", cloudCfg, 0, 100, OutcomeModelError, "503")
+	cb.Release("cloud/a", "cloud", cloudCfg, 0, 100, OutcomeModelError, "503")
+	if ok, _ := cb.Allow("cloud/a", "cloud", cloudCfg); ok {
+		t.Fatalf("expected model:cloud/a open")
+	}
+	if ok, reason := cb.Allow("cloud/b", "cloud", cloudCfg); !ok {
+		t.Fatalf("cloud/a failures must NEVER trip cloud/b on multi-tenant cloud provider, got %s", reason)
+	}
+
+	// 3. Client disconnect (OutcomeAborted) on half-open canary MUST NOT close breaker or reset errors!
+	now = now.Add(31 * time.Second)
+	if ok, reason := cb.Acquire("cloud/a", "cloud", cloudCfg); !ok {
+		t.Fatalf("expected half-open canary allowed, got %s", reason)
+	}
+	cb.Release("cloud/a", "cloud", cloudCfg, 0, 100, OutcomeAborted, "")
+	for _, st := range cb.Snapshot() {
+		if st.Scope == "model:cloud/a" {
+			if st.State == BreakerClosed {
+				t.Fatalf("client disconnect MUST NOT close half-open breaker! got %+v", st)
+			}
+			if st.ConsecutiveErrors < 2 {
+				t.Fatalf("client disconnect MUST NOT reset consecutiveErrors! got %+v", st)
+			}
+		}
+	}
+	// Another canary should now be able to proceed (canary slot released) and close on true success.
+	if ok, reason := cb.Acquire("cloud/a", "cloud", cloudCfg); !ok {
+		t.Fatalf("expected canary slot released after abort, got %s", reason)
+	}
+	cb.Release("cloud/a", "cloud", cloudCfg, 50*time.Millisecond, 100, OutcomeSuccess, "")
+	if ok, reason := cb.Allow("cloud/a", "cloud", cloudCfg); !ok {
+		t.Fatalf("expected closed after real success, got %s", reason)
+	}
+}
+
+func TestCircuitBreakerSlotSaturationNoDoubleCountAndStalePollGuard(t *testing.T) {
+	now := time.Now()
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  llama:
+    type: llamacpp
+    dialect: openai
+    local: true
+    gpu_pool: gpu0
+    base_url: http://127.0.0.1:1
+    discover: false
+    discover_interval: 30s
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cb := NewCircuitBreaker(config.CircuitBreakersConfig{
+		Default: config.CircuitBreakerPolicy{
+			SlotUtilizationOpen:  0.90,
+			SlotUtilizationClose: 0.70,
+		},
+	}, cat)
+	cb.now = func() time.Time { return now }
+	pCfg := cfg.Providers["llama"]
+
+	// 2-slot server: 1 in-flight request via marv AND polled slots.Busy=1 -> true util is 50%, NOT 100%!
+	cat.SetProviderSlotsForTest("llama", catalog.SlotStats{Total: 2, Busy: 1, UpdatedAt: now})
+	if ok, reason := cb.Acquire("llama/m1", "llama", pCfg); !ok {
+		t.Fatalf("expected first request allowed, got %s", reason)
+	}
+	if ok, reason := cb.Allow("llama/m1", "llama", pCfg); !ok {
+		t.Fatalf("REGRESSION: 1 in-flight + 1 polled busy on 2-slot server must be 50%%, not double-counted 100%%: %s", reason)
+	}
+	// Second concurrent request reaches 2/2 = 100% >= 90% -> saturated!
+	if ok, reason := cb.Acquire("llama/m1", "llama", pCfg); !ok {
+		t.Fatalf("expected second slot acquirable, got %s", reason)
+	}
+	if ok, _ := cb.Allow("llama/m1", "llama", pCfg); ok {
+		t.Fatalf("expected saturated at 2/2 in-flight on gpu_pool scope")
+	}
+
+	// Release both requests: now inFlight=0 and lastReleasedAt is AFTER the earlier poll.
+	// Stale poll from before release (Busy=2/2) MUST NOT keep the idle server falsely saturated!
+	now = now.Add(2 * time.Second)
+	cat.SetProviderSlotsForTest("llama", catalog.SlotStats{Total: 2, Busy: 2, UpdatedAt: now.Add(-1 * time.Second)})
+	cb.Release("llama/m1", "llama", pCfg, 0, 100, OutcomeSuccess, "")
+	cb.Release("llama/m1", "llama", pCfg, 0, 100, OutcomeSuccess, "")
+	if ok, reason := cb.Allow("llama/m1", "llama", pCfg); !ok {
+		t.Fatalf("stale pre-release poll must not keep idle server saturated: %s", reason)
+	}
+}
+
+func TestDrainStopsClassifierTraffic(t *testing.T) {
+	clf := &stubClassifier{returnClass: "fast"}
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  clfbox:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://127.0.0.1:1
+    discover: false
+  worker:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://127.0.0.1:2
+    discover: false
+virtual_providers:
+  virtual:
+    models:
+      smart:
+        type: complex
+        classifier: { target: clfbox/clf-model }
+        catch_all: { target: worker/big-model }
+        classes:
+          - name: fast
+            signals: ["short"]
+            examples: ["hi"]
+            route: { target: worker/fast-model }
+          - name: deep
+            signals: ["deep"]
+            examples: ["prove it"]
+            route: { target: worker/big-model }
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.SetModelHealthForTest("clfbox/clf-model", catalog.StatusHealthy, nil)
+	cat.SetModelHealthForTest("worker/fast-model", catalog.StatusHealthy, nil)
+	cat.SetModelHealthForTest("worker/big-model", catalog.StatusHealthy, nil)
+	rt, err := New(cfg, cat, clf)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	// Drain clfbox for maintenance -> classifier MUST NOT be called!
+	rt.Breaker().Drain("clfbox", 5*time.Minute, "maintenance")
+
+	// Normal request skips drained classifier and routes straight to catch_all.
+	dec, err := rt.Route(context.Background(), Request{RequestedModel: "virtual/smart"})
+	if err != nil {
+		t.Fatalf("expected catch_all fallback when classifier drained, got err=%v", err)
+	}
+	if clf.called != 0 || !dec.UsedCatchAll || dec.Candidates[0].CanonicalID != "worker/big-model" {
+		t.Fatalf("drained classifier must not be invoked; got called=%d catchAll=%v cands=%+v", clf.called, dec.UsedCatchAll, dec.Candidates)
+	}
+
+	// :local-only request MUST fail closed when the only local classifier is drained!
+	_, err = rt.Route(context.Background(), Request{RequestedModel: "virtual/smart:local-only"})
+	if err == nil {
+		t.Fatalf("expected :local-only to fail closed when sole local classifier is drained")
+	}
+	if clf.called != 0 {
+		t.Fatalf("drained classifier must never be called even under :local-only")
 	}
 }

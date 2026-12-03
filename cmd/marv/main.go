@@ -82,8 +82,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	tel := telemetry.New(cfg.Telemetry, logger)
 	mgr, err := control.NewManager(cfg, rt, cat, tel)
 	if err != nil {
-		logger.Error("failed to initialize control plane", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("initialize control plane: %w", err)
 	}
 	srv := proxy.New(rt, cat, tel)
 	srv.SetControlManager(mgr)

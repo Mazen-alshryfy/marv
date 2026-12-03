@@ -221,6 +221,14 @@ routing:
 		if !cfg.Routing.Rules[1].Scope.Matches("k1") {
 			t.Fatalf("expected omitted scope to default to matching all keys")
 		}
+		// Verify Clone() preserves unexported Scope.explicit as well as All/Keys!
+		cloned := cfg.Clone()
+		if !cloned.Routing.Rules[0].Scope.explicit || cloned.Routing.Rules[0].Scope.Matches("k1") {
+			t.Fatalf("Clone() must preserve Scope.explicit and empty-scope semantics")
+		}
+		if cloned.Routing.Rules[1].Scope.explicit || !cloned.Routing.Rules[1].Scope.Matches("k1") {
+			t.Fatalf("Clone() must preserve omitted-scope defaults")
+		}
 
 		rawReserved := strings.Replace(raw, "k1: { name: k1, key: s1 }", "all: { name: all, key: s1 }", 1)
 		if _, err := Load([]byte(rawReserved), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "reserved") {

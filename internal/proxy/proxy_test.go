@@ -568,6 +568,18 @@ func TestRewriteJSONModelHostileInputs(t *testing.T) {
 			newMod:  "target",
 			wantErr: true,
 		},
+		{
+			name:    "case-variant duplicate Model key rejected",
+			in:      `{"model":"a","Model":"b"}`,
+			newMod:  "target",
+			wantErr: true,
+		},
+		{
+			name:    "case-variant unicode-escaped Model key rejected",
+			in:      `{"model":"a","\u004dodel":"b"}`,
+			newMod:  "target",
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -868,5 +880,194 @@ virtual_providers:
 	}
 	if resp5.Header.Get("X-Marv-Request-ID") == "" {
 		t.Fatalf("expected X-Marv-Request-ID on 403 routing error response")
+	}
+
+	// 6. Case-insensitive duplicate "Model" key MUST also be rejected with 400 before upstream!
+	beforeCase := upstreamHits.Load()
+	resp6, err := http.Post(dataSrv.URL+"/v1/chat/completions", "application/json",
+		bytes.NewReader([]byte(`{"model":"authfail/m1","Model":"openai/gpt-5-pro","messages":[]}`)))
+	if err != nil {
+		t.Fatalf("case-variant smuggle POST: %v", err)
+	}
+	resp6.Body.Close()
+	if resp6.StatusCode != http.StatusBadRequest || upstreamHits.Load() != beforeCase {
+		t.Fatalf("expected 400 and 0 upstream hits on case-variant Model key, got status=%d hits=%d", resp6.StatusCode, upstreamHits.Load()-beforeCase)
+	}
+}
+
+func TestProxyPhase2StickyFallbackRealTTFTAndBreaker503RetryAfter(t *testing.T) {
+	var failPrimary atomic.Bool
+	var primaryHits atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"a"}]}`))
+			return
+		}
+		primaryHits.Add(1)
+		if failPrimary.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"error":"overloaded"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"1","model":"a","choices":[{"message":{"content":"from-a"}}]}`))
+	}))
+	defer primarySrv.Close()
+
+	var secondaryHits atomic.Int32
+	secondarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"b"}]}`))
+			return
+		}
+		secondaryHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"2","model":"b","choices":[{"message":{"content":"from-b"}}]}`))
+	}))
+	defer secondarySrv.Close()
+
+	// Streaming server: sends HTTP 200 headers immediately, then pauses 120ms before first SSE data: event.
+	slowStreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"stream-m"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		time.Sleep(120 * time.Millisecond)
+		w.Write([]byte("data: {\"id\":\"s1\",\"model\":\"stream-m\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer slowStreamSrv.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+sessions:
+  enabled: true
+circuit_breakers:
+  default:
+    ttft_threshold: 50ms
+    consecutive_errors: 2
+    cooldown: 30s
+providers:
+  p1:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + primarySrv.URL + `
+    keys: ["k1"]
+    passthrough: ["a"]
+  p2:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: ` + secondarySrv.URL + `
+    keys: ["k2"]
+    passthrough: ["b"]
+  p3:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: ` + slowStreamSrv.URL + `
+    discover: true
+virtual_providers:
+  virtual:
+    models:
+      resilient:
+        type: simple
+        route:
+          target: p1/a
+          fallbacks:
+            - target: p2/b
+              weight: 100
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	cat.RefreshAll(context.Background())
+	rt, _ := router.New(cfg, cat, nil)
+	tel := telemetry.New(cfg.Telemetry, nil)
+	srv := New(rt, cat, tel)
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	defer dataSrv.Close()
+
+	postWithSession := func(model, sessHeaderName, sessHeaderVal string, stream bool) *http.Response {
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]`
+		if stream {
+			body += `,"stream":true`
+		}
+		body += `}`
+		req, _ := http.NewRequest(http.MethodPost, dataSrv.URL+"/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if sessHeaderName != "" {
+			req.Header.Set(sessHeaderName, sessHeaderVal)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", model, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp
+	}
+
+	// 1. Sticky hit MUST preserve runtime fallback when pinned primary fails with 503!
+	r1 := postWithSession("virtual/resilient", "X-Marv-Session-ID", "sess-fb", false)
+	if r1.StatusCode != http.StatusOK || r1.Header.Get("X-Marv-Model") != "p1/a" {
+		t.Fatalf("turn 1 expected p1/a, got status=%d model=%q", r1.StatusCode, r1.Header.Get("X-Marv-Model"))
+	}
+	failPrimary.Store(true)
+	r2 := postWithSession("virtual/resilient", "X-Marv-Session-ID", "sess-fb", false)
+	if r2.StatusCode != http.StatusOK || r2.Header.Get("X-Marv-Model") != "p2/b" {
+		t.Fatalf("REGRESSION: sticky hit failed to fall back to p2/b when p1/a returned 503, got status=%d model=%q", r2.StatusCode, r2.Header.Get("X-Marv-Model"))
+	}
+	// Turn 3 (after p1 recovers): pin should now be on p2/b (the model that ACTUALLY served turn 2)!
+	failPrimary.Store(false)
+	cat.RecordSuccess("p1", "a", 0)
+	r3 := postWithSession("virtual/resilient", "X-Marv-Session-ID", "sess-fb", false)
+	if r3.StatusCode != http.StatusOK || r3.Header.Get("X-Marv-Model") != "p2/b" {
+		t.Fatalf("expected session pinned to fallback p2/b that actually served turn 2, got status=%d model=%q", r3.StatusCode, r3.Header.Get("X-Marv-Model"))
+	}
+
+	// 2. Real SSE TTFT measured to first `data:` event (~120ms > 50ms threshold):
+	// Two slow streams MUST trip breaker open, and a 3rd direct request MUST return 503 + Retry-After!
+	s1 := postWithSession("p3/stream-m", "", "", true)
+	if s1.StatusCode != http.StatusOK {
+		t.Fatalf("stream 1 expected 200, got %d", s1.StatusCode)
+	}
+	recent := tel.RingBuffer().Recent(1)
+	if len(recent) == 0 || recent[0].TTFTMs < 90 {
+		t.Fatalf("expected real SSE first-token TTFT >= 90ms (not header RTT), got %+v", recent)
+	}
+	s2 := postWithSession("p3/stream-m", "", "", true)
+	if s2.StatusCode != http.StatusOK {
+		t.Fatalf("stream 2 expected 200, got %d", s2.StatusCode)
+	}
+	// Breaker should now be OPEN on p3/stream-m -> direct request returns 503 with Retry-After!
+	s3 := postWithSession("p3/stream-m", "", "", true)
+	if s3.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable when direct target breaker is open, got %d", s3.StatusCode)
+	}
+	if s3.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on breaker-blocked 503 response")
+	}
+
+	// 3. Generic X-Session-ID header is ignored (no new session created), while oversized X-Marv-Session-ID is hashed.
+	beforeLen := rt.Sessions().Len()
+	postWithSession("virtual/resilient", "X-Session-ID", "generic-other-proxy-id", false)
+	if rt.Sessions().Len() != beforeLen {
+		t.Fatalf("generic X-Session-ID header must be ignored; session count changed from %d to %d", beforeLen, rt.Sessions().Len())
+	}
+	hugeID := strings.Repeat("A", 8192)
+	postWithSession("virtual/resilient", "X-Marv-Session-ID", hugeID, false)
+	if rt.Sessions().Len() != beforeLen+1 {
+		t.Fatalf("expected hashed X-Marv-Session-ID to create 1 session")
 	}
 }

@@ -2,9 +2,21 @@ package router
 
 import (
 	"container/list"
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"time"
 )
+
+// NormalizeSessionID hashes client-controlled session identifiers to a fixed-size
+// token so unbounded headers or body fields can never bloat session map keys.
+func NormalizeSessionID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(h[:16])
+}
 
 // SessionKey uniquely scopes a sticky session, ALWAYS including LocalOnly
 // so toggling `:local-only` mid-conversation never reuses a cloud-pinned session.

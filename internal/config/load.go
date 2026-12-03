@@ -215,5 +215,8 @@ func (c *Config) UnimplementedWarnings() []string {
 	if c.Telemetry.OTLP.Enabled {
 		warnings = append(warnings, "telemetry.otlp.enabled is configured but OTLP export is not yet implemented")
 	}
+	if c.Sessions.Enabled && c.Sessions.EscalationPolicy == "reclassify_on_trigger" {
+		warnings = append(warnings, "sessions.escalation_policy 'reclassify_on_trigger' is not yet implemented; behaving as standard reclassification without high-water-mark floor")
+	}
 	return warnings
 }

@@ -115,7 +115,7 @@
 ### 2.8 Sticky Sessions & Graceful Escalation
 - Sessions are **sticky** to the chosen target (preserving KV-cache locality and avoiding per-turn classification), while supporting **graceful escalation** as a session outgrows its initial model.
 - **Session Identification**: Deterministic hierarchy — explicit header / `prompt_cache_key` / metadata session ID -> fallback stable prefix hash, always scoped by `(virtual_key, requested_model, local_only)`.
-- **Escalation**: Hard triggers (context budget exceeded, new modality/vision, unhealthy/drained/circuit-broken pin) escalate immediately; optional monotonic/high-water-mark policy prevents ping-pong oscillation back down to smaller models.
+- **Escalation**: Hard triggers (context budget exceeded, new modality/vision, unhealthy/drained/circuit-broken pin) escalate immediately; optional monotonic `high_water_mark` policy prevents ping-pong oscillation back down to smaller models. Note: `high_water_mark` treats complex virtual model `classes` declaration order in YAML as ascending capability/size tier order (order classes from smallest/cheapest to largest/most capable).
 
 ### 2.9 Circuit Breaking & Load-Aware Spillover
 - **"Sticky Until Saturated" spillover**: Track live saturation and latency signals:

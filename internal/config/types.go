@@ -78,9 +78,26 @@ type OTLPConfig struct {
 }
 
 type ControlPlaneConfig struct {
-	RestEnabled        bool     `yaml:"rest_enabled"`
-	MCPEnabled         bool     `yaml:"mcp_enabled"`
+	RestEnabled        *bool    `yaml:"rest_enabled"`
+	MCPEnabled         *bool    `yaml:"mcp_enabled"`
 	DefaultOverrideTTL Duration `yaml:"default_override_ttl"`
+}
+
+// IsRestEnabled reports whether the REST control-plane endpoints are explicitly enabled.
+// Control-plane mutation endpoints are opt-in (default false) so operators do not
+// unintentionally expose live routing mutations without configuring server.admin_key.
+func (c ControlPlaneConfig) IsRestEnabled() bool {
+	return c.RestEnabled != nil && *c.RestEnabled
+}
+
+// IsMCPEnabled reports whether the MCP control-plane endpoint is explicitly enabled.
+func (c ControlPlaneConfig) IsMCPEnabled() bool {
+	return c.MCPEnabled != nil && *c.MCPEnabled
+}
+
+// IsAnyEnabled reports whether either REST or MCP control-plane endpoints are enabled.
+func (c ControlPlaneConfig) IsAnyEnabled() bool {
+	return c.IsRestEnabled() || c.IsMCPEnabled()
 }
 
 type SessionsConfig struct {
@@ -97,6 +114,7 @@ type CircuitBreakersConfig struct {
 
 type CircuitBreakerPolicy struct {
 	TTFTThreshold        Duration `yaml:"ttft_threshold"`
+	TTFTPer1kTokens      Duration `yaml:"ttft_per_1k_tokens"`
 	SlotUtilizationOpen  float64  `yaml:"slot_utilization_open"`
 	SlotUtilizationClose float64  `yaml:"slot_utilization_close"`
 	ConsecutiveErrors    int      `yaml:"consecutive_errors"`

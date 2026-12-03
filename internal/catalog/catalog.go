@@ -226,6 +226,119 @@ func (c *Catalog) StartPolling(ctx context.Context, defaultInterval time.Duratio
 	}
 }
 
+// HasProvider reports whether providerID is configured in the catalog.
+func (c *Catalog) HasProvider(providerID string) bool {
+	_, ok := c.providers[providerID]
+	return ok
+}
+
+// VerifyOrDiscoverTarget verifies that a canonical `<provider>/<model>` target is
+// known on its provider (or triggers a targeted refresh if not yet seen in the
+// provider's discovered model set). Returns an error if the provider is unknown or
+// healthy discovery confirms the model does not exist on that provider.
+func (c *Catalog) VerifyOrDiscoverTarget(ctx context.Context, canonicalID string) error {
+	ref, err := config.ParseModelRef(canonicalID)
+	if err != nil {
+		return err
+	}
+	pr, ok := c.providers[ref.Provider]
+	if !ok {
+		return fmt.Errorf("unknown provider %q in target %q", ref.Provider, canonicalID)
+	}
+	if c.providerKnowsModel(pr, ref.Model) {
+		return nil
+	}
+	// Trigger a single targeted refresh in case the model was newly loaded upstream.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.refreshProvider(ctx, pr)
+	if c.providerKnowsModel(pr, ref.Model) {
+		return nil
+	}
+	pr.mu.RLock()
+	pStatus := pr.status
+	pr.mu.RUnlock()
+	if pStatus == StatusUnknown {
+		// Provider has not completed an initial discovery sweep yet; allow optimistically.
+		return nil
+	}
+	return fmt.Errorf("target %q not listed by provider %q /v1/models", canonicalID, ref.Provider)
+}
+
+func (c *Catalog) providerKnowsModel(pr *providerRuntime, modelName string) bool {
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+	if _, ok := pr.discovered[modelName]; ok {
+		return true
+	}
+	for _, a := range pr.aliases {
+		if a.as == modelName {
+			for uid := range pr.discovered {
+				if a.pattern.Match(uid) {
+					return true
+				}
+			}
+		}
+	}
+	// If provider has never been probed yet (StatusUnknown), don't falsely reject static configs.
+	if pr.status == StatusUnknown {
+		return true
+	}
+	return false
+}
+
+// SyncConfig updates the catalog's routing-referenced model sets and virtual model
+// listings when the control plane swaps live routing configuration. Any provider
+// that gains a newly referenced model not yet in its discovered map is refreshed
+// before rebuilding entries so the new route never hits a 503 window.
+func (c *Catalog) SyncConfig(ctx context.Context, cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	refByProvider := make(map[string]map[string]struct{})
+	for _, ref := range cfg.ReferencedRealModels() {
+		if refByProvider[ref.Provider] == nil {
+			refByProvider[ref.Provider] = make(map[string]struct{})
+		}
+		refByProvider[ref.Provider][ref.Model] = struct{}{}
+	}
+
+	var toRefresh []*providerRuntime
+	for id, pr := range c.providers {
+		newRefs := refByProvider[id]
+		if newRefs == nil {
+			newRefs = make(map[string]struct{})
+		}
+		pr.mu.Lock()
+		needsRefresh := false
+		for modelName := range newRefs {
+			if _, ok := pr.discovered[modelName]; !ok && pr.status != StatusUnknown {
+				needsRefresh = true
+			}
+		}
+		pr.referencedModels = newRefs
+		pr.mu.Unlock()
+		if needsRefresh {
+			toRefresh = append(toRefresh, pr)
+		}
+	}
+
+	if len(toRefresh) > 0 {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		for _, pr := range toRefresh {
+			c.refreshProvider(ctx, pr)
+		}
+	}
+
+	c.rebuildMu.Lock()
+	c.cfg = cfg
+	c.rebuildMu.Unlock()
+	c.rebuildEntries()
+}
+
 // Ready reports whether at least one initial discovery/health sweep has completed.
 func (c *Catalog) Ready() bool {
 	c.mu.RLock()
@@ -321,6 +434,17 @@ func (c *Catalog) ProviderSlots(providerID string) (SlotStats, bool) {
 	pr.mu.RLock()
 	defer pr.mu.RUnlock()
 	return pr.slots, pr.slots.Total > 0
+}
+
+// SetProviderSlotsForTest lets tests seed deterministic slot statistics for a provider.
+func (c *Catalog) SetProviderSlotsForTest(providerID string, stats SlotStats) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return
+	}
+	pr.mu.Lock()
+	pr.slots = stats
+	pr.mu.Unlock()
 }
 
 // SelectKey returns the next healthy upstream API key for a provider (empty string for keyless).
@@ -841,6 +965,10 @@ func (c *Catalog) rebuildEntries() {
 		pReason := pr.statusReason
 		pChecked := pr.lastChecked
 		discovered := pr.discovered
+		refModels := make(map[string]struct{}, len(pr.referencedModels))
+		for rm := range pr.referencedModels {
+			refModels[rm] = struct{}{}
+		}
 		pr.mu.RUnlock()
 
 		// Track alias collisions on this provider: aliasName -> matched upstream IDs.
@@ -875,7 +1003,7 @@ func (c *Catalog) rebuildEntries() {
 					}
 				}
 			}
-			_, referenced := pr.referencedModels[uid]
+			_, referenced := refModels[uid]
 			if exposed || referenced {
 				caps := resolveCaps(pr.cfg, uid, dm.capabilities)
 				canon := id + "/" + uid
@@ -998,7 +1126,7 @@ func (c *Catalog) rebuildEntries() {
 				ensureTracked(pat, true)
 			}
 		}
-		for refModel := range pr.referencedModels {
+		for refModel := range refModels {
 			ensureTracked(refModel, false)
 		}
 	}

@@ -106,9 +106,11 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	imageCount := 0
 	estTokens := 0
 	var userTurns []string
+	var systemParts []string
 
 	if rawSystem, ok := top["system"]; ok && isNonNullJSON(rawSystem) {
 		estTokens += e.estimateRawWithoutBase64(rawSystem)
+		systemParts = append(systemParts, string(bytes.TrimSpace(rawSystem)))
 	}
 	for _, t := range tools {
 		estTokens += e.estimateRawWithoutBase64(t)
@@ -138,11 +140,16 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 
 		// Inspect content (string or array of blocks).
 		if rawContent, ok := msgMap["content"]; ok && isNonNullJSON(rawContent) {
-			toks, imgs, turnText := e.inspectContent(rawContent, role == "user")
+			collectText := role == "user" || role == "system" || role == "developer"
+			toks, imgs, turnText := e.inspectContent(rawContent, collectText)
 			estTokens += toks
 			imageCount += imgs
 			if turnText != "" {
-				userTurns = append(userTurns, turnText)
+				if role == "user" {
+					userTurns = append(userTurns, turnText)
+				} else {
+					systemParts = append(systemParts, turnText)
+				}
 			}
 		}
 
@@ -164,7 +171,9 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	ins.ClassifierExcerpt = buildClassifierExcerpt(userTurns, imageCount, len(tools)+len(functions), ins.Capabilities.EstimatedInputTokens)
 	ins.UserTurns = len(userTurns)
 
-	// Session hint hierarchy: explicit prompt_cache_key -> metadata.session_id -> prefix hash of first user turn.
+	// Session hint hierarchy: hashed prompt_cache_key -> hashed metadata.session_id ->
+	// multi-turn prefix hash (requires >=2 user turns and mixes in system prompt to avoid
+	// accidental pin sharing across unrelated single-turn or generic opening prompts).
 	var promptCacheKey string
 	if rawPCK, ok := top["prompt_cache_key"]; ok && isNonNullJSON(rawPCK) {
 		_ = json.Unmarshal(rawPCK, &promptCacheKey)
@@ -179,12 +188,21 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 		}
 	}
 	if promptCacheKey != "" {
-		ins.SessionHint = "pck:" + promptCacheKey
+		h := sha256.Sum256([]byte(promptCacheKey))
+		ins.SessionHint = "pck:" + hex.EncodeToString(h[:16])
 	} else if metaSessionID != "" {
-		ins.SessionHint = "meta:" + metaSessionID
-	} else if len(userTurns) > 0 {
-		h := sha256.Sum256([]byte(userTurns[0]))
-		ins.SessionHint = "turn0:" + hex.EncodeToString(h[:8])
+		h := sha256.Sum256([]byte(metaSessionID))
+		ins.SessionHint = "meta:" + hex.EncodeToString(h[:16])
+	} else if len(userTurns) >= 2 {
+		hasher := sha256.New()
+		for _, sp := range systemParts {
+			hasher.Write([]byte(sp))
+			hasher.Write([]byte{0})
+		}
+		hasher.Write([]byte{1})
+		hasher.Write([]byte(userTurns[0]))
+		sum := hasher.Sum(nil)
+		ins.SessionHint = "turn0:" + hex.EncodeToString(sum[:16])
 	}
 
 	return ins, nil
