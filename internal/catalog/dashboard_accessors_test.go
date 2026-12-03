@@ -39,6 +39,7 @@ func TestDashboardAccessorsListAllDiscoveredAndProviderHealth(t *testing.T) {
 			"llama": {
 				Type:             "llamacpp",
 				Dialect:          "openai",
+				Dialects:         []string{"openai"},
 				Local:            true,
 				BaseURL:          srv.URL,
 				Discover:         true,
@@ -104,6 +105,7 @@ func TestDashboardAccessorsUnhealthyProvider(t *testing.T) {
 			"dead": {
 				Type:     "openai",
 				Dialect:  "openai",
+				Dialects: []string{"openai"},
 				BaseURL:  "http://127.0.0.1:1",
 				Keys:     []string{"k"},
 				Discover: false,

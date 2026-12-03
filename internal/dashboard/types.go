@@ -79,6 +79,7 @@ type ProviderView struct {
 	ID               string      `json:"id"`
 	Type             string      `json:"type"`
 	Dialect          string      `json:"dialect"`
+	Dialects         []string    `json:"dialects,omitempty"`
 	Local            bool        `json:"local"`
 	Discover         bool        `json:"discover"`
 	BaseURL          string      `json:"base_url"`

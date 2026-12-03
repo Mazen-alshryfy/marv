@@ -263,6 +263,7 @@ func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []Provid
 			ID:               id,
 			Type:             p.Type,
 			Dialect:          p.Dialect,
+			Dialects:         append([]string(nil), p.Dialects...),
 			Local:            p.Local,
 			Discover:         p.Discover,
 			BaseURL:          sanitizeURLForView(p.BaseURL),

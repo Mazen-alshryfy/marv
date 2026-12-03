@@ -326,7 +326,10 @@ function renderModels() {
   html += '<div class="prov-grid">';
   for (const p of (STATE.providers || [])) {
     html += '<div class="prov"><div class="id"><code>' + esc(p.id) + "</code> " + statusBadge(p.status) + "</div>";
-    html += '<div class="kv">' + esc(p.type) + " · dialect " + esc(p.dialect) +
+    const dialectLabel = p.dialects && p.dialects.length > 1
+      ? "dialects " + p.dialects.map(esc).join(", ")
+      : "dialect " + esc(p.dialect);
+    html += '<div class="kv">' + esc(p.type) + " · " + dialectLabel +
       (p.local ? " · <span style='color:var(--ok)'>local</span>" : "") +
       (p.discover ? " · discover" : "") + " · " + p.discovered_count + " discovered</div>";
     html += '<div class="kv">keys: ' + p.keys + (p.slots ? " · slots " + p.slots.busy + "/" + p.slots.total : "") +
