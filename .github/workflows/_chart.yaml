@@ -21,7 +21,7 @@
 # replace a render of the same tree.
 #
 # PERMISSIONS ARE SUPPLIED BY THE CALLER, ON PURPOSE -- same rule as
-# _container.yml. A called workflow's `permissions:` block is a ceiling, not a
+# _container.yaml. A called workflow's `permissions:` block is a ceiling, not a
 # request, so declaring anything here would strip `packages: write` from a
 # publishing caller and 403 the push. Callers grant:
 #   * dry run    contents: read
@@ -234,15 +234,17 @@ jobs:
           fi
 
       # ------------------------------------------------------------------
-      # The expected first-run failure, called out where someone will actually
-      # read it.
+      # The expected failure mode on a FIRST push to an existing-but-hand-made
+      # package, called out where someone will actually read it.
       #
-      # GHCR grants a package no repository access implicitly: until this
-      # repository is added under the package's "Manage Actions access" with
-      # the Write role, a push authenticated with GITHUB_TOKEN 403s no matter
-      # what `packages: write` says. It is a one-time click on the package
-      # settings page, and it is documented GHCR behaviour rather than a
-      # defect in this workflow. bejazzler hit exactly this on charts/bejazzler.
+      # A package that CI creates itself (first push authenticated with
+      # GITHUB_TOKEN) is linked to the repository and gets Actions access
+      # automatically -- no setup. The 403 case is a package that already
+      # exists because a human pushed to it under a PAT (exactly how
+      # bejazzler's charts/bejazzler came to be during bring-up): such a
+      # package has no Actions access for the repo, and `packages: write`
+      # cannot substitute for it. So: let the first CI push create the
+      # package, and only if the summary below fires, grant access once.
       # ------------------------------------------------------------------
       - name: Explain a push denial
         if: failure() && steps.publish.outcome == 'failure' && inputs.push
@@ -250,16 +252,16 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          echo "::error::If the failure above is a 403/denied from ghcr.io, the chart package does not yet grant this repository write access."
+          echo "::error::If the failure above is a 403/denied from ghcr.io, the charts/marv package pre-dates this workflow (created by a hand push) and does not know about this repository."
           {
             echo "### Chart push denied?"
             echo
-            echo "\`charts/marv\` may not exist yet, or may not grant this repository"
-            echo "write access. GHCR gives a package no repository access implicitly."
-            echo "If the step above failed with \`403\` / \`denied\`:"
+            echo "A package CI creates is linked to this repository automatically."
+            echo "A \`403\` / \`denied\` here means \`charts/marv\` already existed --"
+            echo "pushed by hand under a personal token, which grants a package no"
+            echo "repository access. Fix it once:"
             echo
-            echo "1. Open the \`charts/marv\` package settings on GitHub (create it"
-            echo "   once via a first push from an authenticated helm login if absent)."
+            echo "1. Open the \`charts/marv\` package settings on GitHub."
             echo "2. **Manage Actions access** -> **Add repository** -> \`${REPOSITORY}\`."
             echo "3. Set the role to **Write**."
             echo

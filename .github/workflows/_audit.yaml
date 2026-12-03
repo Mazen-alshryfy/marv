@@ -23,9 +23,9 @@ jobs:
     # defaults, so a label hidden in a default would silently never be bumped.
     runs-on: shire
     # govulncheck builds the program to walk its call graph, so it needs the
-    # same toolchain the tests use.
+    # same toolchain the tests use -- same digest pin as _build-test.yaml.
     container:
-      image: golang:1.27-bookworm
+      image: golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
     timeout-minutes: 15
 
     steps:

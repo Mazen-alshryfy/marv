@@ -28,8 +28,12 @@ jobs:
     # runners from jobs.<id>.runs-on only, and never reads workflow_call input
     # defaults, so a label hidden in a default would silently never be bumped.
     runs-on: shire
+    # Digest-pinned like everything else the suite runs (the tag would be the
+    # one floating input here); Renovate's docker manager bumps it. Keep in
+    # lockstep with the Dockerfile's builder FROM -- that is the "tests and
+    # the shipped binary share a toolchain" property.
     container:
-      image: golang:1.27-bookworm
+      image: golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
     timeout-minutes: 15
 
     steps:
@@ -41,11 +45,12 @@ jobs:
       - name: Set up just
         uses: ./.github/actions/setup-just
 
-      # No actions/cache here, deliberately (unlike bejazzler): marv's whole
-      # module graph is a few tens of MB, downloaded in seconds, and the
-      # runner's NuGet-style cache ladder has not been proven against ARC's
-      # container-mode HOME layout on this repo. Measure before you cache --
-      # revisit if go.sum grows enough for the download to show up in job time.
+      # No actions/cache here, deliberately: marv's whole module graph is a
+      # few tens of MB, downloaded in seconds, and a restore-keys cache ladder
+      # has not been proven against ARC's container-mode HOME layout on this
+      # repo. Measure before you cache -- revisit if go.sum grows enough for
+      # the download to show up in job time. (Layer pulls, the other cold cost,
+      # go through the scale set's registry mirror already -- see docs/CI.md.)
 
       # Split from test rather than folded in: gofmt reports a whitespace nit
       # with its own diff, and `go vet` covers analyzers `go test`'s built-in
@@ -80,8 +85,11 @@ jobs:
       # `set: Illegal option -o pipefail`. Any multi-line run block in a
       # containerised workflow needs the explicit shell; single commands like
       # `just vet` are shell-agnostic.
+      # `always()`, gated on != 'skipped' rather than == 'success': on a RED
+      # run -- when the FAIL lines and the race log are the whole point --
+      # a success-only gate skips both the summary and the artifact.
       - name: Summarise test results
-        if: always() && steps.test.conclusion == 'success'
+        if: always() && steps.test.conclusion != 'skipped'
         shell: bash
         run: |
           set -euo pipefail
@@ -96,7 +104,7 @@ jobs:
           fi
 
       - name: Upload test log
-        if: always() && steps.test.conclusion == 'success'
+        if: always() && steps.test.conclusion != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-${{ github.run_id }}-${{ github.run_attempt }}

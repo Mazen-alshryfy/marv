@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.27-bookworm AS builder
+# Digest-pinned bases: the CI container image in .github/workflows/_build-test.yaml
+# carries the same golang digest, so tests run against the exact toolchain that
+# builds the shipped binary. Renovate's docker manager bumps both in lockstep.
+FROM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -14,7 +17,7 @@ ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/marv ./cmd/marv
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=builder /out/marv /usr/local/bin/marv
 
 EXPOSE 8080 9090

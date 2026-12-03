@@ -120,11 +120,12 @@ jobs:
       # The listener is mTLS only. The ci-marv scale set mounts the client
       # certificate into the runner container at /etc/buildkit-client
       # (cert-manager rotates it; see homelab k8s/gitops/ci-marv/runners.yaml).
-      # setup-buildx-action reads the PEM *contents* from
-      # BUILDER_NODE_0_AUTH_TLS_{CACERT,CERT,KEY}, and `env:` cannot name a
-      # file, so this step copies the files into GITHUB_ENV first.
+      # The remote buildx driver takes the PEMs as FILE PATHS (driver options
+      # cacert/cert/key), so they never leave the mount: no copy into
+      # GITHUB_ENV, no log-masking loop, and cert-manager rotations are
+      # picked up by the next build without any workflow involvement.
       # ------------------------------------------------------------------
-      - name: Read the builder client certificate
+      - name: Check the builder client certificate
         env:
           CLIENT_DIR: /etc/buildkit-client
         run: |
@@ -135,26 +136,16 @@ jobs:
               exit 1
             fi
           done
-          # The key's body lines are masked in the log; the BEGIN/END markers
-          # are left alone so masking never catches unrelated output.
-          grep -v -- '^-----' "${CLIENT_DIR}/tls.key" | while IFS= read -r line; do
-            echo "::add-mask::${line}"
-          done
-          # One heredoc per variable. printf normalises the trailing newline so
-          # the delimiter always lands on a line of its own.
-          for pair in CACERT:ca.crt CERT:tls.crt KEY:tls.key; do
-            {
-              echo "BUILDER_NODE_0_AUTH_TLS_${pair%%:*}<<EOF_BUILDKIT_TLS"
-              printf '%s\n' "$(cat "${CLIENT_DIR}/${pair#*:}")"
-              echo "EOF_BUILDKIT_TLS"
-            } >> "${GITHUB_ENV}"
-          done
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver: remote
           endpoint: tcp://buildkitd.buildkit.svc:1234
+          driver-opts: |
+            cacert=/etc/buildkit-client/ca.crt
+            cert=/etc/buildkit-client/tls.crt
+            key=/etc/buildkit-client/tls.key
 
       - name: Log in to GHCR
         if: inputs.push
