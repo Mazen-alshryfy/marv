@@ -30,6 +30,15 @@ func (c *Config) Clone() *Config {
 			if p.Keys != nil {
 				pc.Keys = append([]string(nil), p.Keys...)
 			}
+			if p.Dialects != nil {
+				pc.Dialects = append([]string(nil), p.Dialects...)
+			}
+			if p.DialectBaseURLs != nil {
+				pc.DialectBaseURLs = make(map[string]string, len(p.DialectBaseURLs))
+				for dk, dv := range p.DialectBaseURLs {
+					pc.DialectBaseURLs[dk] = dv
+				}
+			}
 			if p.Passthrough != nil {
 				pc.Passthrough = append([]string(nil), p.Passthrough...)
 			}

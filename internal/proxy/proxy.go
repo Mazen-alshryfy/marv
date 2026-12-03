@@ -385,8 +385,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			return
 		}
 
-		// Phase 1 supports lossless same-dialect passthrough; cross-dialect arrives in Phase 3.
-		if cand.ProviderCfg.Dialect != clientDialect {
+		// Lossless passthrough whenever the provider natively serves the client's dialect
+		// (its primary dialect or any other listed in `dialects`); translation is not yet enabled.
+		if !cand.ProviderCfg.Speaks(clientDialect) {
 			lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) not yet enabled for %s", clientDialect, cand.ProviderCfg.Dialect, cand.CanonicalID)
 			continue
 		}
@@ -441,7 +442,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			rec.Attempts = attempts
 
 			attemptCtx, attemptCancel := s.attemptContext(r.Context(), ins.Stream)
-			upstreamURL := cand.ProviderCfg.BaseURL + endpointPath
+			upstreamURL := cand.ProviderCfg.BaseURLFor(clientDialect) + endpointPath
 			upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
 			if err != nil {
 				attemptCancel()
@@ -467,7 +468,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// Inject upstream key (or strip completely for keyless providers).
 			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
 			if upKey != "" {
-				if cand.ProviderCfg.Dialect == "anthropic" {
+				// Authenticate in the style of the dialect being spoken on this request, which
+				// for a multi-dialect provider is not necessarily its primary dialect.
+				if clientDialect == "anthropic" {
 					upReq.Header.Set("x-api-key", upKey)
 				} else {
 					upReq.Header.Set("Authorization", "Bearer "+upKey)

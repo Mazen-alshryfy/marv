@@ -125,8 +125,17 @@ type CircuitBreakerPolicy struct {
 }
 
 type ProviderConfig struct {
-	Type                string                       `yaml:"type"`
-	Dialect             string                       `yaml:"dialect"` // "openai" | "anthropic"
+	Type string `yaml:"type"`
+	// Dialect is the provider's primary wire dialect ("openai" | "anthropic"): the one used
+	// for discovery, health checks and classifier calls.
+	Dialect string `yaml:"dialect"`
+	// Dialects lists every dialect the provider serves natively, primary first. A request
+	// arriving in any listed dialect is passed through losslessly with no translation.
+	// Defaults to just the primary dialect.
+	Dialects []string `yaml:"dialects"`
+	// DialectBaseURLs optionally overrides base_url for a natively served dialect, for
+	// providers that expose their second dialect under a different URL prefix.
+	DialectBaseURLs     map[string]string            `yaml:"dialect_base_urls"`
 	Local               bool                         `yaml:"local"`
 	BaseURL             string                       `yaml:"base_url"`
 	Keys                []string                     `yaml:"keys"`
@@ -437,4 +446,28 @@ func (c *Config) ReferencedRealModels() []ModelRef {
 	}
 
 	return out
+}
+
+// Speaks reports whether the provider natively serves the given wire dialect.
+func (p *ProviderConfig) Speaks(dialect string) bool {
+	if p == nil {
+		return false
+	}
+	for _, d := range p.Dialects {
+		if d == dialect {
+			return true
+		}
+	}
+	return p.Dialect == dialect
+}
+
+// BaseURLFor returns the base URL to use when speaking the given dialect to the provider.
+func (p *ProviderConfig) BaseURLFor(dialect string) string {
+	if p == nil {
+		return ""
+	}
+	if u, ok := p.DialectBaseURLs[dialect]; ok && u != "" {
+		return u
+	}
+	return p.BaseURL
 }

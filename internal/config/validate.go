@@ -58,6 +58,27 @@ func Validate(cfg *Config) error {
 		if p.Dialect != "openai" && p.Dialect != "anthropic" {
 			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai' or 'anthropic')", id, p.Dialect))
 		}
+		seenDialects := make(map[string]bool, len(p.Dialects))
+		for _, d := range p.Dialects {
+			if d != "openai" && d != "anthropic" {
+				errs = append(errs, fmt.Errorf("provider %q: unsupported entry %q in dialects (expected 'openai' or 'anthropic')", id, d))
+			}
+			if seenDialects[d] {
+				errs = append(errs, fmt.Errorf("provider %q: duplicate entry %q in dialects", id, d))
+			}
+			seenDialects[d] = true
+		}
+		if len(p.Dialects) > 0 && p.Dialects[0] != p.Dialect {
+			errs = append(errs, fmt.Errorf("provider %q: dialect %q must be the first entry of dialects %v (the primary dialect is used for discovery and classification)", id, p.Dialect, p.Dialects))
+		}
+		for d, u := range p.DialectBaseURLs {
+			if !seenDialects[d] {
+				errs = append(errs, fmt.Errorf("provider %q: dialect_base_urls has an entry for %q, which is not listed in dialects", id, d))
+			}
+			if parsed, err := url.Parse(u); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				errs = append(errs, fmt.Errorf("provider %q: invalid dialect_base_urls[%q] %q (expected http:// or https:// URL)", id, d, u))
+			}
+		}
 		if strings.TrimSpace(p.BaseURL) == "" {
 			errs = append(errs, fmt.Errorf("provider %q: base_url is required", id))
 		} else if parsed, err := url.Parse(p.BaseURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {

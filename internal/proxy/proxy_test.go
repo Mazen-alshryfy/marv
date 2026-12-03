@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1319,5 +1320,137 @@ func TestTTFTDeadlineStopReportsWhetherItFired(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("cancel must not run when the deadline is stopped in time")
+	}
+}
+
+func TestNativeMultiDialectProviderPassesThroughWithoutTranslation(t *testing.T) {
+	type seen struct {
+		path, xAPIKey, authz, version, body string
+	}
+	var mu sync.Mutex
+	var got []seen
+	record := func(prefix string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				w.Write([]byte(`{"data":[{"id":"m"}]}`))
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			got = append(got, seen{prefix + r.URL.Path, r.Header.Get("x-api-key"), r.Header.Get("Authorization"), r.Header.Get("anthropic-version"), string(b)})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"model":"m","ok":true}`))
+		}
+	}
+	main := httptest.NewServer(record("main"))
+	defer main.Close()
+	alt := httptest.NewServer(record("alt"))
+	defer alt.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  both:
+    type: llamacpp
+    dialects: [openai, anthropic]
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+  split:
+    type: openai
+    dialects: [openai, anthropic]
+    dialect_base_urls:
+      anthropic: ` + alt.URL + `
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+  single:
+    type: openai
+    base_url: ` + main.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	defer srv.Close()
+
+	post := func(path, body string) int {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	last := func() seen {
+		mu.Lock()
+		defer mu.Unlock()
+		return got[len(got)-1]
+	}
+
+	// Anthropic request to an openai-primary provider that also serves anthropic natively:
+	// forwarded to /v1/messages byte-for-byte (vendor fields intact) with anthropic-style auth.
+	anthropicBody := `{"model":"both/m","max_tokens":8,"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hi"}]}`
+	if code := post("/v1/messages", anthropicBody); code != http.StatusOK {
+		t.Fatalf("expected 200 for native anthropic passthrough, got %d", code)
+	}
+	s := last()
+	if s.path != "main/v1/messages" || s.xAPIKey != "k" || s.authz != "" || s.version == "" {
+		t.Fatalf("expected anthropic wire format to main upstream, got %+v", s)
+	}
+	if want := strings.Replace(anthropicBody, `"both/m"`, `"m"`, 1); s.body != want {
+		t.Fatalf("body was not passed through losslessly:\n got %s\nwant %s", s.body, want)
+	}
+
+	// The same provider still serves its primary dialect with bearer auth.
+	if code := post("/v1/chat/completions", `{"model":"both/m","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200 for openai passthrough, got %d", code)
+	}
+	if s = last(); s.path != "main/v1/chat/completions" || s.authz != "Bearer k" || s.xAPIKey != "" {
+		t.Fatalf("expected openai wire format, got %+v", s)
+	}
+
+	// A per-dialect base URL sends only that dialect to the alternate URL.
+	if code := post("/v1/messages", `{"model":"split/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200 via dialect_base_urls, got %d", code)
+	}
+	if s = last(); s.path != "alt/v1/messages" || s.xAPIKey != "k" {
+		t.Fatalf("expected anthropic dialect to use the alternate base URL, got %+v", s)
+	}
+	if code := post("/v1/chat/completions", `{"model":"split/m","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
+	}
+	if s = last(); s.path != "main/v1/chat/completions" {
+		t.Fatalf("expected openai dialect to keep base_url, got %+v", s)
+	}
+
+	// A provider that does not list the dialect is still refused, and nothing is sent upstream.
+	mu.Lock()
+	before := len(got)
+	mu.Unlock()
+	if code := post("/v1/messages", `{"model":"single/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`); code < 400 {
+		t.Fatalf("expected an error for a dialect the provider does not speak, got %d", code)
+	}
+	mu.Lock()
+	after := len(got)
+	mu.Unlock()
+	if after != before {
+		t.Fatalf("request in an unsupported dialect must not reach the upstream")
 	}
 }

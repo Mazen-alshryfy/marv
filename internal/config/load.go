@@ -170,11 +170,17 @@ func applyDefaults(cfg *Config) {
 			continue
 		}
 		if p.Dialect == "" {
-			if p.Type == "anthropic" {
+			switch {
+			case len(p.Dialects) > 0:
+				p.Dialect = p.Dialects[0]
+			case p.Type == "anthropic":
 				p.Dialect = "anthropic"
-			} else {
+			default:
 				p.Dialect = "openai"
 			}
+		}
+		if len(p.Dialects) == 0 {
+			p.Dialects = []string{p.Dialect}
 		}
 		if p.BaseURL == "" {
 			switch p.Type {

@@ -85,6 +85,7 @@ providers:
   "llamacpp[yoshi]":
     type: llamacpp
     dialect: openai
+    dialects: [openai, anthropic] # also serves /v1/messages natively: no translation needed
     local: true
     base_url: http://yoshi.lab.home.arpa:8095
     discover: true

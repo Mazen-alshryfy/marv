@@ -640,8 +640,8 @@ func (r *Router) resolveTarget(
 	if err != nil {
 		return nil, err
 	}
-	if req.Dialect != "" && rt.ProviderCfg != nil && rt.ProviderCfg.Dialect != req.Dialect {
-		return nil, fmt.Errorf("%w: model %q uses dialect %q, endpoint expects %q", ErrDialectMismatch, rt.CanonicalID, rt.ProviderCfg.Dialect, req.Dialect)
+	if req.Dialect != "" && rt.ProviderCfg != nil && !rt.ProviderCfg.Speaks(req.Dialect) {
+		return nil, fmt.Errorf("%w: model %q speaks %v, endpoint expects %q", ErrDialectMismatch, rt.CanonicalID, rt.ProviderCfg.Dialects, req.Dialect)
 	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
 	if !isCatchAll {
@@ -1036,7 +1036,7 @@ func (r *Router) resolveRouteSpec(
 		if err != nil {
 			return
 		}
-		if dialect != "" && rt.ProviderCfg != nil && rt.ProviderCfg.Dialect != dialect {
+		if dialect != "" && rt.ProviderCfg != nil && !rt.ProviderCfg.Speaks(dialect) {
 			return
 		}
 		capOK := skipCaps || r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities) == nil
@@ -1138,7 +1138,7 @@ func (r *Router) resolveRouteSpec(
 					d, _ := r.breaker.IsDrained(rt.CanonicalID, rt.ProviderID)
 					return d
 				}()
-				if !drained && (dialect == "" || (rt.ProviderCfg != nil && rt.ProviderCfg.Dialect == dialect)) {
+				if !drained && (dialect == "" || rt.ProviderCfg.Speaks(dialect)) {
 					out = append(out, PlanStep{Target: &rt})
 				}
 			}
@@ -1283,7 +1283,7 @@ func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, dialect s
 		return false
 	}
 	p, ok := s.Cfg.Providers[ref.Provider]
-	return ok && p.Dialect == dialect
+	return ok && p.Speaks(dialect)
 }
 
 func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {

@@ -401,3 +401,47 @@ func TestTTFTPer1kTokensDefaultAndOverride(t *testing.T) {
 		t.Fatalf("expected ttft_per_1k_tokens 2s, got %s", got)
 	}
 }
+
+func TestProviderNativeDialects(t *testing.T) {
+	load := func(providerYAML string) (*Config, error) {
+		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    base_url: http://127.0.0.1:1\n"+providerYAML), LoadOptions{})
+	}
+
+	// Default: a provider speaks only its primary dialect.
+	cfg, err := load("    type: openai\n")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	p := cfg.Providers["p"]
+	if !p.Speaks("openai") || p.Speaks("anthropic") || !reflect.DeepEqual(p.Dialects, []string{"openai"}) {
+		t.Fatalf("expected openai-only default, got dialect=%q dialects=%v", p.Dialect, p.Dialects)
+	}
+
+	// dialects alone sets the primary to its first entry; per-dialect base URL override applies.
+	cfg, err = load("    type: llamacpp\n    dialects: [openai, anthropic]\n    dialect_base_urls:\n      anthropic: http://127.0.0.1:2/anthropic\n")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	p = cfg.Providers["p"]
+	if p.Dialect != "openai" || !p.Speaks("openai") || !p.Speaks("anthropic") {
+		t.Fatalf("expected primary openai speaking both, got dialect=%q dialects=%v", p.Dialect, p.Dialects)
+	}
+	if got := p.BaseURLFor("anthropic"); got != "http://127.0.0.1:2/anthropic" {
+		t.Fatalf("expected anthropic base URL override, got %q", got)
+	}
+	if got := p.BaseURLFor("openai"); got != "http://127.0.0.1:1" {
+		t.Fatalf("expected openai to use base_url, got %q", got)
+	}
+
+	for name, y := range map[string]string{
+		"unknown dialect":          "    dialects: [openai, gemini]\n",
+		"duplicate dialect":        "    dialects: [openai, openai]\n",
+		"primary not first":        "    dialect: anthropic\n    dialects: [openai, anthropic]\n",
+		"base url for unlisted":    "    dialects: [openai]\n    dialect_base_urls:\n      anthropic: http://127.0.0.1:2\n",
+		"invalid dialect base url": "    dialects: [openai, anthropic]\n    dialect_base_urls:\n      anthropic: not-a-url\n",
+	} {
+		if _, err := load(y); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}
