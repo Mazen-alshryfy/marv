@@ -566,8 +566,13 @@ function reRenderPaused() {
   return "";
 }
 
+function formatMarvVersion(v) {
+  if (!v) return "marv (devel)";
+  return "marv " + (/^\d/.test(v) ? "v" + v : v);
+}
+
 function statusText() {
-  const base = "v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
+  const base = formatMarvVersion(STATE.overview.marv_version) + " · config v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
   const paused = reRenderPaused();
   return paused ? base + " · re-render paused (" + paused + ")" : base;
 }

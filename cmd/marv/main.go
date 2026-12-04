@@ -23,6 +23,9 @@ import (
 	"github.com/mwpastore/marv/internal/telemetry"
 )
 
+// version may be set at build time via -ldflags "-X main.version=...".
+var version = ""
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -94,6 +97,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("initialize admin dashboard: %w", err)
 		}
+		dash.SetBuildVersion(version)
 		srv.SetDashboard(dash)
 		logger.Info("admin dashboard enabled", "base_url", cfg.Dashboard.BaseURL, "session_ttl", cfg.Dashboard.SessionTTL.Duration.String())
 	}

@@ -151,8 +151,13 @@ func (d *Dashboard) buildState() *StateView {
 	sort.Slice(health.Breakers, func(i, j int) bool { return health.Breakers[i].Scope < health.Breakers[j].Scope })
 	sort.Slice(health.Drains, func(i, j int) bool { return health.Drains[i].Target < health.Drains[j].Target })
 
+	marvVer := d.buildVersion
+	if marvVer == "" {
+		marvVer = "(devel)"
+	}
 	ov := Overview{
 		Version:          version,
+		MarvVersion:      marvVer,
 		ActiveSessions:   activeSessions,
 		ProvidersTotal:   len(providers),
 		ProvidersHealthy: countProvidersHealthy(providers),

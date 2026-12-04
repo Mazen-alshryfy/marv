@@ -86,11 +86,19 @@ func TestDashboardStateJSONContract(t *testing.T) {
 	}
 
 	// 1. Minimal healthy cluster: zero JSON null values anywhere.
-	healthyRaw, err := json.Marshal(dash.buildState())
+	healthyState := dash.buildState()
+	if healthyState.Overview.MarvVersion == "" {
+		t.Fatalf("expected non-empty default overview.marv_version")
+	}
+	healthyRaw, err := json.Marshal(healthyState)
 	if err != nil {
 		t.Fatalf("marshal healthy state: %v", err)
 	}
 	assertNoJSONNulls(t, healthyRaw)
+	dash.SetBuildVersion("v0.2.0")
+	if got := dash.buildState().Overview.MarvVersion; got != "v0.2.0" {
+		t.Fatalf("after SetBuildVersion: got %q, want v0.2.0", got)
+	}
 
 	// 2. Closed breaker, indefinite drain, permanent override: zero timestamps omitted.
 	tok, ok, _, _ := rt.Breaker().AcquireTokenWithRetryAfter("local/m1", "local", cfg.Providers["local"])
@@ -431,6 +439,20 @@ assert.equal(expandRow.style.display, "", "expanding must reveal detail row");
 elements["tab-models"].dispatch("click", clickEvent);
 assert.equal(toggleEl.textContent, "▸ expand", "collapsing must flip chevron back to ▸");
 assert.equal(expandRow.style.display, "none", "collapsing must hide detail row");
+
+// Status banner separates marv build version from config version and keeps paused suffix.
+STATE = Object.assign({}, degraded, { overview: Object.assign({}, degraded.overview, { marv_version: "v0.2.0", version: 42 }) });
+expanded.clear();
+activeTab = "overview";
+const bannerRelease = statusText();
+assert.ok(bannerRelease.startsWith("marv v0.2.0 · config v42 · updated "), "unexpected release banner: " + bannerRelease);
+expanded.add("virtual/fast");
+activeTab = "models";
+const bannerPaused = statusText();
+assert.ok(bannerPaused.includes("re-render paused (row expanded)"), "paused banner missing suffix: " + bannerPaused);
+expanded.clear();
+STATE = Object.assign({}, degraded, { overview: Object.assign({}, degraded.overview, { marv_version: "(devel)", version: 7 }) });
+assert.ok(statusText().startsWith("marv (devel) · config v7 · updated "), "unexpected devel banner: " + statusText());
 `
 
 	cmd := exec.Command(nodeBin, "-")

@@ -28,6 +28,7 @@ type StateView struct {
 
 type Overview struct {
 	Version          uint64 `json:"version"`
+	MarvVersion      string `json:"marv_version"`
 	ActiveSessions   int    `json:"active_sessions"`
 	ProvidersTotal   int    `json:"providers_total"`
 	ProvidersHealthy int    `json:"providers_healthy"`

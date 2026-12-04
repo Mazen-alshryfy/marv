@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -22,17 +23,34 @@ import (
 // Dashboard is the read-only SSO admin dashboard. It is mounted on the
 // isolated admin listener under /dashboard/ and exposes no mutation surface.
 type Dashboard struct {
-	cfgMu     sync.RWMutex
-	cfg       config.DashboardConfig
-	clock     func() time.Time
-	cookies   *cookieSealer
-	revoked   *revokedSessions
-	github    *githubClient
-	catalog   *catalog.Catalog
-	router    *router.Router
-	telemetry *telemetry.Collector
-	control   *control.Manager
-	logger    *slog.Logger
+	cfgMu        sync.RWMutex
+	cfg          config.DashboardConfig
+	buildVersion string
+	clock        func() time.Time
+	cookies      *cookieSealer
+	revoked      *revokedSessions
+	github       *githubClient
+	catalog      *catalog.Catalog
+	router       *router.Router
+	telemetry    *telemetry.Collector
+	control      *control.Manager
+	logger       *slog.Logger
+}
+
+func defaultBuildVersion() string {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if v := strings.TrimSpace(bi.Main.Version); v != "" {
+			return v
+		}
+	}
+	return "(devel)"
+}
+
+// SetBuildVersion overrides the reported marv binary version (e.g. from -ldflags).
+func (d *Dashboard) SetBuildVersion(v string) {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		d.buildVersion = trimmed
+	}
 }
 
 // New constructs the dashboard for an enabled dashboard config. control may be
@@ -46,15 +64,16 @@ func New(cfg config.DashboardConfig, cat *catalog.Catalog, rt *router.Router, te
 		logger = slog.Default()
 	}
 	d := &Dashboard{
-		cfg:       cfg,
-		clock:     time.Now,
-		cookies:   cookies,
-		github:    newGitHubClient(cfg.GitHub.ClientID, cfg.GitHub.ClientSecret, &http.Client{Timeout: 15 * time.Second}),
-		catalog:   cat,
-		router:    rt,
-		telemetry: tel,
-		control:   mgr,
-		logger:    logger,
+		cfg:          cfg,
+		buildVersion: defaultBuildVersion(),
+		clock:        time.Now,
+		cookies:      cookies,
+		github:       newGitHubClient(cfg.GitHub.ClientID, cfg.GitHub.ClientSecret, &http.Client{Timeout: 15 * time.Second}),
+		catalog:      cat,
+		router:       rt,
+		telemetry:    tel,
+		control:      mgr,
+		logger:       logger,
 	}
 	d.revoked = newRevokedSessions(d.now)
 	return d, nil
