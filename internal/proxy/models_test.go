@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -656,13 +657,15 @@ func TestListAndGetLocalOnlyVariants(t *testing.T) {
 			// Include:
 			// - "m" and "m-2" to exercise ':' vs '-' sort order during pagination
 			// - "m:fast" (a local serving-tier variant)
-			// - "dup" and literal "dup:local-only" to verify no duplicate or double-suffix
+			// - "dup" and literal "dup:local-only" (must suppress literal, emit synthesized from base)
+			// - "orphan:local-only" (literal without base — must be suppressed)
 			w.Write([]byte(`{"data":[
 				{"id":"m"},
 				{"id":"m-2"},
 				{"id":"m:fast"},
 				{"id":"dup"},
-				{"id":"dup:local-only"}
+				{"id":"dup:local-only"},
+				{"id":"orphan:local-only"}
 			]}`))
 			return
 		}
@@ -681,7 +684,11 @@ func TestListAndGetLocalOnlyVariants(t *testing.T) {
 
 	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
-			w.Write([]byte(`{"data":[{"id":"gpt"},{"id":"clf"}]}`))
+			// Include a literal "gpt:local-only" on a cloud provider alongside "gpt":
+			// ParseRequestedModel strips ":local-only" unconditionally and rejects
+			// cloud/gpt with ErrLocalOnlyViolation, so the literal entry is
+			// unreachable and must be suppressed from /v1/models.
+			w.Write([]byte(`{"data":[{"id":"gpt"},{"id":"gpt:local-only"},{"id":"clf"}]}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -708,6 +715,12 @@ providers:
           thinking_levels: ["low", "high"]
           context_window: 65536
           max_output_tokens: 8192
+      dup:
+        capabilities:
+          context_window: 16384
+      "dup:local-only":
+        capabilities:
+          context_window: 99999
   loc-hidden:
     type: openai-compatible
     dialect: openai
@@ -722,6 +735,7 @@ providers:
     keys: ["cloud-secret"]
     passthrough:
       - "gpt"
+      - "gpt:local-only"
 virtual_keys:
   open:
     name: Open
@@ -821,27 +835,6 @@ virtual_providers:
 	}
 
 	full := listModels(t, dataSrv.URL, "vk-open", "")
-	assertPage(t, "mixed catalog", full, wantOpen, false)
-
-	// Walk with limit=2 to confirm binary-search pagination is exact across '-' vs ':' order.
-	var walked []string
-	q := "limit=2"
-	for i := 0; ; i++ {
-		if i > len(wantOpen) {
-			t.Fatalf("pagination did not terminate")
-		}
-		p := listModels(t, dataSrv.URL, "vk-open", q)
-		walked = append(walked, p.ids(t)...)
-		if !*p.HasMore {
-			break
-		}
-		q = "limit=2&after_id=" + url.QueryEscape(*p.LastID)
-	}
-	if !reflect.DeepEqual(walked, wantOpen) {
-		t.Fatalf("paginated walk = %v, want %v", walked, wantOpen)
-	}
-
-	// Decode all entries for field-level checks.
 	byID := make(map[string]map[string]any, len(full.Data))
 	for _, raw := range full.Data {
 		var m map[string]any
@@ -855,130 +848,216 @@ virtual_providers:
 		byID[id] = m
 	}
 
-	// Unexposed local model (discover: false, route-only) hides BOTH base and :local-only.
-	for _, hidden := range []string{"loc-hidden/secret", "loc-hidden/secret:local-only"} {
-		if _, ok := byID[hidden]; ok {
-			t.Errorf("unexposed model %q must not appear in GET /v1/models", hidden)
+	t.Run("mixed_catalog_and_pagination", func(t *testing.T) {
+		assertPage(t, "mixed catalog", full, wantOpen, false)
+
+		// Walk with limit=2 to confirm binary-search pagination is exact across '-' vs ':' order.
+		var walked []string
+		q := "limit=2"
+		for i := 0; ; i++ {
+			if i > len(wantOpen) {
+				t.Fatalf("pagination did not terminate")
+			}
+			p := listModels(t, dataSrv.URL, "vk-open", q)
+			walked = append(walked, p.ids(t)...)
+			if !*p.HasMore {
+				break
+			}
+			q = "limit=2&after_id=" + url.QueryEscape(*p.LastID)
 		}
-		if code, _ := getJSON(t, dataSrv.URL+"/v1/models/"+hidden, bearer("vk-open")); code != http.StatusNotFound {
-			t.Errorf("GET /v1/models/%s: status %d, want 404", hidden, code)
+		if !reflect.DeepEqual(walked, wantOpen) {
+			t.Fatalf("paginated walk = %v, want %v", walked, wantOpen)
 		}
-	}
+	})
 
-	// Pure upstream-only and non-local-capable virtual models never expose :local-only.
-	for _, forbidden := range []string{
-		"cloud/gpt:local-only",
-		"virtual/cloud-only:local-only",
-		"virtual/complex-cloud-clf:local-only",
-		"loc/dup:local-only:local-only",
-	} {
-		if _, ok := byID[forbidden]; ok {
-			t.Errorf("%q must not appear in GET /v1/models", forbidden)
+	t.Run("unexposed_and_non_local_hidden", func(t *testing.T) {
+		// Unexposed local model (discover: false, route-only) hides BOTH base and :local-only.
+		for _, hidden := range []string{"loc-hidden/secret", "loc-hidden/secret:local-only"} {
+			if _, ok := byID[hidden]; ok {
+				t.Errorf("unexposed model %q must not appear in GET /v1/models", hidden)
+			}
+			if code, _ := getJSON(t, dataSrv.URL+"/v1/models/"+hidden, bearer("vk-open")); code != http.StatusNotFound {
+				t.Errorf("GET /v1/models/%s: status %d, want 404", hidden, code)
+			}
 		}
-		if code, _ := getJSON(t, dataSrv.URL+"/v1/models/"+forbidden, bearer("vk-open")); code != http.StatusNotFound {
-			t.Errorf("GET /v1/models/%s: status %d, want 404", forbidden, code)
+
+		// Pure upstream-only and non-local-capable virtual models never expose :local-only.
+		for _, forbidden := range []string{
+			"virtual/cloud-only:local-only",
+			"virtual/complex-cloud-clf:local-only",
+			"loc/dup:local-only:local-only",
+		} {
+			if _, ok := byID[forbidden]; ok {
+				t.Errorf("%q must not appear in GET /v1/models", forbidden)
+			}
+			if code, _ := getJSON(t, dataSrv.URL+"/v1/models/"+forbidden, bearer("vk-open")); code != http.StatusNotFound {
+				t.Errorf("GET /v1/models/%s: status %d, want 404", forbidden, code)
+			}
 		}
-	}
+	})
 
-	// Local real model :local-only mirrors capabilities, limits, and annotations.
-	localLO := byID["loc/m:local-only"]
-	if localLO["marv_local"] != true || localLO["marv_virtual"] != false || localLO["marv_variant_of"] != "loc/m" {
-		t.Errorf("loc/m:local-only annotations = %v", localLO)
-	}
-	if !reflect.DeepEqual(localLO["marv_capabilities"], byID["loc/m"]["marv_capabilities"]) {
-		t.Errorf("loc/m:local-only marv_capabilities = %v, want %v", localLO["marv_capabilities"], byID["loc/m"]["marv_capabilities"])
-	}
-	if localLO["max_input_tokens"] != float64(65536) || localLO["max_tokens"] != float64(8192) {
-		t.Errorf("loc/m:local-only limits = %v/%v, want 65536/8192", localLO["max_input_tokens"], localLO["max_tokens"])
-	}
-
-	// Local serving-tier variant links its :local-only sibling back to the variant.
-	if got := byID["loc/m:fast:local-only"]["marv_variant_of"]; got != "loc/m:fast" {
-		t.Errorf("loc/m:fast:local-only marv_variant_of = %v, want %q", got, "loc/m:fast")
-	}
-
-	// Local-capable virtual model flips marv_local to true while keeping marv_virtual true and mirroring capabilities (nil).
-	hybridLO := byID["virtual/hybrid-simple:local-only"]
-	if byID["virtual/hybrid-simple"]["marv_local"] != false {
-		t.Errorf("virtual/hybrid-simple base marv_local = %v, want false", byID["virtual/hybrid-simple"]["marv_local"])
-	}
-	if hybridLO["marv_local"] != true || hybridLO["marv_virtual"] != true || hybridLO["marv_variant_of"] != "virtual/hybrid-simple" {
-		t.Errorf("virtual/hybrid-simple:local-only annotations = %v", hybridLO)
-	}
-	if _, hasCaps := hybridLO["marv_capabilities"]; hasCaps {
-		t.Errorf("virtual/hybrid-simple:local-only should omit nil marv_capabilities, got %v", hybridLO["marv_capabilities"])
-	}
-
-	// Unhealthy local model keeps its status/reason on both base and :local-only, and healthy_only drops both.
-	missingLO := byID["loc/missing-local:local-only"]
-	if missingLO["marv_status"] != "unhealthy" || missingLO["marv_status_reason"] != byID["loc/missing-local"]["marv_status_reason"] {
-		t.Errorf("loc/missing-local:local-only status = %v/%v, want unhealthy/%v",
-			missingLO["marv_status"], missingLO["marv_status_reason"], byID["loc/missing-local"]["marv_status_reason"])
-	}
-	healthyIDs := listModels(t, dataSrv.URL, "vk-open", "healthy_only=true").ids(t)
-	for _, id := range healthyIDs {
-		if id == "loc/missing-local" || id == "loc/missing-local:local-only" {
-			t.Errorf("healthy_only=true leaked unhealthy model %q", id)
+	t.Run("literal_local_only_suppressed", func(t *testing.T) {
+		// Cloud provider literal "gpt:local-only" next to "gpt" must be suppressed:
+		// router strips :local-only and rejects cloud/gpt with ErrLocalOnlyViolation.
+		if _, ok := byID["cloud/gpt:local-only"]; ok {
+			t.Errorf("cloud literal cloud/gpt:local-only must be suppressed from GET /v1/models")
 		}
-	}
-
-	// Exact base-model allowed_models (no wildcard) sees both base and :local-only (matching router.Route).
-	assertPage(t, "exact allowed_models", listModels(t, dataSrv.URL, "vk-exact", ""),
-		[]string{"virtual/hybrid-simple", "virtual/hybrid-simple:local-only"}, false)
-	if code, _ := getJSON(t, dataSrv.URL+"/v1/models/virtual/hybrid-simple:local-only", bearer("vk-exact")); code != http.StatusOK {
-		t.Errorf("vk-exact GET virtual/hybrid-simple:local-only: status %d, want 200", code)
-	}
-	if code, _ := getJSON(t, dataSrv.URL+"/v1/models/loc/m:local-only", bearer("vk-exact")); code != http.StatusNotFound {
-		t.Errorf("vk-exact GET loc/m:local-only: status %d, want 404", code)
-	}
-
-	// Every listed :local-only model resolves identically via GET /v1/models/{id} (raw and percent-encoded)
-	// and is accepted by router.Route with LocalOnly=true (for healthy entries).
-	for _, id := range wantOpen {
-		if !strings.HasSuffix(id, ":local-only") {
-			continue
+		if code, _ := getJSON(t, dataSrv.URL+"/v1/models/cloud/gpt:local-only", bearer("vk-open")); code != http.StatusNotFound {
+			t.Errorf("GET /v1/models/cloud/gpt:local-only: status %d, want 404", code)
 		}
-		for _, p := range []string{"/v1/models/" + id, "/v1/models/" + url.PathEscape(id)} {
-			code, body := getJSON(t, dataSrv.URL+p, bearer("vk-open"))
-			if code != http.StatusOK {
-				t.Errorf("GET %s: status %d body %s, want 200", p, code, body)
+		if _, err := rt.Route(context.Background(), router.Request{
+			VirtualKeySecret: "vk-open",
+			RequestedModel:   "cloud/gpt:local-only",
+		}); !errors.Is(err, router.ErrLocalOnlyViolation) {
+			t.Errorf("router.Route(cloud/gpt:local-only) err = %v, want ErrLocalOnlyViolation", err)
+		}
+
+		// Local provider literal "dup:local-only" (99999 ctx) alongside base "dup" (16384 ctx):
+		// the literal entry is suppressed and the synthesized variant mirrors base "dup" (16384).
+		dupLO := byID["loc/dup:local-only"]
+		if dupLO["marv_variant_of"] != "loc/dup" || dupLO["marv_local"] != true {
+			t.Errorf("loc/dup:local-only annotations = %v, want marv_variant_of=loc/dup marv_local=true", dupLO)
+		}
+		if dupLO["max_input_tokens"] != float64(16384) {
+			t.Errorf("loc/dup:local-only max_input_tokens = %v, want 16384 (from base, not literal 99999)", dupLO["max_input_tokens"])
+		}
+
+		// Local orphan literal "orphan:local-only" (no base "orphan") must be suppressed.
+		if _, ok := byID["loc/orphan:local-only"]; ok {
+			t.Errorf("orphan literal loc/orphan:local-only must be suppressed from GET /v1/models")
+		}
+		if code, _ := getJSON(t, dataSrv.URL+"/v1/models/loc/orphan:local-only", bearer("vk-open")); code != http.StatusNotFound {
+			t.Errorf("GET /v1/models/loc/orphan:local-only: status %d, want 404", code)
+		}
+	})
+
+	t.Run("annotations_and_capabilities", func(t *testing.T) {
+		// Local real model :local-only mirrors capabilities, limits, and annotations.
+		localLO := byID["loc/m:local-only"]
+		if localLO["marv_local"] != true || localLO["marv_virtual"] != false || localLO["marv_variant_of"] != "loc/m" {
+			t.Errorf("loc/m:local-only annotations = %v", localLO)
+		}
+		if !reflect.DeepEqual(localLO["marv_capabilities"], byID["loc/m"]["marv_capabilities"]) {
+			t.Errorf("loc/m:local-only marv_capabilities = %v, want %v", localLO["marv_capabilities"], byID["loc/m"]["marv_capabilities"])
+		}
+		if localLO["max_input_tokens"] != float64(65536) || localLO["max_tokens"] != float64(8192) {
+			t.Errorf("loc/m:local-only limits = %v/%v, want 65536/8192", localLO["max_input_tokens"], localLO["max_tokens"])
+		}
+
+		// Local serving-tier variant links its :local-only sibling back to the variant.
+		if got := byID["loc/m:fast:local-only"]["marv_variant_of"]; got != "loc/m:fast" {
+			t.Errorf("loc/m:fast:local-only marv_variant_of = %v, want %q", got, "loc/m:fast")
+		}
+
+		// Local-capable virtual model flips marv_local to true while keeping marv_virtual true and mirroring capabilities (nil).
+		hybridLO := byID["virtual/hybrid-simple:local-only"]
+		if byID["virtual/hybrid-simple"]["marv_local"] != false {
+			t.Errorf("virtual/hybrid-simple base marv_local = %v, want false", byID["virtual/hybrid-simple"]["marv_local"])
+		}
+		if hybridLO["marv_local"] != true || hybridLO["marv_virtual"] != true || hybridLO["marv_variant_of"] != "virtual/hybrid-simple" {
+			t.Errorf("virtual/hybrid-simple:local-only annotations = %v", hybridLO)
+		}
+		if _, hasCaps := hybridLO["marv_capabilities"]; hasCaps {
+			t.Errorf("virtual/hybrid-simple:local-only should omit nil marv_capabilities, got %v", hybridLO["marv_capabilities"])
+		}
+	})
+
+	t.Run("unhealthy_and_healthy_only", func(t *testing.T) {
+		missingLO := byID["loc/missing-local:local-only"]
+		if missingLO["marv_status"] != "unhealthy" || missingLO["marv_status_reason"] != byID["loc/missing-local"]["marv_status_reason"] {
+			t.Errorf("loc/missing-local:local-only status = %v/%v, want unhealthy/%v",
+				missingLO["marv_status"], missingLO["marv_status_reason"], byID["loc/missing-local"]["marv_status_reason"])
+		}
+		healthyIDs := listModels(t, dataSrv.URL, "vk-open", "healthy_only=true").ids(t)
+		for _, id := range healthyIDs {
+			if id == "loc/missing-local" || id == "loc/missing-local:local-only" {
+				t.Errorf("healthy_only=true leaked unhealthy model %q", id)
+			}
+		}
+	})
+
+	t.Run("exact_allowed_models", func(t *testing.T) {
+		assertPage(t, "exact allowed_models", listModels(t, dataSrv.URL, "vk-exact", ""),
+			[]string{"virtual/hybrid-simple", "virtual/hybrid-simple:local-only"}, false)
+		if code, _ := getJSON(t, dataSrv.URL+"/v1/models/virtual/hybrid-simple:local-only", bearer("vk-exact")); code != http.StatusOK {
+			t.Errorf("vk-exact GET virtual/hybrid-simple:local-only: status %d, want 200", code)
+		}
+		if code, _ := getJSON(t, dataSrv.URL+"/v1/models/loc/m:local-only", bearer("vk-exact")); code != http.StatusNotFound {
+			t.Errorf("vk-exact GET loc/m:local-only: status %d, want 404", code)
+		}
+	})
+
+	t.Run("get_and_router_parity", func(t *testing.T) {
+		for _, id := range wantOpen {
+			if !strings.HasSuffix(id, ":local-only") {
 				continue
 			}
-			var got map[string]any
-			if err := json.Unmarshal(body, &got); err != nil {
-				t.Fatalf("decode %s: %v", p, err)
+			for _, p := range []string{"/v1/models/" + id, "/v1/models/" + url.PathEscape(id)} {
+				code, body := getJSON(t, dataSrv.URL+p, bearer("vk-open"))
+				if code != http.StatusOK {
+					t.Errorf("GET %s: status %d body %s, want 200", p, code, body)
+					continue
+				}
+				var got map[string]any
+				if err := json.Unmarshal(body, &got); err != nil {
+					t.Fatalf("decode %s: %v", p, err)
+				}
+				if !reflect.DeepEqual(got, byID[id]) {
+					t.Errorf("GET %s mismatch:\ngot  %v\nwant %v", p, got, byID[id])
+				}
 			}
-			if !reflect.DeepEqual(got, byID[id]) {
-				t.Errorf("GET %s mismatch:\ngot  %v\nwant %v", p, got, byID[id])
+			if id == "loc/missing-local:local-only" || id == "virtual/complex-local:local-only" {
+				continue // missing-local is intentionally unhealthy; complex-local would invoke classifier HTTP
+			}
+			dec, err := rt.Route(context.Background(), router.Request{
+				VirtualKeySecret: "vk-open",
+				RequestedModel:   id,
+			})
+			if err != nil {
+				t.Errorf("router.Route(%q) failed for listed :local-only model: %v", id, err)
+			} else if !dec.LocalOnly {
+				t.Errorf("router.Route(%q) did not set LocalOnly=true", id)
 			}
 		}
-		if id == "loc/missing-local:local-only" || id == "virtual/complex-local:local-only" {
-			continue // missing-local is intentionally unhealthy; complex-local would invoke classifier HTTP
-		}
-		dec, err := rt.Route(context.Background(), router.Request{
-			VirtualKeySecret: "vk-open",
-			RequestedModel:   id,
-		})
-		if err != nil {
-			t.Errorf("router.Route(%q) failed for listed :local-only model: %v", id, err)
-		} else if !dec.LocalOnly {
-			t.Errorf("router.Route(%q) did not set LocalOnly=true", id)
-		}
-	}
+	})
 
-	// Live SwapConfig mutating a virtual model's local-capability immediately updates /v1/models.
-	mutated := cfg.Clone()
-	mutated.VirtualProviders["virtual"].Models["cloud-only"].Route.LocalFallback = "loc/m"
-	if err := rt.SwapConfig(mutated); err != nil {
-		t.Fatalf("SwapConfig(add local_fallback): %v", err)
-	}
-	if code, body := getJSON(t, dataSrv.URL+"/v1/models/virtual/cloud-only:local-only", bearer("vk-open")); code != http.StatusOK {
-		t.Fatalf("after SwapConfig adding local_fallback, GET virtual/cloud-only:local-only = %d %s, want 200", code, body)
-	}
-	if err := rt.SwapConfig(cfg); err != nil {
-		t.Fatalf("SwapConfig(restore): %v", err)
-	}
-	if code, _ := getJSON(t, dataSrv.URL+"/v1/models/virtual/cloud-only:local-only", bearer("vk-open")); code != http.StatusNotFound {
-		t.Fatalf("after SwapConfig removing local_fallback, GET virtual/cloud-only:local-only = %d, want 404", code)
-	}
+	t.Run("live_swap_config", func(t *testing.T) {
+		mutated := cfg.Clone()
+		mutated.VirtualProviders["virtual"].Models["cloud-only"].Route.LocalFallback = "loc/m"
+		if err := rt.SwapConfig(mutated); err != nil {
+			t.Fatalf("SwapConfig(add local_fallback): %v", err)
+		}
+		if code, body := getJSON(t, dataSrv.URL+"/v1/models/virtual/cloud-only:local-only", bearer("vk-open")); code != http.StatusOK {
+			t.Fatalf("after SwapConfig adding local_fallback, GET virtual/cloud-only:local-only = %d %s, want 200", code, body)
+		}
+		if err := rt.SwapConfig(cfg); err != nil {
+			t.Fatalf("SwapConfig(restore): %v", err)
+		}
+		if code, _ := getJSON(t, dataSrv.URL+"/v1/models/virtual/cloud-only:local-only", bearer("vk-open")); code != http.StatusNotFound {
+			t.Fatalf("after SwapConfig removing local_fallback, GET virtual/cloud-only:local-only = %d, want 404", code)
+		}
+	})
+
+	t.Run("nil_snapshot_fails_closed", func(t *testing.T) {
+		// An AuthResult with no pinned snapshot must fail closed for virtual
+		// :local-only variants rather than consulting live router.Snapshot(),
+		// while leaving real local models unaffected.
+		unpinned := &router.AuthResult{}
+		ids := make(map[string]bool)
+		for _, m := range srv.visibleModels(unpinned, false) {
+			ids[m.ID] = true
+		}
+		if ids["virtual/hybrid-simple:local-only"] || ids["virtual/complex-local:local-only"] {
+			t.Errorf("nil snapshot must omit virtual :local-only variants, got %v", ids)
+		}
+		if !ids["loc/m:local-only"] {
+			t.Errorf("nil snapshot must still list real local :local-only variants")
+		}
+		if _, ok := srv.visibleModel(unpinned, "virtual/hybrid-simple:local-only"); ok {
+			t.Errorf("visibleModel with nil snapshot must reject virtual :local-only variant")
+		}
+		if _, ok := srv.visibleModel(unpinned, "loc/m:local-only"); !ok {
+			t.Errorf("visibleModel with nil snapshot must still resolve real local :local-only variant")
+		}
+	})
 }

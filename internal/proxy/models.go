@@ -62,7 +62,12 @@ type modelObject struct {
 	// MarvVariantOf links a variant (an upstream serving-tier variant such as
 	// OpenRouter's ":free", or a synthesized ":local-only" entry) back to its
 	// base model's canonical ID; absent for non-variant models.
-	MarvVariantOf    string               `json:"marv_variant_of,omitempty"`
+	MarvVariantOf string `json:"marv_variant_of,omitempty"`
+	// MarvLocal is true iff requests for this model ID are guaranteed to stay
+	// on local: true providers — true for models backed by a local provider and
+	// for synthesized ":local-only" variants (including local-capable virtual
+	// models, whose base entry has MarvLocal=false because ordinary requests may
+	// leave the LAN).
 	MarvLocal        bool                 `json:"marv_local"`
 	MarvVirtual      bool                 `json:"marv_virtual"`
 	MarvCapabilities *config.Capabilities `json:"marv_capabilities,omitempty"`
@@ -116,6 +121,17 @@ func newModelObject(e *catalog.ModelEntry) modelObject {
 	}
 }
 
+func modelObjectForKey(e *catalog.ModelEntry, auth *router.AuthResult) modelObject {
+	obj := newModelObject(e)
+	// Never hand a key a link to a base model it may not itself see (or to a
+	// suppressed literal `:local-only` catalog entry): the variant annotation
+	// must not reveal IDs absent from this key's own listing.
+	if obj.MarvVariantOf != "" && (!auth.AllowsModel(obj.MarvVariantOf) || strings.HasSuffix(obj.MarvVariantOf, localOnlySuffix)) {
+		obj.MarvVariantOf = ""
+	}
+	return obj
+}
+
 func newLocalOnlyModelObject(e *catalog.ModelEntry) modelObject {
 	obj := newModelObject(e)
 	obj.ID = e.ID + localOnlySuffix
@@ -128,7 +144,8 @@ func newLocalOnlyModelObject(e *catalog.ModelEntry) modelObject {
 // isLocalOnlyEligible reports whether an exposed catalog entry can serve
 // `:local-only` requests: any local real model, or any virtual model that still
 // has a statically reachable local candidate after `:local-only` pruning.
-// Entries whose ID already ends in `:local-only` are never re-suffixed.
+// Entries whose ID already ends in `:local-only` are never re-suffixed, and a
+// nil snapshot fails closed for virtual models.
 func isLocalOnlyEligible(e *catalog.ModelEntry, snap *router.Snapshot) bool {
 	if strings.HasSuffix(e.ID, localOnlySuffix) {
 		return false
@@ -145,38 +162,25 @@ func isLocalOnlyEligible(e *catalog.ModelEntry, snap *router.Snapshot) bool {
 func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []modelObject {
 	entries := s.catalog.ListExposed()
 	snap := auth.Snapshot()
-	if snap == nil && s.router != nil {
-		snap = s.router.Snapshot()
-	}
-
-	filtered := make([]*catalog.ModelEntry, 0, len(entries))
-	emittedIDs := make(map[string]struct{}, len(entries))
+	data := make([]modelObject, 0, len(entries))
 	for _, e := range entries {
+		// `:local-only` is a reserved downstream modifier stripped
+		// unconditionally by config.ParseRequestedModel before catalog lookup,
+		// so a literal catalog entry ending in `:local-only` is unreachable via
+		// the normal request path and must not be advertised in /v1/models.
+		if strings.HasSuffix(e.ID, localOnlySuffix) {
+			continue
+		}
 		if !auth.AllowsModel(e.ID) {
 			continue
 		}
 		if healthyOnly && e.Status != catalog.StatusHealthy {
 			continue
 		}
-		filtered = append(filtered, e)
-		emittedIDs[e.ID] = struct{}{}
-	}
-
-	data := make([]modelObject, 0, len(filtered))
-	for _, e := range filtered {
-		obj := newModelObject(e)
-		// Never hand a key a link to a base model it may not itself see: the
-		// variant annotation must not reveal IDs absent from this key's own
-		// listing (GET /v1/models/{id} reveals nothing the list does not).
-		if obj.MarvVariantOf != "" && !auth.AllowsModel(obj.MarvVariantOf) {
-			obj.MarvVariantOf = ""
-		}
-		data = append(data, obj)
+		data = append(data, modelObjectForKey(e, auth))
 
 		if isLocalOnlyEligible(e, snap) {
-			if _, exists := emittedIDs[e.ID+localOnlySuffix]; !exists {
-				data = append(data, newLocalOnlyModelObject(e))
-			}
+			data = append(data, newLocalOnlyModelObject(e))
 		}
 	}
 
@@ -185,6 +189,24 @@ func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []mode
 	// such as "<id>-2".
 	sort.Slice(data, func(i, j int) bool { return data[i].ID < data[j].ID })
 	return data
+}
+
+// visibleModel resolves a single model ID for GET /v1/models/{id} without
+// rebuilding the full listing, applying the exact same exposure, allow-list,
+// literal-modifier suppression, and local-only eligibility rules as visibleModels.
+func (s *Server) visibleModel(auth *router.AuthResult, id string) (modelObject, bool) {
+	if baseID, ok := strings.CutSuffix(id, localOnlySuffix); ok {
+		e, found := s.catalog.Get(baseID)
+		if !found || !e.Exposed || !auth.AllowsModel(e.ID) || !isLocalOnlyEligible(e, auth.Snapshot()) {
+			return modelObject{}, false
+		}
+		return newLocalOnlyModelObject(e), true
+	}
+	e, found := s.catalog.Get(id)
+	if !found || !e.Exposed || !auth.AllowsModel(e.ID) {
+		return modelObject{}, false
+	}
+	return modelObjectForKey(e, auth), true
 }
 
 func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
@@ -262,12 +284,10 @@ func (s *Server) handleGetModel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
-	for _, m := range s.visibleModels(auth, false) {
-		if m.ID == id {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(m)
-			return
-		}
+	if m, ok := s.visibleModel(auth, id); ok {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(m)
+		return
 	}
 	writeJSONError(w, http.StatusNotFound, "model not found")
 }
