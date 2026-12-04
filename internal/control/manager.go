@@ -11,6 +11,7 @@ import (
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/telemetry"
 )
 
@@ -25,17 +26,9 @@ var (
 )
 
 // RouteOverride describes a live in-memory override for a simple virtual model route
-// or a complex virtual model's class/catch_all/classifier route.
-type RouteOverride struct {
-	VirtualModel  string                  `json:"virtual_model"`
-	ClassName     string                  `json:"class_name,omitempty"` // "" for simple model; class name, "catch_all", or "classifier" for complex
-	Target        string                  `json:"target,omitempty"`
-	HasFallbacks  bool                    `json:"has_fallbacks,omitempty"`
-	Fallbacks     []config.FallbackTarget `json:"fallbacks,omitempty"`
-	LocalFallback *string                 `json:"local_fallback,omitempty"`
-	UpdatedAt     time.Time               `json:"updated_at"`
-	ExpiresAt     time.Time               `json:"expires_at,omitempty"`
-}
+// or a complex virtual model's class/catch_all/classifier route. Overrides are held in
+// the router's store.OverrideStore; the alias keeps this package's existing name.
+type RouteOverride = store.RouteOverride
 
 // AuditEntry logs every runtime control-plane mutation.
 // Actor identifies the authenticated control-plane surface ("rest", "mcp", "system").
@@ -79,7 +72,7 @@ type Manager struct {
 	now       func() time.Time
 
 	version     uint64
-	overrides   map[string]RouteOverride // key: vmID + "#" + className
+	overrides   store.OverrideStore // key: vmID + "#" + className; read and replaced only under mu
 	history     []versionRecord
 	audit       []AuditEntry
 	expiryTimer *time.Timer
@@ -99,7 +92,7 @@ func NewManager(baseCfg *config.Config, rt *router.Router, cat *catalog.Catalog,
 		logger:    slog.Default(),
 		now:       time.Now,
 		version:   v,
-		overrides: make(map[string]RouteOverride),
+		overrides: rt.Store().Overrides,
 		history: []versionRecord{
 			{version: v, overrides: make(map[string]RouteOverride)},
 		},
@@ -220,7 +213,7 @@ func (m *Manager) Drain(ctx context.Context, req DrainRequest, actor, claimedAct
 	ent := m.router.Breaker().Drain(req.Target, ttl, req.Reason)
 	m.version++
 	// Record this version in rollback history so rollback {to_version: N} works on every version.
-	m.recordHistoryLocked(m.overrides)
+	m.recordHistoryLocked(m.overrides.Load())
 	m.appendAuditLocked(actor, claimedActor, "drain_target", fmt.Sprintf("target=%s ttl=%s reason=%q", req.Target, ttl, req.Reason), false)
 	return ent, m.stateLocked(), nil
 }
@@ -249,7 +242,7 @@ func (m *Manager) Undrain(_ context.Context, req DrainRequest, actor, claimedAct
 	removed := m.router.Breaker().Undrain(req.Target)
 	if removed {
 		m.version++
-		m.recordHistoryLocked(m.overrides)
+		m.recordHistoryLocked(m.overrides.Load())
 	}
 	m.appendAuditLocked(actor, claimedActor, "undrain_target", fmt.Sprintf("target=%s removed=%v", req.Target, removed), false)
 	return removed, m.stateLocked(), nil
@@ -368,7 +361,7 @@ func (m *Manager) UpdateRoute(ctx context.Context, req UpdateRouteRequest, actor
 	}
 
 	m.bumpVersionFromRouterLocked()
-	m.overrides = nextOverrides
+	m.overrides.Replace(nextOverrides)
 	m.recordHistoryLocked(nextOverrides)
 	m.scheduleExpiryLocked()
 	m.appendAuditLocked(actor, claimedActor, "update_route", fmt.Sprintf("vm=%s class=%s target=%s fallbacks=%d clear=%v", req.VirtualModel, req.ClassName, req.Target, len(req.Fallbacks), req.ClearOverride), false)
@@ -376,7 +369,7 @@ func (m *Manager) UpdateRoute(ctx context.Context, req UpdateRouteRequest, actor
 }
 
 func (m *Manager) computeNextOverridesLocked(req UpdateRouteRequest, ttl time.Duration) (map[string]RouteOverride, string, error) {
-	nextOverrides := cloneOverrides(m.overrides)
+	nextOverrides := cloneOverrides(m.overrides.Load())
 	key := req.VirtualModel + "#" + req.ClassName
 
 	if req.ClearOverride {
@@ -511,7 +504,7 @@ func (m *Manager) Rollback(_ context.Context, req RollbackRequest, actor, claime
 	}
 
 	m.bumpVersionFromRouterLocked()
-	m.overrides = targetOverrides
+	m.overrides.Replace(targetOverrides)
 	m.recordHistoryLocked(targetOverrides)
 	m.scheduleExpiryLocked()
 	m.appendAuditLocked(actor, claimedActor, "rollback", fmt.Sprintf("to_version=%d reset=%v clear_drains=%v -> new_version=%d", req.ToVersion, req.ResetToStartup, req.ClearDrains, m.version), false)
@@ -541,8 +534,9 @@ func (m *Manager) recordHistoryLocked(overrides map[string]RouteOverride) {
 // mutating m.overrides AFTER building, validating, and swapping the replacement config.
 func (m *Manager) purgeExpiredOverridesLocked() {
 	now := m.now()
+	current := m.overrides.Load()
 	expired := false
-	for _, ov := range m.overrides {
+	for _, ov := range current {
 		if !ov.ExpiresAt.IsZero() && !now.Before(ov.ExpiresAt) {
 			expired = true
 			break
@@ -552,7 +546,7 @@ func (m *Manager) purgeExpiredOverridesLocked() {
 		return
 	}
 
-	pruned := cloneOverrides(m.overrides)
+	pruned := cloneOverrides(current)
 	for k, ov := range pruned {
 		if !ov.ExpiresAt.IsZero() && !now.Before(ov.ExpiresAt) {
 			delete(pruned, k)
@@ -582,9 +576,9 @@ func (m *Manager) purgeExpiredOverridesLocked() {
 		return
 	}
 
-	m.overrides = pruned
+	m.overrides.Replace(pruned)
 	m.bumpVersionFromRouterLocked()
-	m.recordHistoryLocked(m.overrides)
+	m.recordHistoryLocked(m.overrides.Load())
 	m.appendAuditLocked("system", "", "override_expired", fmt.Sprintf("reverted expired route override(s) -> version=%d", m.version), false)
 	m.scheduleExpiryLocked()
 }
@@ -595,7 +589,7 @@ func (m *Manager) scheduleExpiryLocked() {
 		m.expiryTimer = nil
 	}
 	var earliest time.Time
-	for _, ov := range m.overrides {
+	for _, ov := range m.overrides.Load() {
 		if !ov.ExpiresAt.IsZero() && (earliest.IsZero() || ov.ExpiresAt.Before(earliest)) {
 			earliest = ov.ExpiresAt
 		}
@@ -665,8 +659,9 @@ func (m *Manager) buildEffectiveConfigLocked(overrides map[string]RouteOverride)
 }
 
 func (m *Manager) stateLocked() StateSnapshot {
-	ov := make([]RouteOverride, 0, len(m.overrides))
-	for _, o := range m.overrides {
+	current := m.overrides.Load()
+	ov := make([]RouteOverride, 0, len(current))
+	for _, o := range current {
 		ov = append(ov, o)
 	}
 	sessions := 0
