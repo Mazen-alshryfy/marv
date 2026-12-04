@@ -88,6 +88,10 @@ providers:
       - ${env.VLLM_API_KEY}
     discover: true
     # Expected discovered model: vllm[yoshi]/qwen3.8-27b
+    # Its /metrics vllm:num_requests_waiting is polled every discover_interval. At >=
+    # circuit_breakers.default.queue_depth_open (default 8) it is demoted behind every other
+    # candidate until a poll reads <= queue_depth_close (default open/2); with no other
+    # candidate it is still used, never refused. queue_depth_open: 0 turns this off.
 
   "llamacpp[iapetus]":
     type: llamacpp

@@ -88,6 +88,7 @@ type ProviderView struct {
 	Aliases          []AliasView `json:"aliases,omitempty"`
 	Passthrough      []string    `json:"passthrough,omitempty"`
 	Slots            *SlotView   `json:"slots,omitempty"`
+	Queue            *QueueView  `json:"queue,omitempty"`
 	Status           string      `json:"status"`
 	StatusReason     string      `json:"status_reason,omitempty"`
 	LastChecked      *time.Time  `json:"last_checked,omitempty"`
@@ -102,6 +103,13 @@ type AliasView struct {
 type SlotView struct {
 	Total     int       `json:"total"`
 	Busy      int       `json:"busy"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// QueueView is the last polled request queue of a local vLLM provider (/metrics).
+type QueueView struct {
+	Waiting   int       `json:"waiting"`
+	Running   int       `json:"running"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 

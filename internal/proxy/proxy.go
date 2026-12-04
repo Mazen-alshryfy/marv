@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ const (
 var (
 	errStreamIdleTimeout = errors.New("upstream SSE stream idle timeout exceeded")
 	errTTFTTimeout       = errors.New("upstream time-to-first-token timeout exceeded")
+	errContextOverflow   = errors.New("upstream context window exceeded")
 	errModelKeyNotFound  = errors.New("top-level model field not found")
 	errDuplicateJSONKey  = errors.New("duplicate top-level JSON key")
 )
@@ -294,9 +296,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		errors.Is(routeErr, config.ErrUnknownModifier) ||
 		strings.Contains(strings.ToLower(ins.Model), ":local")
 
+	tc := s.telemetry.StartTrace(r.Header.Get("traceparent"))
 	rec := telemetry.DecisionRecord{
 		Timestamp:        start.UTC(),
 		RequestID:        reqID,
+		TraceID:          tc.TraceID,
+		SpanID:           tc.SpanID,
+		ParentSpanID:     tc.ParentSpanID,
+		TraceNotSampled:  !tc.Sampled,
 		VirtualKeyID:     auth.VirtualKeyID,
 		RequestedModel:   ins.Model,
 		ClientDialect:    clientDialect,
@@ -334,6 +341,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	var lastTranslateErr error
 	var translateClientMsg string
 	var lastNoTranslationErr error // candidate skipped: no translation path to its dialect
+	// candStatus is the upstream status of the candidate (or key try) that failed most
+	// recently, 0 when it failed without one; it labels the next marv_fallbacks_total.
+	var candStatus int
+	// A context-overflow 400 tells clients to shrink the prompt, so it is relayed only when
+	// no attempted candidate failed for a reason worth retrying (retryErr stays nil).
+	var overflowBody []byte
+	var overflowHeaders http.Header
+	var overflowDialect string // dialect of the upstream that produced overflowBody
+	var retryErr error
 	prevCandidateID := ""
 	attempts := 0
 
@@ -348,6 +364,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				// Record error and continue trying any remaining candidates in queue;
 				// pre-egress local-only checks guard every dial.
 				lastErr = expErr
+				candStatus = 0
 				continue
 			}
 			// Prepend resolved steps in order so they execute before later fallbacks.
@@ -361,8 +378,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		cand := *step.Target
 
 		if prevCandidateID != "" {
-			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fallbackReason(lastRespStatus, lastErr))
+			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fallbackReason(candStatus, lastErr))
 		}
+		candStatus = 0
 		prevCandidateID = cand.CanonicalID
 
 		// HARD PRE-EGRESS PRIVACY INVARIANT (defense-in-depth, spec §2.7).
@@ -430,6 +448,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			brkTok, ok, reason, retryAfter = breaker.AcquireTokenWithRetryAfter(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg)
 			if !ok {
 				lastErr = fmt.Errorf("circuit breaker blocked %s: %s", cand.CanonicalID, reason)
+				retryErr = lastErr
 				lastBreakerBlocked = true
 				if retryAfter > lastBreakerRetryAfter {
 					lastBreakerRetryAfter = retryAfter
@@ -459,6 +478,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		candFailReason := ""
 
 		for keyTry := 0; keyTry < maxKeyTries; keyTry++ {
+			candStatus = 0
 			attempts++
 			rec.Attempts = attempts
 
@@ -534,6 +554,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					candFailReason = "transport_error"
 					lastErr = err
 				}
+				retryErr = lastErr
 				break
 			}
 
@@ -555,6 +576,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				lastRespHeaders = respHeaders
 				lastRespDialect = upstreamDialect
 				lastErr = fmt.Errorf("upstream HTTP %d", upResp.StatusCode)
+				retryErr = lastErr
+				candStatus = upResp.StatusCode
 
 				// 429/401/402 are owned by the catalog (Retry-After + key quarantine) and do NOT feed
 				// the circuit breaker. 5xx/529/408 feed ONLY the model scope (OutcomeModelError).
@@ -571,7 +594,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
-			isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
+			isSSE := upResp.StatusCode != http.StatusBadRequest &&
+				strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 			if isSSE {
 				reader := bufio.NewReaderSize(upResp.Body, 32*1024)
 				rewriteModel := ""
@@ -703,6 +727,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						candFailReason = "empty_stream"
 						lastErr = preErr
 					}
+					retryErr = lastErr
 					break
 				}
 
@@ -752,21 +777,42 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// Non-SSE response: stop streaming TTFT timer (if any) and read with strict error + size-cap verification.
 			// Nothing has been written downstream yet, so a deadline that fired just as headers
 			// arrived is still a clean pre-commit timeout.
-			if stopTTFTTimer() {
+			//
+			// 400s (which may be SSE-framed on streaming requests) are the exception: their body
+			// decides whether to fall back, so it is read with the TTFT deadline still armed and,
+			// for streams, bounded by stream_idle as well. A streaming attempt context has no
+			// timeout of its own, so without these an upstream that sends a 400 and holds the
+			// connection open would hang the request.
+			is400 := upResp.StatusCode == http.StatusBadRequest
+			if !is400 && stopTTFTTimer() {
 				upResp.Body.Close()
 				attemptCancel()
 				candOutcome = router.OutcomeModelError
 				candFailReason = "ttft_timeout"
 				lastErr = errTTFTTimeout
+				retryErr = lastErr
 				break
 			}
-			rec.UpstreamProvider = cand.ProviderID
-			rec.UpstreamModel = cand.UpstreamModel
-			rec.StatusCode = upResp.StatusCode
-
+			var idleTimer *time.Timer
+			if is400 && ins.Stream && s.streamIdleTTL > 0 {
+				idleTimer = time.AfterFunc(s.streamIdleTTL, attemptCancel)
+			}
 			// Non-SSE response: read with strict error + size-cap verification BEFORE writing status 200!
 			respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, maxResponseBodyBytes+1))
 			upResp.Body.Close()
+			if is400 {
+				idleFired := idleTimer != nil && !idleTimer.Stop()
+				ttftFired := stopTTFTTimer()
+				if readErr != nil && (idleFired || ttftFired) && r.Context().Err() == nil {
+					// Pre-commit: nothing written yet, so fall back like any first-token timeout.
+					attemptCancel()
+					candOutcome = router.OutcomeModelError
+					candFailReason = "ttft_timeout"
+					lastErr = errTTFTTimeout
+					retryErr = lastErr
+					break
+				}
+			}
 			attemptCancel()
 
 			if readErr != nil || len(respBody) > maxResponseBodyBytes {
@@ -791,6 +837,20 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
 				return
 			}
+
+			// Context-overflow 400s (spec §2.3 / §2.6) trigger pre-first-byte fallback to the
+			// next candidate without penalizing model health, API keys, or circuit breakers.
+			if is400 && isContextOverflowError(errorPayload(respBody, upResp.Header.Get("Content-Type"))) {
+				overflowBody = respBody
+				overflowHeaders = upResp.Header.Clone()
+				overflowDialect = upstreamDialect
+				candStatus = upResp.StatusCode
+				lastErr = errContextOverflow
+				candOutcome = router.OutcomeNeutral
+				candFailReason = ""
+				break
+			}
+
 			if translated {
 				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 					responseModel := ""
@@ -801,12 +861,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					if tErr != nil {
 						// Nothing has been written downstream: treat a malformed or
 						// untranslatable 2xx as this candidate's failure and fall back.
-						rec.UpstreamProvider = ""
-						rec.UpstreamModel = ""
-						rec.StatusCode = 0
 						candOutcome = router.OutcomeModelError
 						candFailReason = "response_translation_error"
 						lastErr = fmt.Errorf("failed to translate %s response to %s: %w", upstreamDialect, clientDialect, tErr)
+						retryErr = lastErr
 						break
 					}
 					respBody = translatedBody
@@ -819,7 +877,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 				s.router.CommitSessionPin(dec, cand.CanonicalID)
 			}
-
+			rec.UpstreamProvider = cand.ProviderID
+			rec.UpstreamModel = cand.UpstreamModel
+			rec.StatusCode = upResp.StatusCode
 			// Non-streaming total latency is not first-token latency; pass 0 for TTFT breaker evaluation.
 			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
 			releaseBreaker(0, router.OutcomeSuccess, "")
@@ -849,6 +909,28 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 	// All candidates exhausted.
 	setMarvRouteHeaders(w.Header(), reqID, dec)
+	if overflowHeaders != nil {
+		if retryErr == nil {
+			// Every attempted candidate overflowed: the prompt really is too big, so relay
+			// the (last) upstream overflow 400: verbatim when the upstream speaks the
+			// client's dialect, otherwise as the client dialect's error envelope.
+			rec.StatusCode = http.StatusBadRequest
+			rec.Error = errContextOverflow.Error()
+			rec.DurationMs = time.Since(start).Milliseconds()
+			s.telemetry.RecordDecision(rec)
+			copySafeResponseHeaders(w.Header(), overflowHeaders)
+			if overflowDialect != "" && overflowDialect != clientDialect {
+				overflowBody = dialect.TranslateError(overflowDialect, clientDialect, http.StatusBadRequest, errorPayload(overflowBody, overflowHeaders.Get("Content-Type")))
+				w.Header().Set("Content-Type", "application/json")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(overflowBody)
+			return
+		}
+		// Some candidate failed retryably (and might have fit the prompt): report that
+		// failure, not the overflow, so clients retry rather than truncate.
+		lastErr = retryErr
+	}
 	if lastRespStatus > 0 {
 		// Upstream 401/402 credential/billing failures are marv's upstream problem, not the
 		// caller's virtual key — map to 502 with a generic message instead of replaying 401/402.
@@ -1015,10 +1097,27 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 	rec.ClassifierChoice = dec.ClassifierChoice
 	rec.ClassifierError = dec.ClassifierError
 	rec.ClassifierMs = dec.ClassifierLatency.Milliseconds()
+	rec.ClassifierHops = nil
+	for _, h := range dec.Hops {
+		if h.ClassifierModel == "" || h.ClassifierStart.IsZero() {
+			continue // no classifier ran on this hop (e.g. a sticky-session hit)
+		}
+		rec.ClassifierHops = append(rec.ClassifierHops, telemetry.ClassifierHop{
+			VirtualModel: h.VirtualModel,
+			Model:        h.ClassifierModel,
+			Choice:       h.ClassifierChoice,
+			Error:        h.ClassifierError,
+			Start:        h.ClassifierStart,
+			Latency:      h.ClassifierLatency,
+		})
+	}
 	rec.UsedCatchAll = dec.UsedCatchAll
 }
 
 func fallbackReason(status int, err error) string {
+	if errors.Is(err, errContextOverflow) {
+		return "context_overflow"
+	}
 	if status > 0 {
 		return strconv.Itoa(status)
 	}
@@ -1032,6 +1131,119 @@ func fallbackReason(status int, err error) string {
 		return "transport_error"
 	}
 	return "fallback"
+}
+
+// errorPayload returns the part of an upstream error body to classify: for an SSE-framed
+// body (a streaming request's 400), the data of its first event; otherwise the body itself.
+func errorPayload(body []byte, contentType string) []byte {
+	if !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		return body
+	}
+	var data [][]byte
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		line = bytes.TrimRight(line, "\r")
+		if len(line) == 0 {
+			if len(data) > 0 {
+				break
+			}
+			continue
+		}
+		if v, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			data = append(data, bytes.TrimPrefix(v, []byte(" ")))
+		}
+	}
+	if len(data) == 0 {
+		return body
+	}
+	return bytes.Join(data, []byte("\n"))
+}
+
+// overflowCodes are structured error codes/types that unambiguously mean the request did
+// not fit the model's context window (OpenAI, llama.cpp).
+var overflowCodes = map[string]bool{
+	"context_length_exceeded":   true,
+	"context_window_exceeded":   true,
+	"exceed_context_size_error": true,
+}
+
+// overflowMessage matches context-overflow error messages. It is anchored at the start of
+// the message (after an optional `SomeError:` class prefix) so validation errors that echo
+// user input ("... 'input': ... prompt is too long ...") cannot match, and it covers only
+// the request not fitting the window (prompt, or prompt plus completion budget). Pure
+// parameter-limit errors such as `max_tokens is too large: N.`, `max_tokens must be <= the
+// maximum number of tokens` or `too many tokens in stop sequence` are ordinary client errors
+// and are relayed, not retried on another (possibly paid) model.
+var overflowMessage = regexp.MustCompile(`(?i)^\s*(?:[\w.]*(?:error|exception)\s*:\s*)?(?:` +
+	`this (?:model|endpoint)'s maximum context length is \d+` + // OpenAI, vLLM, OpenRouter
+	`|prompt is too long:` + // Anthropic, prompt alone
+	"|input length and `?max_tokens`? exceed context limit:" + // Anthropic, prompt + max_tokens
+	`|input length \(\d+\) exceeds (?:the )?model's maximum context length` + // vLLM get_max_tokens
+	`|the decoder prompt \(length \d+\) is longer than the maximum model length` + // vLLM
+	`|(?:the )?request (?:\(\d+ tokens\) )?exceeds the available context size` + // llama.cpp
+	`|input is too long for (?:the )?(?:requested )?model` +
+	`|context (?:window|length) exceeded` +
+	`)`)
+
+// isContextOverflowError reports whether an upstream HTTP 400 body indicates that the
+// request exceeded the model's context window. It is intentionally narrow so ordinary
+// client 400s (invalid JSON, bad parameters, schema errors) are relayed verbatim without
+// falling back:
+//   - a JSON body is judged only on its structured code/type fields and its message
+//     fields (error.message, message, or a string detail); a JSON body of any other shape
+//     is never scanned as raw text, since that text may echo the user's prompt;
+//   - a non-JSON body is judged on its leading text, as a message.
+func isContextOverflowError(body []byte) bool {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return false
+	}
+	if !json.Valid(body) {
+		const maxInspect = 4096
+		if len(body) > maxInspect {
+			body = body[:maxInspect]
+		}
+		return overflowMessage.Match(body)
+	}
+
+	var env struct {
+		Error   json.RawMessage `json:"error"`
+		Code    any             `json:"code"`
+		Type    string          `json:"type"`
+		Message string          `json:"message"`
+		Detail  json.RawMessage `json:"detail"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		return false
+	}
+	isCode := func(code any, typ string) bool {
+		c, _ := code.(string)
+		return overflowCodes[strings.ToLower(strings.TrimSpace(c))] || overflowCodes[strings.ToLower(strings.TrimSpace(typ))]
+	}
+	if isCode(env.Code, env.Type) || overflowMessage.MatchString(env.Message) {
+		return true
+	}
+	var inner struct {
+		Code    any    `json:"code"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if len(env.Error) > 0 {
+		var errStr string
+		if json.Unmarshal(env.Error, &errStr) == nil {
+			if overflowMessage.MatchString(errStr) {
+				return true
+			}
+		} else if json.Unmarshal(env.Error, &inner) == nil {
+			if isCode(inner.Code, inner.Type) || overflowMessage.MatchString(inner.Message) {
+				return true
+			}
+		}
+	}
+	var detail string
+	if len(env.Detail) > 0 && json.Unmarshal(env.Detail, &detail) == nil && overflowMessage.MatchString(detail) {
+		return true
+	}
+	return false
 }
 
 // ttftDeadline cancels an upstream attempt if no first event arrives in time. Stop reports

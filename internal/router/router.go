@@ -114,6 +114,7 @@ type RouteHop struct {
 	ClassifierChoice  string        `json:"classifier_choice,omitempty"`
 	ClassifierError   string        `json:"classifier_error,omitempty"`
 	ClassifierLatency time.Duration `json:"classifier_latency,omitempty"`
+	ClassifierStart   time.Time     `json:"-"` // when this hop's classifier loop began (trace span start)
 	UsedCatchAll      bool          `json:"used_catch_all,omitempty"`
 	ResponseModelMode string        `json:"response_model_mode,omitempty"`
 }
@@ -146,6 +147,7 @@ type Decision struct {
 	// internal tracking for post-dispatch sticky pin updates
 	chosenVM         string
 	chosenClassIndex int
+	sessionFloors    map[string]string // see SessionPin.Floors; replaced, never mutated in place
 	sessionKey       SessionKey
 	sessionsActive   bool
 }
@@ -398,6 +400,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		dec.sessionKey = sessKey
 		dec.sessionsActive = true
 		if pin, ok := r.sessions.Get(sessKey); ok {
+			dec.sessionFloors = pin.Floors
 			if pinOK, reason := r.validateStickyPin(s, pin, req, localOnly); pinOK {
 				pCopy := pin
 				preferredPin = &pCopy
@@ -483,6 +486,10 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		}
 	}
 
+	// Queue-saturated candidates go last (after any sticky promotion: a saturated pin was
+	// already escalated by validateStickyPin, so this only reorders, never drops).
+	plan = r.demoteQueueSaturated(plan)
+
 	// Final defense-in-depth invariant: NEVER return a non-local concrete target when LocalOnly is set!
 	if err := enforceLocalOnlyPlan(dec.LocalOnly, plan); err != nil {
 		return dec, err
@@ -509,6 +516,7 @@ func (r *Router) CommitSessionPin(dec *Decision, actualTargetID string) {
 		ClassName:      dec.ClassifierChoice,
 		ClassIndex:     dec.chosenClassIndex,
 		UpdatedAt:      time.Now(),
+		Floors:         dec.sessionFloors,
 	})
 }
 
@@ -549,7 +557,32 @@ func (r *Router) ResolveDeferred(ctx context.Context, req Request, dec *Decision
 	if err := enforceLocalOnlyPlan(dec.LocalOnly, steps); err != nil {
 		return nil, err
 	}
-	return steps, nil
+	return r.demoteQueueSaturated(steps), nil
+}
+
+// demoteQueueSaturated stably moves concrete candidates whose provider's request queue is
+// latched saturated (vLLM /metrics, see CircuitBreaker.QueueSaturated) behind every other
+// step, deferred fallbacks included. They stay in the plan, so a saturated server is still
+// used when nothing ahead of it can serve the request: queue saturation spills traffic over
+// to alternatives but never sheds it.
+func (r *Router) demoteQueueSaturated(plan []PlanStep) []PlanStep {
+	if r.breaker == nil || len(plan) < 2 {
+		return plan
+	}
+	var head, tail []PlanStep
+	for _, st := range plan {
+		if st.Target != nil {
+			if sat, _ := r.breaker.QueueSaturated(st.Target.ProviderID, st.Target.ProviderCfg); sat {
+				tail = append(tail, st)
+				continue
+			}
+		}
+		head = append(head, st)
+	}
+	if len(tail) == 0 || len(head) == 0 {
+		return plan
+	}
+	return append(head, tail...)
 }
 
 func enforceLocalOnlyPlan(localOnly bool, plan []PlanStep) error {
@@ -596,6 +629,9 @@ func (r *Router) validateStickyPin(s *Snapshot, pin SessionPin, req Request, loc
 	}
 	if !r.isTargetAvailable(s, pin.TargetID) {
 		return false, "target_unavailable_or_saturated"
+	}
+	if r.isTargetQueueSaturated(s, pin.TargetID) {
+		return false, "target_queue_saturated"
 	}
 	if err := r.checkTargetCapabilities(pin.TargetID, req.Capabilities); err != nil {
 		return false, "capability_escalation:" + err.Error()
@@ -704,6 +740,7 @@ func (r *Router) resolveComplex(
 						dec.ClassifierChoice = cls.Name
 						dec.chosenVM = vmID
 						dec.chosenClassIndex = i
+						dec.recordClassFloor(vmID, cls.Name)
 						dec.SessionHit = true
 						dec.Hops = append(dec.Hops, hop)
 						return promoted, nil
@@ -718,18 +755,19 @@ func (r *Router) resolveComplex(
 	// Classifiers skip request capability checks and dialect filtering, but MUST honor drains
 	// and circuit breakers (forClassifier=true prevents sending drained targets as a fallback).
 	clfPlan, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, false, true, "", nil, nil)
-	clfCandidates := concreteCandidates(clfPlan)
+	clfCandidates := concreteCandidates(r.demoteQueueSaturated(clfPlan))
 	clfAvailable := err == nil && len(clfCandidates) > 0
 	if dec.LocalOnly && !clfAvailable {
 		return nil, fmt.Errorf("%w: complex model %q has no healthy local classifier", ErrLocalOnlyViolation, vmID)
 	}
 
-	// High-water-mark floor: if escalating within the same complex virtual model under
-	// high_water_mark policy, never downgrade to a lower-index class than previously reached.
+	// High-water-mark floor: under high_water_mark (the default, so unset counts too), never
+	// classify a session below the class it last reached in this complex virtual model, whether
+	// or not this turn was triggered. reclassify_on_trigger offers every eligible class instead.
 	// Note: classes are ordered from smallest/cheapest to largest/most capable per spec §2.8.
 	minClassIdx := -1
-	if escalatedPin != nil && escalatedPin.VirtualModelID == vmID && s.Cfg.Sessions.EscalationPolicy == "high_water_mark" {
-		minClassIdx = escalatedPin.ClassIndex
+	if s.Cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
+		minClassIdx = classFloorIndex(vm, dec.sessionFloors[vmID])
 	}
 
 	// 2. Pre-classification candidate pruning (spec v0.3):
@@ -836,6 +874,7 @@ func (r *Router) resolveComplex(
 	}
 	totalLatency := time.Since(clfStart)
 	cancel()
+	hop.ClassifierStart = clfStart
 	hop.ClassifierLatency = totalLatency
 	dec.ClassifierLatency = totalLatency
 
@@ -864,6 +903,7 @@ func (r *Router) resolveComplex(
 		if ic.cfg.Name == choice {
 			dec.chosenVM = vmID
 			dec.chosenClassIndex = ic.idx
+			dec.recordClassFloor(vmID, ic.cfg.Name)
 			steps, err := r.resolveRouteSpec(ctx, s, ic.cfg.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin)
 			if err != nil || len(steps) == 0 {
 				dec.UsedCatchAll = true
@@ -1406,6 +1446,21 @@ func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {
 		}
 	}
 	return true
+}
+
+// isTargetQueueSaturated reports whether a concrete target's provider queue is latched
+// saturated. Sticky pins escalate on it ("sticky until saturated", spec §2.9); planning
+// only demotes such targets (demoteQueueSaturated).
+func (r *Router) isTargetQueueSaturated(s *Snapshot, canonicalID string) bool {
+	if r.breaker == nil {
+		return false
+	}
+	ref, err := config.ParseModelRef(canonicalID)
+	if err != nil {
+		return false
+	}
+	sat, _ := r.breaker.QueueSaturated(ref.Provider, s.Cfg.Providers[ref.Provider])
+	return sat
 }
 
 func (r *Router) isTargetHealthy(canonicalID string) bool {
