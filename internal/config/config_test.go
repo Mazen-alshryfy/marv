@@ -48,8 +48,12 @@ func TestRealWorldConfigDetails(t *testing.T) {
 	if coder.Classifier.Target != "typesafe/jev-latest" {
 		t.Fatalf("unexpected classifier target: %q", coder.Classifier.Target)
 	}
-	if coder.Classifier.LocalFallback != "llamacpp[iapetus]/ternary-bonsai-2.5-27b" {
+	// No local_fallback: under `:local-only` this model fails closed.
+	if coder.Classifier.LocalFallback != "" {
 		t.Fatalf("unexpected classifier local_fallback: %q", coder.Classifier.LocalFallback)
+	}
+	if fb := coder.Classifier.Fallbacks; len(fb) != 1 || fb[0].Target != "openrouter/typesafe/jev-router" {
+		t.Fatalf("unexpected classifier fallbacks: %+v", fb)
 	}
 
 	refs := cfg.ReferencedRealModels()

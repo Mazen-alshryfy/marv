@@ -40,6 +40,41 @@ providers:
       - qwen/qwen4-max
     # Note: `openrouter/moonshotai/kimi-k3.1-pro` is NOT passed through,
     # but IS referenced by `virtual/reviewer` -> auto-enrolled in health checks (§2.2).
+    # As OpenRouter's model list publishes them; limits are its top provider's.
+    # No max_input_tokens: it publishes none apart from the window.
+    models:
+      prism-ml/ternary-bonsai-2-27b:
+        capabilities:
+          vision: true
+          tools: true
+          structured_outputs: true
+          reasoning: true
+          context_window: 262144
+          max_output_tokens: 32768
+      qwen/qwen3.8-27b:
+        capabilities:
+          vision: true
+          tools: true
+          structured_outputs: true
+          reasoning: true
+          context_window: 262144
+          max_output_tokens: 235929
+      qwen/qwen4-max:
+        capabilities:
+          vision: true
+          tools: true
+          structured_outputs: true
+          reasoning: true
+          context_window: 1000000
+          max_output_tokens: 131072
+      moonshotai/kimi-k3.1-pro:
+        capabilities:
+          vision: true
+          tools: true
+          structured_outputs: true
+          reasoning: true
+          context_window: 1048576
+          max_output_tokens: 943718
 
   anthropic:
     type: anthropic-compatible
@@ -49,18 +84,34 @@ providers:
       - ${env.ANTHROPIC_API_KEY}
     passthrough:
       - claude-*-5-5
+    # max_input_tokens, as the Models API reports it. A limit set here
+    # drops the built-in table's limits as a set, so all three are stated.
+    models:
+      claude-opus-5-5:
+        capabilities: &claude_5_5_limits
+          context_window: 1000000
+          max_input_tokens: 1000000
+          max_output_tokens: 128000
+      claude-sonnet-5-5:
+        capabilities: *claude_5_5_limits
+      claude-haiku-5-5:
+        capabilities: *claude_5_5_limits
 
   # TypeSafe is not a chat API: `type: typesafe-compatible` selects its own dialect (GET
   # /v1/models listing `models[].name`, and POST /v1/systemone answering questions about a
-  # piece of content). base_url defaults to https://api.typesafe.ai. marv uses it two ways:
+  # piece of content). `dialect` and `base_url` are that type's defaults, stated here for
+  # clarity. marv uses it two ways:
   #   - as a classifier (see virtual/coder), called in this dialect whatever the client speaks;
   #   - as passthrough: clients may POST /v1/systemone to marv with a passed-through model
-  #     (`typesafe/jev-latest`) and get virtual keys, key rotation, metrics and logs.
+  #     (`typesafe/jev-latest`, or `system-1` through the route-system-one rule) and get
+  #     virtual keys, key rotation, metrics and logs.
   # An OpenAI or Anthropic request is never routed to it, and a /v1/systemone request is
   # never routed anywhere else.
   typesafe:
     type: typesafe-compatible
+    dialect: typesafe
     local: false
+    base_url: https://api.typesafe.ai
     keys:
       - ${env.TYPESAFE_API_KEY}
     passthrough:
@@ -81,6 +132,15 @@ providers:
       # qwen3.8-flash-next-unsloth-ud-iq4_xs-v31 -> strata[yoshi]/qwen3.8-flash-next
       - match: "qwen3.8-flash-next*"
         as: "qwen3.8-flash-next"
+    # Keyed by the alias. What a request of each kind got back; the
+    # window and vision are discovered. No max_output_tokens: the
+    # server accepts any max_tokens.
+    models:
+      qwen3.8-flash-next:
+        capabilities:
+          tools: true
+          structured_outputs: true
+          reasoning: true
 
   "vllm[yoshi]":
     type: vllm
@@ -98,6 +158,16 @@ providers:
     # circuit_breakers.default.queue_depth_open (default 8) it is demoted behind every other
     # candidate until a poll reads <= queue_depth_close (default open/2); with no other
     # candidate it is still used, never refused. queue_depth_open: 0 turns this off.
+    # What a request of each kind got back: an image is refused outright,
+    # and so is a max_tokens above the window, which is discovered.
+    models:
+      qwen3.8-27b:
+        capabilities:
+          vision: false
+          tools: true
+          structured_outputs: true
+          reasoning: true
+          max_output_tokens: 147456
 
   "llamacpp[iapetus]":
     type: llamacpp
@@ -109,6 +179,15 @@ providers:
     # Keyless provider (no keys block)
     discover: true
     # Expected discovered model: llamacpp[iapetus]/ternary-bonsai-2.5-27b
+    # What a request of each kind got back; the window and vision are
+    # discovered. Reasoning is off as served: none comes back even at
+    # high effort. No max_output_tokens: the server accepts any max_tokens.
+    models:
+      ternary-bonsai-2.5-27b:
+        capabilities:
+          tools: true
+          structured_outputs: true
+          reasoning: false
 
 virtual_keys:
   github-aw:
@@ -133,6 +212,11 @@ virtual_keys:
 #   an explicitly known model (discovered, passed-through, aliased, or virtual).
 routing:
   rules:
+    - name: route-system-one
+      scope: all
+      when: 'model.matches("\\bs(?:ystem)?-?(?:1|one)$")'
+      target: typesafe/jev-latest
+
     - name: route-reviewer
       scope: all
       when: 'model.matches("\\breview$")'
@@ -182,12 +266,16 @@ virtual_providers:
 
       coder:
         type: complex
-        # The classifier is called in its own provider's dialect, whatever the client speaks.
+        # The classifier is called in its own provider's dialect, whatever the client speaks:
+        # the TypeSafe choice question for the primary, the chat classifier prompt for the
+        # OpenRouter fallback.
+        # No local_fallback: both targets are remote, so `virtual/coder:local-only` fails
+        # closed. Add `local_fallback: <local model>` to classify locally under `:local-only`.
         classifier:
           target: typesafe/jev-latest
-          # Activates under `:local-only` when the primary (non-local) is pruned;
-          # without a local_fallback (or if unhealthy), `:local-only` fails closed.
-          local_fallback: llamacpp[iapetus]/ternary-bonsai-2.5-27b
+          fallbacks:
+            - target: openrouter/typesafe/jev-router
+              weight: 100
         catch_all: *route_medium
         classes:
           - name: small

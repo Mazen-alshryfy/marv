@@ -96,16 +96,15 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 		t.Fatalf("unexpected auto decision: %+v %+v", dec, dec.Candidates)
 	}
 
+	// virtual/coder's classifier and its fallback are both remote and it declares no
+	// local_fallback, so `:local-only` fails closed: no classifier call, no candidates.
 	clf.called = 0
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "virtual/coder:local-only"})
-	if err != nil {
-		t.Fatalf("route virtual/coder:local-only: %v", err)
+	if !errors.Is(err, ErrLocalOnlyViolation) {
+		t.Fatalf("expected virtual/coder:local-only to fail closed, got dec=%+v err=%v", dec, err)
 	}
-	if dec.ClassifierModel != "llamacpp[iapetus]/ternary-bonsai-2.5-27b" || !clf.lastLocal {
-		t.Fatalf("expected local_fallback classifier with localOnly=true, got %q local=%v", dec.ClassifierModel, clf.lastLocal)
-	}
-	if len(dec.Candidates) != 1 || !dec.Candidates[0].Local || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
-		t.Fatalf("expected only local candidate under :local-only, got %+v", dec.Candidates)
+	if clf.called != 0 {
+		t.Fatalf("a refused local-only request must not call the classifier, got %d call(s)", clf.called)
 	}
 }
 
