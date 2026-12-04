@@ -143,6 +143,7 @@ type Decision struct {
 	// internal tracking for post-dispatch sticky pin updates
 	chosenVM         string
 	chosenClassIndex int
+	sessionFloors    map[string]string // see SessionPin.Floors; replaced, never mutated in place
 	sessionKey       SessionKey
 	sessionsActive   bool
 }
@@ -395,6 +396,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		dec.sessionKey = sessKey
 		dec.sessionsActive = true
 		if pin, ok := r.sessions.Get(sessKey); ok {
+			dec.sessionFloors = pin.Floors
 			if pinOK, reason := r.validateStickyPin(s, pin, req, localOnly); pinOK {
 				pCopy := pin
 				preferredPin = &pCopy
@@ -506,6 +508,7 @@ func (r *Router) CommitSessionPin(dec *Decision, actualTargetID string) {
 		ClassName:      dec.ClassifierChoice,
 		ClassIndex:     dec.chosenClassIndex,
 		UpdatedAt:      time.Now(),
+		Floors:         dec.sessionFloors,
 	})
 }
 
@@ -701,6 +704,7 @@ func (r *Router) resolveComplex(
 						dec.ClassifierChoice = cls.Name
 						dec.chosenVM = vmID
 						dec.chosenClassIndex = i
+						dec.recordClassFloor(vmID, cls.Name)
 						dec.SessionHit = true
 						dec.Hops = append(dec.Hops, hop)
 						return promoted, nil
@@ -721,12 +725,13 @@ func (r *Router) resolveComplex(
 		return nil, fmt.Errorf("%w: complex model %q has no healthy local classifier", ErrLocalOnlyViolation, vmID)
 	}
 
-	// High-water-mark floor: if escalating within the same complex virtual model under
-	// high_water_mark policy, never downgrade to a lower-index class than previously reached.
+	// High-water-mark floor: under high_water_mark (the default, so unset counts too), never
+	// classify a session below the class it last reached in this complex virtual model, whether
+	// or not this turn was triggered. reclassify_on_trigger offers every eligible class instead.
 	// Note: classes are ordered from smallest/cheapest to largest/most capable per spec §2.8.
 	minClassIdx := -1
-	if escalatedPin != nil && escalatedPin.VirtualModelID == vmID && s.Cfg.Sessions.EscalationPolicy == "high_water_mark" {
-		minClassIdx = escalatedPin.ClassIndex
+	if s.Cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
+		minClassIdx = classFloorIndex(vm, dec.sessionFloors[vmID])
 	}
 
 	// 2. Pre-classification candidate pruning (spec v0.3):
@@ -862,6 +867,7 @@ func (r *Router) resolveComplex(
 		if ic.cfg.Name == choice {
 			dec.chosenVM = vmID
 			dec.chosenClassIndex = ic.idx
+			dec.recordClassFloor(vmID, ic.cfg.Name)
 			steps, err := r.resolveRouteSpec(ctx, s, ic.cfg.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin)
 			if err != nil || len(steps) == 0 {
 				dec.UsedCatchAll = true

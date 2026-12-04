@@ -124,10 +124,16 @@ func (c ControlPlaneConfig) IsAnyEnabled() bool {
 }
 
 type SessionsConfig struct {
-	Enabled          bool     `yaml:"enabled"`
-	TTL              Duration `yaml:"ttl"`
-	MaxEntries       int      `yaml:"max_entries"`
-	EscalationPolicy string   `yaml:"escalation_policy"` // "high_water_mark" | "reclassify_on_trigger"
+	Enabled    bool     `yaml:"enabled"`
+	TTL        Duration `yaml:"ttl"`
+	MaxEntries int      `yaml:"max_entries"`
+	// EscalationPolicy decides which classes a complex virtual model may reclassify to when an
+	// escalation trigger breaks a session's pin. "high_water_mark" (default) never classifies a
+	// session below the class it last reached in that model, even across turns served by the
+	// catch_all (classes must be declared smallest to largest);
+	// "reclassify_on_trigger" offers every eligible class, so a session can move to a smaller
+	// model after a trigger and oscillate across triggers. Between triggers both stay pinned.
+	EscalationPolicy string `yaml:"escalation_policy"`
 }
 
 type CircuitBreakersConfig struct {
