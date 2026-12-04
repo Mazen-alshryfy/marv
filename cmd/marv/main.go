@@ -81,6 +81,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	rt.SetLogger(logger)
 
 	tel := telemetry.New(cfg.Telemetry, logger)
+	tel.Registry().MustRegister(router.NewStateCollector(rt))
 	mgr, err := control.NewManager(cfg, rt, cat, tel)
 	if err != nil {
 		return fmt.Errorf("initialize control plane: %w", err)

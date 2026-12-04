@@ -151,7 +151,7 @@
 - **Structured Logging & Routing Decisions**: Record structured JSON logs (`log/slog`) covering every routing decision (rule match, virtual model traversal, pruning reasons, classifier outcome/latency, fallback/circuit-breaker triggers, final upstream target).
 - **Debug Body Logging (Memory-Safe & Redacted)**: Optional capture of request/response bodies in debug mode, strictly scrubbing auth headers (`Authorization`, `x-api-key`), stripping/truncating base64 image blobs, and excluding `:local-only` bodies from external export.
 - **Bounded Local Retention**: Fixed **byte-capped** in-memory ring buffer so RAM remains strictly bounded even under multimodal traffic.
-- **Grafana Alloy Export**: Native Prometheus `/metrics` (TTFT, token counts, circuit breakers, pruning/fallbacks, slot utilization), JSON stdout logs (Loki), and optional OTLP traces (Tempo).
+- **Grafana Alloy Export**: Native Prometheus `/metrics` (TTFT, token counts, circuit breakers, pruning/fallbacks, slot utilization), JSON stdout logs (Loki), and optional OTLP traces (Tempo). Implemented today: TTFT, pruning/fallbacks, circuit-breaker state (`marv_circuit_breaker_state`) and llama.cpp slot utilization with marv's per-provider in-flight count (`marv_provider_*`), the gauges read from live state at scrape time; upstream token counts and vLLM queue depth are not yet exported.
 
 ### 2.11 Dynamic Control Plane (API / MCP)
 - Expose an **Admin REST API** and **MCP server** (`github.com/modelcontextprotocol/go-sdk`) on a **network-isolated admin listener/port** with dedicated admin credentials (separate from inference Virtual Keys).
