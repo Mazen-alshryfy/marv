@@ -1,0 +1,825 @@
+package dialect
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+const defaultAnthropicMaxTokens = 4096
+
+// --- Wire types (shared by request, response, and streaming translators) ---
+
+type openAIRequest struct {
+	Model               string            `json:"model"`
+	Messages            []openAIMessage   `json:"messages"`
+	MaxTokens           json.RawMessage   `json:"max_tokens,omitempty"`
+	MaxCompletionTokens json.RawMessage   `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64          `json:"temperature,omitempty"`
+	TopP                *float64          `json:"top_p,omitempty"`
+	Stop                json.RawMessage   `json:"stop,omitempty"`
+	Stream              bool              `json:"stream,omitempty"`
+	StreamOptions       *openAIStreamOpts `json:"stream_options,omitempty"`
+	Tools               []openAITool      `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage   `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool             `json:"parallel_tool_calls,omitempty"`
+	ResponseFormat      json.RawMessage   `json:"response_format,omitempty"`
+	ReasoningEffort     string            `json:"reasoning_effort,omitempty"`
+	Reasoning           *openAIReasoning  `json:"reasoning,omitempty"`
+	User                string            `json:"user,omitempty"`
+}
+
+type openAIStreamOpts struct {
+	IncludeUsage bool `json:"include_usage,omitempty"`
+}
+
+type openAIReasoning struct {
+	Effort    string `json:"effort,omitempty"`
+	MaxTokens int    `json:"max_tokens,omitempty"`
+}
+
+type openAIMessage struct {
+	Role             string              `json:"role"`
+	Content          json.RawMessage     `json:"content,omitempty"`
+	Name             string              `json:"name,omitempty"`
+	ToolCallID       string              `json:"tool_call_id,omitempty"`
+	ToolCalls        []openAIToolCall    `json:"tool_calls,omitempty"`
+	FunctionCall     *openAIFunctionCall `json:"function_call,omitempty"`
+	ReasoningContent string              `json:"reasoning_content,omitempty"`
+	Reasoning        string              `json:"reasoning,omitempty"`
+}
+
+type openAIContentPart struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+}
+
+type openAIImageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type openAITool struct {
+	Type     string         `json:"type"`
+	Function openAIFunction `json:"function"`
+}
+
+type openAIFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
+}
+
+type openAIToolCall struct {
+	Index    *int               `json:"index,omitempty"`
+	ID       string             `json:"id,omitempty"`
+	Type     string             `json:"type,omitempty"`
+	Function openAIFunctionCall `json:"function"`
+}
+
+type openAIFunctionCall struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments"`
+}
+
+type openAIResponse struct {
+	ID      string         `json:"id"`
+	Object  string         `json:"object"`
+	Created int64          `json:"created"`
+	Model   string         `json:"model"`
+	Choices []openAIChoice `json:"choices"`
+	Usage   *openAIUsage   `json:"usage,omitempty"`
+}
+
+type openAIChoice struct {
+	Index        int               `json:"index"`
+	Message      openAIResponseMsg `json:"message"`
+	FinishReason string            `json:"finish_reason"`
+}
+
+type openAIResponseMsg struct {
+	Role             string              `json:"role"`
+	Content          *string             `json:"content"`
+	ReasoningContent string              `json:"reasoning_content,omitempty"`
+	Reasoning        string              `json:"reasoning,omitempty"`
+	ToolCalls        []openAIToolCall    `json:"tool_calls,omitempty"`
+	FunctionCall     *openAIFunctionCall `json:"function_call,omitempty"`
+}
+
+type openAIUsage struct {
+	PromptTokens        int                        `json:"prompt_tokens"`
+	CompletionTokens    int                        `json:"completion_tokens"`
+	TotalTokens         int                        `json:"total_tokens"`
+	PromptTokensDetails *openAIPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+type openAIPromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
+}
+
+// --- Anthropic wire types ---
+
+type anthropicRequest struct {
+	Model         string                 `json:"model"`
+	MaxTokens     int                    `json:"max_tokens"`
+	System        any                    `json:"system,omitempty"`
+	Messages      []anthropicMessage     `json:"messages"`
+	Temperature   *float64               `json:"temperature,omitempty"`
+	TopP          *float64               `json:"top_p,omitempty"`
+	StopSequences []string               `json:"stop_sequences,omitempty"`
+	Stream        bool                   `json:"stream,omitempty"`
+	Tools         []anthropicTool        `json:"tools,omitempty"`
+	ToolChoice    *anthropicToolChoice   `json:"tool_choice,omitempty"`
+	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
+	OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
+	OutputFormat  *anthropicOutputFormat `json:"output_format,omitempty"`
+	Metadata      *anthropicMetadata     `json:"metadata,omitempty"`
+}
+
+type anthropicMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type anthropicMessageOut struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type anthropicContentBlock struct {
+	Type      string                `json:"type"`
+	Text      string                `json:"text,omitempty"`
+	Thinking  string                `json:"thinking,omitempty"`
+	Signature string                `json:"signature,omitempty"`
+	Source    *anthropicImageSource `json:"source,omitempty"`
+	ID        string                `json:"id,omitempty"`
+	Name      string                `json:"name,omitempty"`
+	Input     json.RawMessage       `json:"input,omitempty"`
+	ToolUseID string                `json:"tool_use_id,omitempty"`
+	Content   any                   `json:"content,omitempty"`
+	IsError   bool                  `json:"is_error,omitempty"`
+}
+
+type anthropicImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
+}
+
+type anthropicTool struct {
+	Type        string          `json:"type,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
+}
+
+type anthropicToolChoice struct {
+	Type                   string `json:"type"`
+	Name                   string `json:"name,omitempty"`
+	DisableParallelToolUse *bool  `json:"disable_parallel_tool_use,omitempty"`
+}
+
+type anthropicThinking struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
+type anthropicOutputConfig struct {
+	Format *anthropicOutputFormat `json:"format,omitempty"`
+	Effort string                 `json:"effort,omitempty"`
+}
+
+type anthropicOutputFormat struct {
+	Type   string          `json:"type"`
+	Schema json.RawMessage `json:"schema,omitempty"`
+}
+
+type anthropicMetadata struct {
+	UserID string `json:"user_id,omitempty"`
+}
+
+type anthropicResponse struct {
+	ID           string                  `json:"id"`
+	Type         string                  `json:"type"`
+	Role         string                  `json:"role"`
+	Model        string                  `json:"model"`
+	Content      []anthropicContentBlock `json:"content"`
+	StopReason   string                  `json:"stop_reason"`
+	StopSequence *string                 `json:"stop_sequence"`
+	Usage        anthropicUsage          `json:"usage"`
+}
+
+type anthropicUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
+}
+
+// openAIToAnthropicRequest translates an OpenAI /v1/chat/completions payload into
+// an Anthropic /v1/messages payload.
+func openAIToAnthropicRequest(body []byte, upstreamModel string) ([]byte, error) {
+	var in openAIRequest
+	if err := json.Unmarshal(body, &in); err != nil {
+		return nil, fmt.Errorf("decode openai request: %w", err)
+	}
+
+	maxTokens := parseTolerantPositiveInt(in.MaxCompletionTokens)
+	if maxTokens <= 0 {
+		maxTokens = parseTolerantPositiveInt(in.MaxTokens)
+	}
+	explicitMaxTokens := maxTokens > 0
+	if !explicitMaxTokens {
+		maxTokens = defaultAnthropicMaxTokens
+	}
+
+	var systemBlocks []anthropicContentBlock
+	outMsgs := make([]anthropicMessageOut, 0, len(in.Messages))
+
+	appendRoleBlocks := func(role string, blocks []anthropicContentBlock) {
+		if len(blocks) == 0 {
+			return
+		}
+		if n := len(outMsgs); n > 0 && outMsgs[n-1].Role == role {
+			existing := outMsgs[n-1].Content.([]anthropicContentBlock)
+			outMsgs[n-1].Content = append(existing, blocks...)
+			return
+		}
+		outMsgs = append(outMsgs, anthropicMessageOut{
+			Role:    role,
+			Content: blocks,
+		})
+	}
+
+	synthToolCounter := 0
+	for _, msg := range in.Messages {
+		switch msg.Role {
+		case "system", "developer":
+			text := extractOpenAITextContent(msg.Content)
+			if text != "" {
+				systemBlocks = append(systemBlocks, anthropicContentBlock{
+					Type: "text",
+					Text: text,
+				})
+			}
+
+		case "user":
+			blocks, err := openAIContentToAnthropicBlocks(msg.Content)
+			if err != nil {
+				return nil, fmt.Errorf("translate user message content: %w", err)
+			}
+			if len(blocks) == 0 {
+				blocks = []anthropicContentBlock{{Type: "text", Text: ""}}
+			}
+			appendRoleBlocks("user", blocks)
+
+		case "assistant":
+			var blocks []anthropicContentBlock
+			textBlocks, err := openAIContentToAnthropicBlocks(msg.Content)
+			if err != nil {
+				return nil, fmt.Errorf("translate assistant message content: %w", err)
+			}
+			for _, b := range textBlocks {
+				if b.Type == "text" && b.Text == "" {
+					continue
+				}
+				blocks = append(blocks, b)
+			}
+			// Note: unsigned reasoning_content from OpenAI history is intentionally omitted
+			// because Anthropic rejects `thinking` blocks that lack a valid cryptographic signature.
+			for _, tc := range msg.ToolCalls {
+				id := tc.ID
+				if id == "" {
+					synthToolCounter++
+					id = fmt.Sprintf("toolu_marv_%d", synthToolCounter)
+				}
+				blocks = append(blocks, anthropicContentBlock{
+					Type:  "tool_use",
+					ID:    id,
+					Name:  tc.Function.Name,
+					Input: parseJSONObjectOrWrap(tc.Function.Arguments),
+				})
+			}
+			if len(msg.ToolCalls) == 0 && msg.FunctionCall != nil && msg.FunctionCall.Name != "" {
+				synthToolCounter++
+				blocks = append(blocks, anthropicContentBlock{
+					Type:  "tool_use",
+					ID:    fmt.Sprintf("toolu_marv_%d", synthToolCounter),
+					Name:  msg.FunctionCall.Name,
+					Input: parseJSONObjectOrWrap(msg.FunctionCall.Arguments),
+				})
+			}
+			if len(blocks) == 0 {
+				blocks = []anthropicContentBlock{{Type: "text", Text: ""}}
+			}
+			appendRoleBlocks("assistant", blocks)
+
+		case "tool", "function":
+			toolID := msg.ToolCallID
+			if toolID == "" {
+				toolID = msg.Name
+			}
+			if toolID == "" {
+				synthToolCounter++
+				toolID = fmt.Sprintf("toolu_marv_%d", synthToolCounter)
+			}
+			resultContent := openAIToolResultToAnthropicContent(msg.Content)
+			appendRoleBlocks("user", []anthropicContentBlock{{
+				Type:      "tool_result",
+				ToolUseID: toolID,
+				Content:   resultContent,
+			}})
+		}
+	}
+
+	// Build output struct using a serializable mirror for Messages.
+	out := struct {
+		Model         string                 `json:"model"`
+		MaxTokens     int                    `json:"max_tokens"`
+		System        any                    `json:"system,omitempty"`
+		Messages      []anthropicMessageOut  `json:"messages"`
+		Temperature   *float64               `json:"temperature,omitempty"`
+		TopP          *float64               `json:"top_p,omitempty"`
+		StopSequences []string               `json:"stop_sequences,omitempty"`
+		Stream        bool                   `json:"stream,omitempty"`
+		Tools         []anthropicTool        `json:"tools,omitempty"`
+		ToolChoice    *anthropicToolChoice   `json:"tool_choice,omitempty"`
+		Thinking      *anthropicThinking     `json:"thinking,omitempty"`
+		OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
+		Metadata      *anthropicMetadata     `json:"metadata,omitempty"`
+	}{
+		Model:       upstreamModel,
+		MaxTokens:   maxTokens,
+		Messages:    outMsgs,
+		Temperature: in.Temperature,
+		TopP:        in.TopP,
+		Stream:      in.Stream,
+	}
+
+	if len(systemBlocks) > 0 {
+		out.System = systemBlocks
+	}
+	if stops := parseOpenAIStop(in.Stop); len(stops) > 0 {
+		out.StopSequences = stops
+	}
+	if in.User != "" {
+		out.Metadata = &anthropicMetadata{UserID: in.User}
+	}
+
+	// Tools
+	for _, t := range in.Tools {
+		if t.Type != "" && t.Type != "function" {
+			continue
+		}
+		if t.Function.Name == "" {
+			continue
+		}
+		schema := normalizeJSONObject(t.Function.Parameters, `{"type":"object","properties":{}}`)
+		out.Tools = append(out.Tools, anthropicTool{
+			Name:        t.Function.Name,
+			Description: t.Function.Description,
+			InputSchema: schema,
+			Strict:      t.Function.Strict,
+		})
+	}
+
+	// Tool choice + parallel_tool_calls
+	if tc := translateOpenAIToolChoice(in.ToolChoice, in.ParallelToolCalls, len(out.Tools) > 0); tc != nil {
+		out.ToolChoice = tc
+	}
+
+	// Reasoning / extended thinking
+	effort := strings.ToLower(strings.TrimSpace(in.ReasoningEffort))
+	explicitBudget := 0
+	if in.Reasoning != nil {
+		if effort == "" {
+			effort = strings.ToLower(strings.TrimSpace(in.Reasoning.Effort))
+		}
+		explicitBudget = in.Reasoning.MaxTokens
+	}
+	if budget := thinkingBudgetForEffort(effort, explicitBudget); budget > 0 {
+		if !explicitMaxTokens {
+			if out.MaxTokens <= budget {
+				out.MaxTokens = budget + defaultAnthropicMaxTokens
+			}
+		} else if out.MaxTokens <= budget {
+			// Anthropic requires max_tokens > thinking.budget_tokens and budget_tokens >= 1024.
+			if out.MaxTokens > 1024 {
+				budget = out.MaxTokens - 1
+			} else {
+				budget = 0
+			}
+		}
+		if budget >= 1024 {
+			out.Thinking = &anthropicThinking{
+				Type:         "enabled",
+				BudgetTokens: budget,
+			}
+			// Anthropic rejects temperature != 1 (and certain top_p values) when thinking is enabled.
+			out.Temperature = nil
+			out.TopP = nil
+		}
+	}
+
+	// Structured outputs: response_format.type == "json_schema" -> output_config.format
+	if len(in.ResponseFormat) > 0 && string(bytes.TrimSpace(in.ResponseFormat)) != "null" {
+		var rf struct {
+			Type       string `json:"type"`
+			JSONSchema *struct {
+				Schema json.RawMessage `json:"schema"`
+			} `json:"json_schema"`
+		}
+		if json.Unmarshal(in.ResponseFormat, &rf) == nil && rf.Type == "json_schema" && rf.JSONSchema != nil && len(bytes.TrimSpace(rf.JSONSchema.Schema)) > 0 {
+			out.OutputConfig = &anthropicOutputConfig{
+				Format: &anthropicOutputFormat{
+					Type:   "json_schema",
+					Schema: rf.JSONSchema.Schema,
+				},
+			}
+		}
+	}
+
+	return marshalNoEscapeHTML(out)
+}
+
+// anthropicToOpenAIResponse translates a non-streaming Anthropic /v1/messages response
+// into an OpenAI /v1/chat/completions response.
+func anthropicToOpenAIResponse(body []byte, responseModel string) ([]byte, error) {
+	var in anthropicResponse
+	if err := json.Unmarshal(body, &in); err != nil {
+		return nil, fmt.Errorf("decode anthropic response: %w", err)
+	}
+
+	id := in.ID
+	if id == "" {
+		id = "chatcmpl-marv"
+	}
+	model := responseModel
+	if model == "" {
+		model = in.Model
+	}
+
+	var textParts []string
+	var thinkingParts []string
+	var toolCalls []openAIToolCall
+
+	for _, b := range in.Content {
+		switch b.Type {
+		case "text":
+			if b.Text != "" {
+				textParts = append(textParts, b.Text)
+			}
+		case "thinking":
+			if b.Thinking != "" {
+				thinkingParts = append(thinkingParts, b.Thinking)
+			}
+		case "tool_use":
+			args := "{}"
+			if trimmed := bytes.TrimSpace(b.Input); len(trimmed) > 0 && string(trimmed) != "null" {
+				var buf bytes.Buffer
+				if json.Compact(&buf, trimmed) == nil {
+					args = buf.String()
+				} else {
+					args = string(trimmed)
+				}
+			}
+			toolCalls = append(toolCalls, openAIToolCall{
+				ID:   b.ID,
+				Type: "function",
+				Function: openAIFunctionCall{
+					Name:      b.Name,
+					Arguments: args,
+				},
+			})
+		}
+	}
+
+	var contentPtr *string
+	joinedText := strings.Join(textParts, "")
+	if joinedText != "" || len(toolCalls) == 0 {
+		contentPtr = &joinedText
+	}
+
+	promptTokens := in.Usage.InputTokens + in.Usage.CacheCreationInputTokens + in.Usage.CacheReadInputTokens
+	usage := &openAIUsage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: in.Usage.OutputTokens,
+		TotalTokens:      promptTokens + in.Usage.OutputTokens,
+	}
+	if in.Usage.CacheReadInputTokens > 0 {
+		usage.PromptTokensDetails = &openAIPromptTokensDetails{
+			CachedTokens: in.Usage.CacheReadInputTokens,
+		}
+	}
+
+	out := openAIResponse{
+		ID:      id,
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   model,
+		Choices: []openAIChoice{{
+			Index: 0,
+			Message: openAIResponseMsg{
+				Role:             "assistant",
+				Content:          contentPtr,
+				ReasoningContent: strings.Join(thinkingParts, ""),
+				ToolCalls:        toolCalls,
+			},
+			FinishReason: mapAnthropicStopReasonToOpenAI(in.StopReason, len(toolCalls) > 0),
+		}},
+		Usage: usage,
+	}
+
+	return marshalNoEscapeHTML(out)
+}
+
+func mapAnthropicStopReasonToOpenAI(stopReason string, hasToolCalls bool) string {
+	switch stopReason {
+	case "end_turn", "stop_sequence", "pause_turn":
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
+	case "max_tokens":
+		return "length"
+	case "tool_use":
+		return "tool_calls"
+	case "refusal":
+		return "content_filter"
+	default:
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
+	}
+}
+
+func openAIContentToAnthropicBlocks(raw json.RawMessage) ([]anthropicContentBlock, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, err
+		}
+		return []anthropicContentBlock{{Type: "text", Text: s}}, nil
+	}
+	if trimmed[0] == '[' {
+		var parts []openAIContentPart
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			return nil, err
+		}
+		var out []anthropicContentBlock
+		for _, p := range parts {
+			switch p.Type {
+			case "text", "input_text":
+				out = append(out, anthropicContentBlock{Type: "text", Text: p.Text})
+			case "image_url":
+				if p.ImageURL == nil || p.ImageURL.URL == "" {
+					continue
+				}
+				src := parseImageURLToAnthropicSource(p.ImageURL.URL)
+				if src != nil {
+					out = append(out, anthropicContentBlock{Type: "image", Source: src})
+				}
+			}
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("unexpected content JSON shape")
+}
+
+func openAIToolResultToAnthropicContent(raw json.RawMessage) any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s
+		}
+	}
+	if trimmed[0] == '[' {
+		if blocks, err := openAIContentToAnthropicBlocks(trimmed); err == nil && len(blocks) > 0 {
+			return blocks
+		}
+	}
+	return string(trimmed)
+}
+
+func extractOpenAITextContent(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if trimmed[0] == '[' {
+		var parts []openAIContentPart
+		if json.Unmarshal(trimmed, &parts) == nil {
+			var sb strings.Builder
+			for _, p := range parts {
+				if p.Text != "" {
+					if sb.Len() > 0 {
+						sb.WriteString("\n")
+					}
+					sb.WriteString(p.Text)
+				}
+			}
+			return sb.String()
+		}
+	}
+	return ""
+}
+
+func parseImageURLToAnthropicSource(rawURL string) *anthropicImageSource {
+	if strings.HasPrefix(rawURL, "data:") {
+		// Format: data:<media_type>[;...];base64,<payload>
+		comma := strings.IndexByte(rawURL, ',')
+		if comma < 0 {
+			return nil
+		}
+		meta := rawURL[len("data:"):comma]
+		data := rawURL[comma+1:]
+		if !strings.Contains(strings.ToLower(meta), ";base64") {
+			return nil
+		}
+		mediaType := meta
+		if semi := strings.IndexByte(meta, ';'); semi >= 0 {
+			mediaType = meta[:semi]
+		}
+		if mediaType == "" {
+			mediaType = "image/png"
+		}
+		return &anthropicImageSource{
+			Type:      "base64",
+			MediaType: mediaType,
+			Data:      data,
+		}
+	}
+	return &anthropicImageSource{
+		Type: "url",
+		URL:  rawURL,
+	}
+}
+
+func parseOpenAIStop(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil && s != "" {
+			return []string{s}
+		}
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var ss []string
+		if json.Unmarshal(trimmed, &ss) == nil {
+			var out []string
+			for _, s := range ss {
+				if s != "" {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+func translateOpenAIToolChoice(raw json.RawMessage, parallel *bool, hasTools bool) *anthropicToolChoice {
+	trimmed := bytes.TrimSpace(raw)
+	var tc *anthropicToolChoice
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if trimmed[0] == '"' {
+			var s string
+			if json.Unmarshal(trimmed, &s) == nil {
+				switch s {
+				case "auto":
+					tc = &anthropicToolChoice{Type: "auto"}
+				case "required":
+					tc = &anthropicToolChoice{Type: "any"}
+				case "none":
+					tc = &anthropicToolChoice{Type: "none"}
+				}
+			}
+		} else if trimmed[0] == '{' {
+			var obj struct {
+				Type     string `json:"type"`
+				Function *struct {
+					Name string `json:"name"`
+				} `json:"function"`
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(trimmed, &obj) == nil {
+				name := obj.Name
+				if obj.Function != nil && obj.Function.Name != "" {
+					name = obj.Function.Name
+				}
+				if name != "" {
+					tc = &anthropicToolChoice{Type: "tool", Name: name}
+				}
+			}
+		}
+	}
+
+	if parallel != nil && !*parallel && hasTools {
+		if tc == nil {
+			tc = &anthropicToolChoice{Type: "auto"}
+		}
+		if tc.Type != "none" {
+			disable := true
+			tc.DisableParallelToolUse = &disable
+		}
+	}
+	return tc
+}
+
+func thinkingBudgetForEffort(effort string, explicitBudget int) int {
+	if explicitBudget > 0 {
+		if explicitBudget < 1024 {
+			return 1024
+		}
+		return explicitBudget
+	}
+	switch effort {
+	case "low":
+		return 1024
+	case "medium":
+		return 4096
+	case "high", "max":
+		return 16384
+	default:
+		return 0
+	}
+}
+
+func parseTolerantPositiveInt(raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0
+	}
+	var i int
+	if json.Unmarshal(trimmed, &i) == nil && i > 0 {
+		return i
+	}
+	var f float64
+	if json.Unmarshal(trimmed, &f) == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 1 {
+		return int(f)
+	}
+	return 0
+}
+
+func parseJSONObjectOrWrap(s string) json.RawMessage {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return json.RawMessage(`{}`)
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal([]byte(trimmed), &obj) == nil && obj != nil {
+		// Compact to ensure clean JSON without arbitrary whitespace.
+		var buf bytes.Buffer
+		if json.Compact(&buf, []byte(trimmed)) == nil {
+			return json.RawMessage(buf.Bytes())
+		}
+		return json.RawMessage(trimmed)
+	}
+	wrapped, _ := marshalNoEscapeHTML(map[string]string{"_raw": s})
+	return json.RawMessage(wrapped)
+}
+
+func normalizeJSONObject(raw json.RawMessage, fallback string) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return json.RawMessage(fallback)
+	}
+	return trimmed
+}
+
+func marshalNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}

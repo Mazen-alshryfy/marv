@@ -76,7 +76,7 @@
   - Upstream auth style per dialect defaults to bearer on the OpenAI wire and `x-api-key` on the Anthropic wire, with a bearer token added when an OpenAI-primary provider is spoken to in Anthropic. `dialect_auth: {<dialect>: bearer | x-api-key | both}` overrides it.
   - Dialects are never probed. An upstream `404`/`405` to a declared non-primary dialect is relayed without fallback, logged once per provider and dialect (`declared_dialect_unsupported`) and counted in `marv_declared_dialect_unsupported_total`.
   - Circuit-breaker and drain state is per model and provider and is shared by all of a provider's dialects.
-  - Decision records carry `client_dialect` and `upstream_host`.
+  - Decision records carry `client_dialect`, `upstream_dialect`, `translated`, and `upstream_host`.
 - **Token Counting (`POST /v1/messages/count_tokens`)**: Authenticated, allow-listed and resolved exactly like `/v1/messages` (rules, `catch_all`, `:local-only` pruning and the pre-egress guard), with two differences: the LLM classifier is never invoked and no sticky-session pin is read or written.
   - A complex virtual model resolves to its `catch_all`, so its count comes from the `catch_all` target's tokenizer, which may differ from the class that later serves the real request. `X-Marv-Model` on an upstream answer names the model that answered.
   - The request, with only `model` rewritten, goes to the first plan candidate that speaks Anthropic natively and is not drained, saturated or circuit-broken, at `<anthropic base URL>/v1/messages/count_tokens`, bounded by `min(server.timeouts.ttft, 5s)` (`5s` if unset), since clients usually block on the count before sending the real request. There is no fallback to a second candidate.

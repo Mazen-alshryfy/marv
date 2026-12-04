@@ -73,9 +73,10 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	estimate := ins.Capabilities.EstimatedInputTokens
 
 	routeReq := router.Request{
-		Auth:           auth,
-		RequestedModel: ins.Model,
-		Dialect:        countTokensDialect,
+		Auth:                 auth,
+		RequestedModel:       ins.Model,
+		Dialect:              countTokensDialect,
+		RequireNativeDialect: true,
 		// SessionID deliberately empty: counting never reads or writes a sticky pin.
 		Headers:        lowerHeaderMap(r.Header),
 		Capabilities:   ins.Capabilities,

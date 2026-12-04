@@ -24,6 +24,7 @@ import (
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/control"
 	"github.com/mwpastore/marv/internal/dashboard"
+	"github.com/mwpastore/marv/internal/dialect"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
 	"github.com/mwpastore/marv/internal/tokenest"
@@ -322,6 +323,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	var lastRespStatus int
 	var lastRespBody []byte
 	var lastRespHeaders http.Header
+	var lastRespDialect string
 	var lastBreakerBlocked bool
 	var lastBreakerRetryAfter time.Duration
 	prevCandidateID := ""
@@ -365,16 +367,38 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			return
 		}
 
-		// Lossless passthrough whenever the provider natively serves the client's dialect
-		// (its primary dialect or any other listed in `dialects`); translation is not yet enabled.
+		// Prefer lossless same-dialect passthrough whenever the provider natively serves the
+		// client's dialect; invoke cross-dialect translation only when crossing dialects.
+		upstreamDialect := clientDialect
+		upstreamPath := endpointPath
 		if !cand.ProviderCfg.Speaks(clientDialect) {
-			lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) not yet enabled for %s", clientDialect, cand.ProviderCfg.Dialect, cand.CanonicalID)
-			continue
+			upstreamDialect = cand.ProviderCfg.Dialect
+			if !dialect.CanTranslate(clientDialect, upstreamDialect) {
+				lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) unsupported for %s", clientDialect, upstreamDialect, cand.CanonicalID)
+				continue
+			}
+			upstreamPath = dialect.EndpointPath(upstreamDialect)
 		}
+		translated := upstreamDialect != clientDialect
 
-		rewritten, err := rewriteJSONModel(body, cand.UpstreamModel)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "failed to rewrite model field")
+		var rewritten []byte
+		var rewriteErr error
+		if translated {
+			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamDialect, body, cand.UpstreamModel)
+		} else {
+			rewritten, rewriteErr = rewriteJSONModel(body, cand.UpstreamModel)
+		}
+		if rewriteErr != nil {
+			rec.StatusCode = http.StatusBadRequest
+			rec.Error = rewriteErr.Error()
+			rec.DurationMs = time.Since(start).Milliseconds()
+			s.telemetry.RecordDecision(rec)
+			setMarvRouteHeaders(w.Header(), reqID, dec)
+			if translated {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("failed to translate %s request to %s: %v", clientDialect, upstreamDialect, rewriteErr))
+			} else {
+				writeJSONError(w, http.StatusBadRequest, "failed to rewrite model field")
+			}
 			return
 		}
 
@@ -422,9 +446,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			rec.Attempts = attempts
 
 			attemptCtx, attemptCancel := s.attemptContext(r.Context(), ins.Stream)
-			upstreamURL := cand.ProviderCfg.BaseURLFor(clientDialect) + endpointPath
-			// Record where this attempt is really sent: a provider may serve a second
-			// dialect from a different URL, so the provider ID alone does not say.
+			upstreamURL := cand.ProviderCfg.BaseURLFor(upstreamDialect) + upstreamPath
+			// Record where this attempt is really sent and which wire dialect it speaks:
+			// a provider may serve a second dialect from a different URL, or require translation.
+			rec.UpstreamDialect = upstreamDialect
+			rec.Translated = translated
 			rec.UpstreamHost = upstreamHost(upstreamURL)
 			upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
 			if err != nil {
@@ -438,12 +464,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if accept := r.Header.Get("Accept"); accept != "" {
 				upReq.Header.Set("Accept", accept)
 			}
-			if clientDialect == "anthropic" {
-				copyAnthropicHeaders(upReq.Header, r.Header)
+			if upstreamDialect == dialect.Anthropic {
+				if translated {
+					upReq.Header.Set("anthropic-version", "2023-06-01")
+				} else {
+					copyAnthropicHeaders(upReq.Header, r.Header)
+				}
 			}
 			// Inject upstream key (or strip completely for keyless providers).
 			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
-			setUpstreamKey(upReq.Header, cand.ProviderCfg, clientDialect, upKey)
+			setUpstreamKey(upReq.Header, cand.ProviderCfg, upstreamDialect, upKey)
 
 			client := s.nonStreamClient
 			if ins.Stream {
@@ -491,7 +521,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 
 			// 404/405 are relayed as-is, so this is the only place a wrongly declared dialect shows up.
-			s.noteDeclaredDialectUnsupported(cand.ProviderID, cand.ProviderCfg, clientDialect, upstreamURL, upResp.StatusCode)
+			s.noteDeclaredDialectUnsupported(cand.ProviderID, cand.ProviderCfg, upstreamDialect, upstreamURL, upResp.StatusCode)
 
 			// Pre-first-byte retryable status check (401/402/408/429/5xx/529).
 			if isRetryableStatus(upResp.StatusCode) {
@@ -506,6 +536,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				lastRespStatus = upResp.StatusCode
 				lastRespBody = errBody
 				lastRespHeaders = respHeaders
+				lastRespDialect = upstreamDialect
 				lastErr = fmt.Errorf("upstream HTTP %d", upResp.StatusCode)
 
 				// 429/401/402 are owned by the catalog (Retry-After + key quarantine) and do NOT feed
@@ -525,10 +556,98 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 			isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 			if isSSE {
+				reader := bufio.NewReaderSize(upResp.Body, 32*1024)
+				rewriteModel := ""
+				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
+					rewriteModel = dec.RequestedModel
+				}
+
+				if translated {
+					tr, trErr := dialect.NewStreamTranslator(upstreamDialect, clientDialect, rewriteModel)
+					if trErr != nil {
+						stopTTFTTimer()
+						upResp.Body.Close()
+						attemptCancel()
+						candOutcome = router.OutcomeModelError
+						candFailReason = "stream_translator_error"
+						lastErr = trErr
+						break
+					}
+					sseReader := dialect.NewSSEReader(reader, 2*1024*1024)
+					initialFrames, firstDataTTFT, firstContentTTFT, preErr := readInitialTranslatedSSE(sseReader, tr, attemptStart)
+					ttftFired := stopTTFTTimer()
+					if preErr == nil && ttftFired {
+						preErr = errTTFTTimeout
+					}
+					if preErr != nil {
+						upResp.Body.Close()
+						attemptCancel()
+						if r.Context().Err() != nil {
+							releaseBreaker(0, router.OutcomeAborted, "")
+							rec.StatusCode = 499
+							rec.Error = "client disconnected"
+							rec.DurationMs = time.Since(start).Milliseconds()
+							s.telemetry.RecordDecision(rec)
+							return
+						}
+						if ttftFired {
+							candOutcome = router.OutcomeModelError
+							candFailReason = "ttft_timeout"
+							lastErr = errTTFTTimeout
+						} else {
+							s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, preErr)
+							candOutcome = router.OutcomeModelError
+							candFailReason = "empty_stream"
+							lastErr = preErr
+						}
+						break
+					}
+
+					// First translated SSE frame arrived — commit boundary reached!
+					if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+						s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+						s.router.CommitSessionPin(dec, cand.CanonicalID)
+					}
+					rec.UpstreamProvider = cand.ProviderID
+					rec.UpstreamModel = cand.UpstreamModel
+					rec.StatusCode = upResp.StatusCode
+
+					copySafeResponseHeaders(w.Header(), upResp.Header)
+					w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+					setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("X-Accel-Buffering", "no")
+					w.WriteHeader(upResp.StatusCode)
+
+					finalTTFT, streamErr := s.streamTranslatedSSE(r.Context(), attemptCancel, attemptStart, w, sseReader, tr, initialFrames, firstDataTTFT, firstContentTTFT)
+					upResp.Body.Close()
+					attemptCancel()
+
+					if finalTTFT > 0 {
+						rec.TTFTMs = finalTTFT.Milliseconds()
+					}
+					if streamErr != nil {
+						if r.Context().Err() != nil {
+							releaseBreaker(finalTTFT, router.OutcomeAborted, "")
+							rec.StatusCode = 499
+							rec.Error = "client disconnected mid-stream"
+						} else {
+							releaseBreaker(finalTTFT, router.OutcomeModelError, "stream_error")
+							rec.StatusCode = http.StatusBadGateway
+							rec.Error = streamErr.Error()
+							s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, streamErr)
+						}
+					} else {
+						releaseBreaker(finalTTFT, router.OutcomeSuccess, "")
+					}
+					rec.DurationMs = time.Since(start).Milliseconds()
+					s.telemetry.RecordDecision(rec)
+					return
+				}
+
 				// Hold downstream commit until the first SSE `data:` line arrives within the pre-commit
 				// TTFT deadline so a stalled first token can still fall back cleanly instead of writing
 				// HTTP 200 with an empty body!
-				reader := bufio.NewReaderSize(upResp.Body, 32*1024)
 				initialLines, firstDataTTFT, firstContentTTFT, preErr := readInitialSSEEvent(reader, attemptStart, clientDialect)
 				// If the deadline fired in the instant between the first event arriving and the
 				// timer being disarmed, the attempt context is already cancelled: treat it as a
@@ -577,10 +696,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				w.Header().Set("X-Accel-Buffering", "no")
 				w.WriteHeader(upResp.StatusCode)
 
-				rewriteModel := ""
-				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
-					rewriteModel = dec.RequestedModel
-				}
 				// Flush buffered initial lines and stream the remainder strictly under stream_idle.
 				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect)
 				upResp.Body.Close()
@@ -620,10 +735,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				lastErr = errTTFTTimeout
 				break
 			}
-			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
-				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
-				s.router.CommitSessionPin(dec, cand.CanonicalID)
-			}
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel
 			rec.StatusCode = upResp.StatusCode
@@ -655,17 +766,48 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
 				return
 			}
+			if translated {
+				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+					responseModel := ""
+					if dec.ResponseModelMode == "requested" {
+						responseModel = dec.RequestedModel
+					}
+					translatedBody, tErr := dialect.TranslateResponse(upstreamDialect, clientDialect, respBody, responseModel)
+					if tErr != nil {
+						releaseBreaker(0, router.OutcomeModelError, "response_translation_error")
+						rec.StatusCode = http.StatusBadGateway
+						rec.Error = fmt.Sprintf("failed to translate %s response to %s: %v", upstreamDialect, clientDialect, tErr)
+						rec.DurationMs = time.Since(start).Milliseconds()
+						s.telemetry.RecordDecision(rec)
+						setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
+						writeJSONError(w, http.StatusBadGateway, "upstream response could not be translated")
+						return
+					}
+					respBody = translatedBody
+				} else {
+					respBody = dialect.TranslateError(upstreamDialect, clientDialect, upResp.StatusCode, respBody)
+				}
+			}
+
+			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+				s.router.CommitSessionPin(dec, cand.CanonicalID)
+			}
+
 			// Non-streaming total latency is not first-token latency; pass 0 for TTFT breaker evaluation.
 			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
 			releaseBreaker(0, router.OutcomeSuccess, "")
 
-			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
+			if !translated && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && dec.ResponseModelMode == "requested" {
 				if patched, err := rewriteJSONModel(respBody, dec.RequestedModel); err == nil {
 					respBody = patched
 				}
 			}
 			rec.ResponseBodyDebug = s.telemetry.SanitizeDebugBody(respBody, redactDebug, auth.VirtualKey.DebugLogging)
 			copySafeResponseHeaders(w.Header(), upResp.Header)
+			if translated {
+				w.Header().Set("Content-Type", "application/json")
+			}
 			setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 			w.WriteHeader(upResp.StatusCode)
 			_, _ = w.Write(respBody)
@@ -699,6 +841,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		rec.DurationMs = time.Since(start).Milliseconds()
 		s.telemetry.RecordDecision(rec)
 		copySafeResponseHeaders(w.Header(), lastRespHeaders)
+		if lastRespDialect != "" && lastRespDialect != clientDialect {
+			lastRespBody = dialect.TranslateError(lastRespDialect, clientDialect, lastRespStatus, lastRespBody)
+			w.Header().Set("Content-Type", "application/json")
+		}
 		w.WriteHeader(lastRespStatus)
 		_, _ = w.Write(lastRespBody)
 		return
@@ -870,6 +1016,136 @@ func (d *ttftDeadline) Stop() bool {
 		d.timer = nil
 	}
 	return d.fired
+}
+
+// readInitialTranslatedSSE reads upstream SSE events and feeds them through tr until
+// at least one downstream SSE frame is produced (before HTTP 200 is committed), enabling
+// pre-commit fallback on TTFT timeouts or empty/broken streams while ignoring keepalives.
+func readInitialTranslatedSSE(
+	sseReader *dialect.SSEReader,
+	tr dialect.StreamTranslator,
+	attemptStart time.Time,
+) (initialFrames [][]byte, firstDataTTFT time.Duration, firstContentTTFT time.Duration, err error) {
+	for {
+		evName, data, rErr := sseReader.Next()
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return nil, 0, 0, errors.New("upstream SSE stream closed before first data event")
+			}
+			return nil, 0, 0, rErr
+		}
+		frames, hasContent, fErr := tr.Feed(evName, data)
+		if fErr != nil {
+			return nil, 0, 0, fErr
+		}
+		if len(frames) > 0 {
+			elapsed := time.Since(attemptStart)
+			if elapsed <= 0 {
+				elapsed = time.Nanosecond
+			}
+			firstDataTTFT = elapsed
+			if hasContent {
+				firstContentTTFT = elapsed
+			}
+			return frames, firstDataTTFT, firstContentTTFT, nil
+		}
+	}
+}
+
+// streamTranslatedSSE writes buffered initial translated frames, then incrementally translates
+// and flushes the rest of the upstream SSE stream under stream_idle while measuring content TTFT.
+func (s *Server) streamTranslatedSSE(
+	ctx context.Context,
+	cancelAttempt context.CancelFunc,
+	attemptStart time.Time,
+	w http.ResponseWriter,
+	sseReader *dialect.SSEReader,
+	tr dialect.StreamTranslator,
+	initialFrames [][]byte,
+	firstDataTTFT time.Duration,
+	firstContentTTFT time.Duration,
+) (time.Duration, error) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{}) // disable write deadline for long-running SSE streams
+
+	pickTTFT := func() time.Duration {
+		if firstContentTTFT > 0 {
+			return firstContentTTFT
+		}
+		return firstDataTTFT
+	}
+
+	writeFrames := func(frames [][]byte) error {
+		if len(frames) == 0 {
+			return nil
+		}
+		for _, frame := range frames {
+			if _, wErr := w.Write(frame); wErr != nil {
+				return wErr
+			}
+		}
+		_ = rc.Flush()
+		return nil
+	}
+
+	if wErr := writeFrames(initialFrames); wErr != nil {
+		return pickTTFT(), wErr
+	}
+
+	var idleTimer *time.Timer
+	idleTimedOut := make(chan struct{}, 1)
+	if s.streamIdleTTL > 0 {
+		idleTimer = time.AfterFunc(s.streamIdleTTL, func() {
+			select {
+			case idleTimedOut <- struct{}{}:
+			default:
+			}
+			cancelAttempt()
+		})
+		defer idleTimer.Stop()
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return pickTTFT(), ctx.Err()
+		}
+		evName, data, rErr := sseReader.Next()
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				finalFrames, finErr := tr.Finish()
+				if finErr != nil {
+					return pickTTFT(), finErr
+				}
+				if wErr := writeFrames(finalFrames); wErr != nil {
+					return pickTTFT(), wErr
+				}
+				return pickTTFT(), nil
+			}
+			select {
+			case <-idleTimedOut:
+				return pickTTFT(), errStreamIdleTimeout
+			default:
+			}
+			return pickTTFT(), rErr
+		}
+		if idleTimer != nil {
+			idleTimer.Reset(s.streamIdleTTL)
+		}
+		frames, hasContent, fErr := tr.Feed(evName, data)
+		if fErr != nil {
+			return pickTTFT(), fErr
+		}
+		if hasContent && firstContentTTFT == 0 {
+			elapsed := time.Since(attemptStart)
+			if elapsed <= 0 {
+				elapsed = time.Nanosecond
+			}
+			firstContentTTFT = elapsed
+		}
+		if wErr := writeFrames(frames); wErr != nil {
+			return pickTTFT(), wErr
+		}
+	}
 }
 
 // readInitialSSEEvent buffers lines until the first `data:` line arrives (before
