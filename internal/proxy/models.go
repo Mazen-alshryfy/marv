@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
@@ -22,6 +23,8 @@ const (
 
 // maxModelsPageLimit mirrors the Anthropic Models API's upper bound for limit.
 const maxModelsPageLimit = 1000
+
+const localOnlySuffix = ":local-only"
 
 // modelObject is one entry of GET /v1/models and the body of
 // GET /v1/models/{id}. It is a superset of the OpenAI Model object
@@ -56,8 +59,9 @@ type modelObject struct {
 	// marv annotations.
 	MarvStatus       catalog.HealthStatus `json:"marv_status"`
 	MarvStatusReason string               `json:"marv_status_reason,omitempty"`
-	// MarvVariantOf links a serving-tier variant (e.g. OpenRouter's ":free") back
-	// to its base model's canonical ID; absent for non-variant models.
+	// MarvVariantOf links a variant (an upstream serving-tier variant such as
+	// OpenRouter's ":free", or a synthesized ":local-only" entry) back to its
+	// base model's canonical ID; absent for non-variant models.
 	MarvVariantOf    string               `json:"marv_variant_of,omitempty"`
 	MarvLocal        bool                 `json:"marv_local"`
 	MarvVirtual      bool                 `json:"marv_virtual"`
@@ -112,11 +116,41 @@ func newModelObject(e *catalog.ModelEntry) modelObject {
 	}
 }
 
-// visibleModels returns the exposed catalog entries the key may see, sorted
-// by ID (the order catalog.ListExposed guarantees).
+func newLocalOnlyModelObject(e *catalog.ModelEntry) modelObject {
+	obj := newModelObject(e)
+	obj.ID = e.ID + localOnlySuffix
+	obj.DisplayName = obj.ID
+	obj.MarvVariantOf = e.ID
+	obj.MarvLocal = true
+	return obj
+}
+
+// isLocalOnlyEligible reports whether an exposed catalog entry can serve
+// `:local-only` requests: any local real model, or any virtual model that still
+// has a statically reachable local candidate after `:local-only` pruning.
+// Entries whose ID already ends in `:local-only` are never re-suffixed.
+func isLocalOnlyEligible(e *catalog.ModelEntry, snap *router.Snapshot) bool {
+	if strings.HasSuffix(e.ID, localOnlySuffix) {
+		return false
+	}
+	if e.Virtual {
+		return snap != nil && snap.VirtualModelLocalCapable(e.ID)
+	}
+	return e.Local
+}
+
+// visibleModels returns the exposed catalog entries the key may see — plus
+// synthesized `:local-only` variants for local real models and local-capable
+// virtual models — sorted by ID.
 func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []modelObject {
 	entries := s.catalog.ListExposed()
-	data := make([]modelObject, 0, len(entries))
+	snap := auth.Snapshot()
+	if snap == nil && s.router != nil {
+		snap = s.router.Snapshot()
+	}
+
+	filtered := make([]*catalog.ModelEntry, 0, len(entries))
+	emittedIDs := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
 		if !auth.AllowsModel(e.ID) {
 			continue
@@ -124,6 +158,12 @@ func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []mode
 		if healthyOnly && e.Status != catalog.StatusHealthy {
 			continue
 		}
+		filtered = append(filtered, e)
+		emittedIDs[e.ID] = struct{}{}
+	}
+
+	data := make([]modelObject, 0, len(filtered))
+	for _, e := range filtered {
 		obj := newModelObject(e)
 		// Never hand a key a link to a base model it may not itself see: the
 		// variant annotation must not reveal IDs absent from this key's own
@@ -132,7 +172,18 @@ func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []mode
 			obj.MarvVariantOf = ""
 		}
 		data = append(data, obj)
+
+		if isLocalOnlyEligible(e, snap) {
+			if _, exists := emittedIDs[e.ID+localOnlySuffix]; !exists {
+				data = append(data, newLocalOnlyModelObject(e))
+			}
+		}
 	}
+
+	// Re-sort so paginateModels's binary search stays exact: ':' (0x3A) sorts
+	// after '-' (0x2D) and '/', so "<id>:local-only" can sort after sibling IDs
+	// such as "<id>-2".
+	sort.Slice(data, func(i, j int) bool { return data[i].ID < data[j].ID })
 	return data
 }
 

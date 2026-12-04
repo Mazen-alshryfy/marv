@@ -39,6 +39,14 @@ type AuthResult struct {
 	compiledKey  *compiledVirtualKey
 }
 
+// Snapshot returns the immutable routing snapshot this AuthResult is pinned to.
+func (a *AuthResult) Snapshot() *Snapshot {
+	if a == nil {
+		return nil
+	}
+	return a.snapshot
+}
+
 // AllowsModel reports whether the authenticated virtual key permits requesting modelID.
 func (a *AuthResult) AllowsModel(modelID string) bool {
 	if a == nil || a.compiledKey == nil || len(a.compiledKey.allowedModels) == 0 {
