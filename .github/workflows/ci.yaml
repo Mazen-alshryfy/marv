@@ -298,7 +298,10 @@ jobs:
           # The deleted hand-move discipline used to validate the format for
           # free; do it explicitly, so a wrong shape fails here with a named
           # reason instead of as an opaque 404 or a weird local filename.
-          if ! printf '%s' "${SHELLCHECK_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # Here-string, not a pipe: under pipefail `printf | grep -q` can
+          # race (SC2337, new in shellcheck 0.12.0) -- same reasoning as the
+          # version check in _chart.yaml's Install helm step.
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"${SHELLCHECK_VERSION}"; then
             echo "::error::SHELLCHECK_VERSION must be a bare X.Y.Z semver (no leading v); got '${SHELLCHECK_VERSION}'"
             exit 1
           fi
