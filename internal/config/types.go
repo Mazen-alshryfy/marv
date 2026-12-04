@@ -77,8 +77,10 @@ func (p PrometheusConfig) IsEnabled() bool {
 }
 
 type OTLPConfig struct {
-	Enabled  bool   `yaml:"enabled"`
-	Endpoint string `yaml:"endpoint"`
+	Enabled     bool              `yaml:"enabled"`
+	Endpoint    string            `yaml:"endpoint"`
+	ServiceName string            `yaml:"service_name"`
+	Headers     map[string]string `yaml:"headers"`
 }
 
 type ControlPlaneConfig struct {
@@ -205,6 +207,17 @@ type ProviderConfig struct {
 	Aliases             []AliasRule                  `yaml:"aliases"`
 	DefaultCapabilities *Capabilities                `yaml:"default_capabilities"`
 	Models              map[string]*ModelOverrideCfg `yaml:"models"`
+	// EmbeddedCapabilities controls whether marv's offline capability table for
+	// well-known models (internal/catalog/capabilities_table.yaml) seeds this
+	// provider's models. Defaults to true; false leaves only declared and
+	// discovered capabilities.
+	EmbeddedCapabilities *bool `yaml:"embedded_capabilities"`
+}
+
+// UseEmbeddedCapabilities reports whether the offline capability table applies to
+// this provider (default true).
+func (p *ProviderConfig) UseEmbeddedCapabilities() bool {
+	return p.EmbeddedCapabilities == nil || *p.EmbeddedCapabilities
 }
 
 type AliasRule struct {

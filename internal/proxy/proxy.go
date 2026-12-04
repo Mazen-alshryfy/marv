@@ -295,9 +295,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		errors.Is(routeErr, config.ErrUnknownModifier) ||
 		strings.Contains(strings.ToLower(ins.Model), ":local")
 
+	tc := s.telemetry.StartTrace(r.Header.Get("traceparent"))
 	rec := telemetry.DecisionRecord{
 		Timestamp:        start.UTC(),
 		RequestID:        reqID,
+		TraceID:          tc.TraceID,
+		SpanID:           tc.SpanID,
+		ParentSpanID:     tc.ParentSpanID,
+		TraceNotSampled:  !tc.Sampled,
 		VirtualKeyID:     auth.VirtualKeyID,
 		RequestedModel:   ins.Model,
 		ClientDialect:    clientDialect,
@@ -904,6 +909,20 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 	rec.ClassifierChoice = dec.ClassifierChoice
 	rec.ClassifierError = dec.ClassifierError
 	rec.ClassifierMs = dec.ClassifierLatency.Milliseconds()
+	rec.ClassifierHops = nil
+	for _, h := range dec.Hops {
+		if h.ClassifierModel == "" || h.ClassifierStart.IsZero() {
+			continue // no classifier ran on this hop (e.g. a sticky-session hit)
+		}
+		rec.ClassifierHops = append(rec.ClassifierHops, telemetry.ClassifierHop{
+			VirtualModel: h.VirtualModel,
+			Model:        h.ClassifierModel,
+			Choice:       h.ClassifierChoice,
+			Error:        h.ClassifierError,
+			Start:        h.ClassifierStart,
+			Latency:      h.ClassifierLatency,
+		})
+	}
 	rec.UsedCatchAll = dec.UsedCatchAll
 }
 

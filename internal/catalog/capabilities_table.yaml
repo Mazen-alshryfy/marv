@@ -1,0 +1,404 @@
+# Offline embedded capability table for well-known released models (spec §2.1).
+#
+# Rules are evaluated in order (first match wins) against the lowercased model ID
+# and its basename after the last '/', with OpenRouter routing tags that do not
+# change the model (':free', ':beta', ':nitro', ':floor', ':online', ':exacto')
+# stripped. For 'claude-' IDs, OpenRouter's dotted versions ('claude-opus-4.5')
+# are also tried in Anthropic's dashed form ('claude-opus-4-5').
+#
+# Matching is deliberately narrow: exact IDs and dated snapshots, never an
+# open-ended family wildcard that would also claim later releases or other
+# variants (audio, TTS, image, omni, embed). A model the table does not name
+# returns nil, so capability checks fail open for it.
+#
+# Only `false` values and token limits can make marv reject a request (see
+# catalog.CheckCapabilities), so:
+#   - every rule names a `source` (vendor doc or model card, checked 2026-12-03);
+#   - token limits appear only for hosted vendor APIs, where the vendor publishes
+#     one number. Open-weights rows carry no limits: they depend on how the
+#     model is served, so they come from discovery or config;
+#   - `vision: false` appears only where the source lists text-only input;
+#   - max_input_tokens is never set here (the vendors publish one context window).
+#
+# Precedence in catalog.resolveCaps (lowest -> highest):
+#   1. This offline embedded table (looked up by the upstream model ID only,
+#      never by an alias name; skipped entirely with
+#      `embedded_capabilities: false` on the provider)
+#   2. Provider default_capabilities
+#   3. Runtime-discovered metadata (llama.cpp /props, vLLM /v1/models max_model_len)
+#   4. Per-model config overrides (providers.<id>.models.<model>.capabilities)
+# The table's token limits are dropped as a set when the provider is
+# `local: true` or when any higher layer sets any token limit, so limits from
+# different sources are never mixed.
+#
+# Hosted-vendor rows (Anthropic, OpenAI, Google) are only for models the vendor
+# currently serves under that ID on its own first-party API. Retired, shut-down
+# and rerouted IDs (an ID that still answers but is served by a different model)
+# are removed; partner platforms (Bedrock, Vertex) do not keep a row alive.
+# Deprecated models with an announced retirement date stay until that date, which
+# is noted on the row; one whose shutdown is days away may be dropped early.
+# Verification-gated models (e.g. Claude Mythos) are not listed.
+# Open-weights rows have no vendor retirement and are not subject to this.
+#
+# `examples` are IDs that must select this rule (and not an earlier one); the
+# tests enforce it.
+models:
+  # --- Anthropic Claude ---
+  # IDs: https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions
+  # From the 4.6 generation on, IDs are dateless pinned snapshots: no dated forms
+  # are published, so these rules are exact IDs. Each model page gives 1M context,
+  # 128K max output (synchronous Messages API), "Text and images -> text" input,
+  # and adaptive thinking; all are listed as supporting structured outputs at
+  # https://platform.claude.com/docs/en/build-with-claude/structured-outputs.
+  - match: "claude-fable-5-2"
+    source: https://platform.claude.com/docs/en/models/fable-5-2/overview
+    examples: ["claude-fable-5-2", "anthropic/claude-fable-5.2"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-fable-5-1"
+    source: https://platform.claude.com/docs/en/models/fable-5-1/overview
+    examples: ["claude-fable-5-1"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-fable-5"
+    source: https://platform.claude.com/docs/en/models/fable-5/overview
+    examples: ["claude-fable-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-5-5"
+    source: https://platform.claude.com/docs/en/models/opus-5-5/overview
+    examples: ["claude-opus-5-5", "anthropic/claude-opus-5.5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-sonnet-5-5"
+    source: https://platform.claude.com/docs/en/models/sonnet-5-5/overview
+    examples: ["claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-haiku-5-5"
+    source: https://platform.claude.com/docs/en/models/haiku-5-5/overview
+    examples: ["claude-haiku-5-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-5"
+    source: https://platform.claude.com/docs/en/models/opus-5/overview
+    examples: ["claude-opus-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-sonnet-5"
+    source: https://platform.claude.com/docs/en/models/sonnet-5/overview
+    examples: ["claude-sonnet-5", "anthropic/claude-sonnet-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-4-8"
+    source: https://platform.claude.com/docs/en/models/opus-4-8/overview
+    examples: ["claude-opus-4-8", "anthropic/claude-opus-4.8"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-4-7"
+    source: https://platform.claude.com/docs/en/models/opus-4-7/overview
+    examples: ["claude-opus-4-7"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-4-6"
+    source: https://platform.claude.com/docs/en/about-claude/models/overview
+    examples: ["claude-opus-4-6", "anthropic/claude-opus-4.6"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-sonnet-4-6"
+    source: https://platform.claude.com/docs/en/about-claude/models/overview
+    examples: ["claude-sonnet-4-6", "anthropic/claude-sonnet-4.6"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  # Deprecated 2026-11-23; retires 2027-01-22 (incl. the dateless alias). Remove then.
+  - match: "{claude-opus-4-5,claude-opus-4-5-????????,claude-opus-4-5@????????}"
+    source: https://platform.claude.com/docs/en/about-claude/models/overview
+    examples: ["claude-opus-4-5", "claude-opus-4-5-20251101", "anthropic/claude-opus-4.5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_output_tokens: 64000
+
+  - match: "{claude-haiku-4-5,claude-haiku-4-5-????????,claude-haiku-4-5@????????}"
+    source: https://platform.claude.com/docs/en/about-claude/models/overview
+    examples: ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-haiku-4-5@20251001"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_output_tokens: 64000
+
+  # --- OpenAI ---
+  # Deprecated 2026-10-14; gpt-4.1-mini-2025-04-14 shuts down 2027-01-14 (https://developers.openai.com/api/docs/deprecations).
+  # The dateless alias is not listed separately there; its model page marks it deprecated. Remove then.
+  - match: "{gpt-4.1-mini,gpt-4.1-mini-2025-04-14}"
+    source: https://developers.openai.com/api/docs/models/gpt-4.1-mini
+    examples: ["gpt-4.1-mini", "gpt-4.1-mini-2025-04-14"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 1047576
+      max_output_tokens: 32768
+
+  # Deprecated 2026-10-14; gpt-4.1-2025-04-14 shuts down 2027-01-14 (https://developers.openai.com/api/docs/deprecations).
+  # The dateless alias is not listed separately there; its model page marks it deprecated. Remove then.
+  - match: "{gpt-4.1,gpt-4.1-2025-04-14}"
+    source: https://developers.openai.com/api/docs/models/gpt-4.1
+    examples: ["gpt-4.1", "gpt-4.1-2025-04-14"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 1047576
+      max_output_tokens: 32768
+
+  # Deprecated 2026-10-14; gpt-4o-mini-2024-07-18 shuts down 2027-01-14 (https://developers.openai.com/api/docs/deprecations).
+  # The dateless alias is not listed separately there; its model page marks it deprecated. Remove then.
+  - match: "{gpt-4o-mini,gpt-4o-mini-2024-07-18}"
+    source: https://developers.openai.com/api/docs/models/gpt-4o-mini
+    examples: ["gpt-4o-mini", "gpt-4o-mini-2024-07-18"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_output_tokens: 16384
+
+  # gpt-4o-2024-05-13 is left out: shut down, and the doc gives no per-snapshot limit.
+  # Deprecated 2026-10-14; the 2024-08-06 / 2024-11-20 snapshots shut down 2027-01-14 (https://developers.openai.com/api/docs/deprecations).
+  # The dateless alias is not listed separately there; its model page marks it deprecated. Remove then.
+  - match: "{gpt-4o,gpt-4o-2024-08-06,gpt-4o-2024-11-20}"
+    source: https://developers.openai.com/api/docs/models/gpt-4o
+    examples: ["gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_output_tokens: 16384
+
+  # --- Google Gemini ---
+  # No rows (checked 2026-12-03): gemini-2.0-flash is shut down
+  # (https://aistudio.google.com/docs/models/gemini-2.0-flash), and requests to
+  # gemini-2.5-pro / gemini-2.5-flash are rerouted to newer models
+  # (https://aistudio.google.com/docs/models/gemini-2.5-pro, .../gemini-2.5-flash),
+  # which the owner counts as retired.
+
+  # --- Open-weights models: capability flags only, no token limits ---
+
+  # DeepSeek R1 and its distills: text-only reasoning models. The moving API
+  # aliases deepseek-chat / deepseek-reasoner and V3.1+ releases are not matched.
+  - match: "{deepseek-r1,deepseek-r1-0528*,deepseek-r1-distill-*,deepseek-r1:*}"
+    source: https://huggingface.co/deepseek-ai/DeepSeek-R1
+    examples: ["deepseek/deepseek-r1:free", "deepseek-r1-0528", "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B", "deepseek-r1:8b"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+
+  - match: "{deepseek-v3,deepseek-v3-0324}"
+    source: https://huggingface.co/deepseek-ai/DeepSeek-V3-0324
+    examples: ["deepseek-ai/DeepSeek-V3", "deepseek/deepseek-v3-0324"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+
+  # Qwen 2.5. Omni, Math and other variants are not matched.
+  - match: "qwen2.5-vl-*"
+    source: https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct
+    examples: ["Qwen/Qwen2.5-VL-7B-Instruct-AWQ"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  - match: "qwen2.5-coder-{0.5b,1.5b,3b,7b,14b,32b}*"
+    source: https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct
+    examples: ["Qwen/Qwen2.5-Coder-32B-Instruct-Q4_K_M"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  - match: "qwen2.5-{0.5b,1.5b,3b,7b,14b,32b,72b}*"
+    source: https://huggingface.co/Qwen/Qwen2.5-72B-Instruct
+    examples: ["Qwen/Qwen2.5-72B-Instruct", "qwen2.5-7b-instruct"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  # Qwen 3. Omni and other variants are not matched.
+  - match: "qwen3-vl-*"
+    source: https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct
+    examples: ["Qwen/Qwen3-VL-8B-Instruct"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+
+  - match: "qwen3-coder-{30b,480b}*"
+    source: https://huggingface.co/Qwen/Qwen3-Coder-480B-A35B-Instruct
+    examples: ["Qwen/Qwen3-Coder-30B-A3B-Instruct", "qwen/qwen3-coder-480b-a35b-instruct"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  - match: "qwen3-{0.6b,1.7b,4b,8b,14b,32b,30b-a3b,235b-a22b}*"
+    source: https://huggingface.co/Qwen/Qwen3-32B
+    examples: ["Qwen/Qwen3-32B-AWQ", "qwen3-30b-a3b", "Qwen/Qwen3-235B-A22B"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+
+  # --- Meta Llama ---
+  - match: "{llama-4-scout-*,llama-4-maverick-*}"
+    source: https://huggingface.co/meta-llama/Llama-4-Scout-17B-16E-Instruct
+    examples: ["meta-llama/Llama-4-Scout-17B-16E-Instruct", "llama-4-maverick-17b-128e-instruct-fp8"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  # Text Llama 3.1 / 3.3 sizes only (not e.g. Llama-3.1-Nemotron-Nano-VL).
+  - match: "{llama-3.3-70b*,llama-3.1-8b*,llama-3.1-70b*,llama-3.1-405b*}"
+    source: https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct
+    examples: ["meta-llama/Llama-3.3-70B-Instruct-FP8", "meta-llama/llama-3.1-8b-instruct"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  # --- Mistral & Moonshot ---
+  # Mistral Large 2 only; Mistral Large 3 (mistral-large-2512) and later take images.
+  - match: "{mistral-large-2407,mistral-large-2411,mistral-large-instruct-2407,mistral-large-instruct-2411}"
+    source: https://huggingface.co/mistralai/Mistral-Large-Instruct-2411
+    examples: ["mistral-large-2411", "mistralai/Mistral-Large-Instruct-2411"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  # Devstral 1.x only ("text-only ... the vision encoder was removed"); Devstral 2 is not matched.
+  - match: "{devstral-small-2505,devstral-small-2507,devstral-medium-2507}"
+    source: https://huggingface.co/mistralai/Devstral-Small-2507
+    examples: ["devstral-small-2507", "mistralai/Devstral-Small-2505"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  # Codestral chat models only (not codestral-embed).
+  - match: "{codestral-2405,codestral-2501,codestral-2508,codestral-22b-v0.1}"
+    source: https://huggingface.co/mistralai/Codestral-22B-v0.1
+    examples: ["codestral-2508", "mistralai/Codestral-22B-v0.1"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+
+  # Kimi K2 (original and 0905 instruct) only; K2 Thinking and K2.5+ are not matched.
+  - match: "{kimi-k2,kimi-k2-0905,kimi-k2-instruct,kimi-k2-instruct-0905,kimi-k2-0711-preview,kimi-k2-0905-preview}"
+    source: https://huggingface.co/moonshotai/Kimi-K2-Instruct
+    examples: ["moonshotai/kimi-k2", "moonshotai/Kimi-K2-Instruct-0905"]
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
