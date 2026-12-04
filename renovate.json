@@ -2,11 +2,11 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
     "marv's Renovate config. It is read by the self-hosted Renovate in mwpastore/homelab (k8s/gitops/renovate/job/renovatejob.yaml): one RenovateJob per repository, `requireConfig: required`, so this file is what makes the repo scannable at all. Until that file gains a job with `discoveryFilters: [mwpastore/marv]`, nothing scans marv and this config is inert.",
-    "What is pinned where, and which manager moves it: actions carry a full commit SHA with a `# vX.Y.Z` comment (github-actions); `golang` and distroless carry tag + digest in the Dockerfile's `FROM`s (dockerfile) and in three workflow `container:` `image:` lines (github-actions, depType `container`); go.mod's requires and its `go` directive are exact (gomod); mise.toml pins `go` exactly and `shellcheck` (mise — the shellcheck entry is switched off again below, and the reason is there); scripts/lint.sh and scripts/audit.sh pin actionlint, govulncheck and an x/tools override as `module@version` (custom.regex below). Verified against renovate:45.14.1 with `--dry-run` (full lookups).",
+    "What is pinned where, and which manager moves it: actions carry a full commit SHA with a `# vX.Y.Z` comment (github-actions); `golang` and distroless carry tag + digest in the Dockerfile's `FROM`s (dockerfile) and in three workflow `container:` `image:` lines (github-actions, depType `container`); go.mod's requires and its `go` directive are exact (gomod); mise.toml pins `go` exactly and `shellcheck` (mise — dashboard approval only, see below); scripts/lint.sh and scripts/audit.sh pin actionlint, govulncheck and an x/tools override as `module@version`, and _chart.yaml's `helm-version` default pins helm (all custom.regex below). Verified against renovate:45.14.1 with `--dry-run` (full lookups); the helm and shellcheck notices with `--dry-run=extract` and `--dry-run=lookup`.",
     "`helm-values` and every other manager are switched off by the allowlist below. No `helm-values` in particular: charts/marv/values.yaml's `image.tag` is empty by design and is filled from `.Chart.AppVersion`, which CI stamps per build (`sha-<full sha>` on main, the release tag on a release); a Renovate-written tag there would contradict release.yaml, which refuses an explicit `chart-version` precisely because no image set would match it. Same argument for `git-submodules`: nothing here to manage.",
     "Assignees, not reviewers: the Renovate PAT is mwpastore's, and GitHub refuses a review request naming the PR's author.",
     "Weekly, all of it: one top-level `on monday` (UTC) schedule covers every group, a solo module major, and anything no rule below matches. `prHourlyLimit: 0` because the default (2 per clock hour; `config:recommended` does not change it) would let a single Monday run open only two of the five groups and push the rest to the next week, where they compete again; this file makes that independent of the homelab job's global config. `prConcurrentLimit` stays at its default of 10, well above five groups plus the odd major. `gomodTidy` because nothing in scripts/ or CI checks that go.mod/go.sum are tidy, so an untidy bot bump would otherwise merge green.",
-    "Two repo invariants decide the grouping. (1) scripts/lint.sh greps every `image:`/`FROM` naming golang and fails unless they are all ONE digest-pinned reference, so those four references must move in one PR — that is the `golang toolchain` group, and it is why the GitHub Actions group below matches depTypes rather than the manager. (2) Pins verified by a hand-copied sha256 — helm 4.2.4 (_chart.yaml) and shellcheck 0.11.0 (ci.yaml) — are deliberately outside Renovate's reach: it cannot recompute a tarball digest, and a PR that moves a version past a stale checksum is a red PR that teaches people to revert the bot. docs/CI.md's Pins section says where to refresh each one.",
+    "Two repo invariants decide the grouping. (1) scripts/lint.sh greps every `image:`/`FROM` naming golang and fails unless they are all ONE digest-pinned reference, so those four references must move in one PR — that is the `golang toolchain` group, and it is why the GitHub Actions group below matches depTypes rather than the manager. (2) Pins verified by a hand-copied sha256 — helm 4.2.4 (_chart.yaml) and shellcheck 0.11.0 (ci.yaml) — are moved by hand only: Renovate cannot recompute a tarball digest, and a PR that moves a version past a stale checksum is a red PR that teaches people to revert the bot. Renovate still looks them up, so a new release is listed under the dependency dashboard's Pending Approval and no branch exists until someone ticks it (`dependencyDashboardApproval`, rules below). docs/CI.md's Pins section says where to refresh each one.",
     "Two measurements from the verification run (renovate:45.14.1, `--dry-run`, full lookups), for whoever adds the RenovateJob and for anyone reading a skipped update: hub.docker.com answers 403 on `page=11` of `library/golang`'s tag list, so the job needs `dockerMaxPages: 10` like homelab's — the same limit Docker Hub applies to every caller — and the digest lookups still succeed under it. distroless `nonroot` is `unsupported/unversioned value` to the docker versioning, so its PRs are digest-only; that is the whole of what can be said about that tag automatically."
   ],
   "extends": [
@@ -30,12 +30,21 @@
     },
     {
       "description": [
-        "shellcheck is pinned twice and verified once: `mise.toml` (what a workstation runs) and ci.yaml's `Install shellcheck` step (what CI runs), the latter fetched by version and checked against a hand-copied sha256 with `sha256sum --check --strict`.",
-        "The mise manager sees only the first, so a bot PR could only ever half-move it. scripts/lint.sh fails when the two disagree (that check holds for a hand edit too), so such a PR would be red, not silently wrong — but a PR that cannot go green without a human re-taking the checksum is noise, not a reminder.",
-        "Off entirely, as the helm pin is: moving this one means editing both version strings and re-taking the checksum (`sha256sum` the release tarball; upstream publishes no sidecar, the release API's asset `digest` field is the cross-check). docs/CI.md's Pins section is the pointer."
+        "shellcheck is pinned twice and verified once: `mise.toml` (what a workstation runs) and ci.yaml's `Install shellcheck` step (what CI runs), the latter fetched by version and checked against a hand-copied sha256 with `sha256sum --check --strict`. The mise manager sees only the first.",
+        "Dashboard notice, not a PR: `dependencyDashboardApproval` lists a new release under the dependency dashboard's Pending Approval and creates no branch. Ticking that box DOES produce a PR, and it can never go green as Renovate writes it: it moves mise.toml only, so scripts/lint.sh fails the pin lockstep against ci.yaml's `SHELLCHECK_VERSION`, and the checksum beside that is still the old tarball's. Fix it by hand on the PR branch, or close it and do the hand move: both version strings, then re-take the checksum (`sha256sum` the release tarball; upstream publishes no sidecar, the release API's asset `digest` field is the cross-check). docs/CI.md's Pins section is the pointer."
       ],
+      "matchManagers": ["mise"],
       "matchDepNames": ["shellcheck"],
-      "enabled": false
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": [
+        "helm is pinned by version and sha256 in _chart.yaml's `Install helm` step: the `helm-version` input default (read by the custom manager below), a `!= \"<version>\"` guard in the step, and the amd64 checksum.",
+        "Dashboard notice, not a PR, for the same reason as shellcheck: a new release is listed under the dependency dashboard's Pending Approval and no branch is created. Ticking that box DOES produce a PR, and it fails the chart job as written: Renovate moves only the input default, so the step's guard refuses the mismatch, and the checksum is still the old tarball's. Fix it by hand on the PR branch, or close it and do the hand move: the default and the guard, then re-take the checksum (`curl -sSL https://get.helm.sh/helm-v<ver>-linux-amd64.tar.gz.sha256sum`, as the step comment says)."
+      ],
+      "matchManagers": ["custom.regex"],
+      "matchDepNames": ["helm/helm"],
+      "dependencyDashboardApproval": true
     },
     {
       "description": [
@@ -148,6 +157,17 @@
       "matchStrings": ["TOOLS_VERSION:-(?<currentValue>v\\d+\\.\\d+\\.\\d+)"],
       "depNameTemplate": "golang.org/x/tools",
       "datasourceTemplate": "go"
+    },
+    {
+      "customType": "regex",
+      "description": [
+        "helm's version: the `helm-version` input's `default:` in _chart.yaml, which is what every caller installs (none passes the input). Indentation-anchored so the match cannot run past the end of that input's block into another `default:`. Looked up as GitHub releases of helm/helm (tags are `vX.Y.Z`; get.helm.sh serves the same releases). Report-only: the rule above holds it to dashboard approval, because the step's guard and checksum have to move with it."
+      ],
+      "managerFilePatterns": ["/^\\.github/workflows/_chart\\.yaml$/"],
+      "matchStrings": ["\\n {6}helm-version:\\n(?: {8}.*\\n)*? {8}default: (?<currentValue>\\d+\\.\\d+\\.\\d+)\\n"],
+      "depNameTemplate": "helm/helm",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
     }
   ]
 }
