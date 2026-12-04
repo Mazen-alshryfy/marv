@@ -77,8 +77,10 @@ func (p PrometheusConfig) IsEnabled() bool {
 }
 
 type OTLPConfig struct {
-	Enabled  bool   `yaml:"enabled"`
-	Endpoint string `yaml:"endpoint"`
+	Enabled     bool              `yaml:"enabled"`
+	Endpoint    string            `yaml:"endpoint"`
+	ServiceName string            `yaml:"service_name"`
+	Headers     map[string]string `yaml:"headers"`
 }
 
 type ControlPlaneConfig struct {
