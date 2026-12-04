@@ -1533,11 +1533,18 @@ func (c *Catalog) resolveVirtualEntries(cfg *config.Config, models map[string]*M
 		}
 		if targetEntry != nil {
 			entry.CapabilitiesFrom = targetID
-			if spec.vm != nil && spec.vm.Capabilities != nil && targetEntry.Capabilities != nil {
-				c.warnVirtualCapOverrides(canon, targetID, targetEntry.Capabilities, spec.vm.Capabilities)
-			}
 		}
-		entry.Capabilities, entry.CapSources = resolveVirtualCaps(targetEntry, spec.vm)
+		// Warn against the *effective* inherited values (what remains after the
+		// embedded-table drop rules), not the raw target capabilities, so a stale
+		// table limit that is about to be dropped never triggers a spurious
+		// exceed warning.
+		var vmCaps *config.Capabilities
+		if spec.vm != nil {
+			vmCaps = spec.vm.Capabilities
+		}
+		var inherited *config.Capabilities
+		entry.Capabilities, entry.CapSources, inherited = resolveVirtualCaps(targetEntry, spec.vm)
+		c.warnVirtualCapOverrides(canon, targetID, inherited, vmCaps)
 		models[canon] = entry
 		return entry
 	}
@@ -1578,11 +1585,13 @@ func (c *Catalog) resolveCapsOnlyRealTarget(canonicalID string) *ModelEntry {
 	}
 }
 
-// warnVirtualCapOverrides logs once per distinct mismatch when a virtual
-// model's explicit capabilities override advertises a token limit higher than
-// its inherited target's limit. Virtual capabilities are advisory metadata
-// only, so advertising a wider window than the target supports can cause
-// discovery clients to oversize prompts and fail at dispatch.
+// warnVirtualCapOverrides logs at most once per (virtual model, target,
+// field) when a virtual model's explicit capabilities override advertises a
+// token limit higher than its effective inherited limit. The first observed
+// values are logged; later changes to the same field stay quiet, bounding the
+// dedupe set even under control-plane churn. Virtual capabilities are advisory
+// metadata only, so advertising a wider window than the target supports can
+// cause discovery clients to oversize prompts and fail at dispatch.
 func (c *Catalog) warnVirtualCapOverrides(vmID, targetID string, inherited, override *config.Capabilities) {
 	if c.logger == nil || inherited == nil || override == nil {
 		return
@@ -1591,7 +1600,7 @@ func (c *Catalog) warnVirtualCapOverrides(vmID, targetID string, inherited, over
 		if over == nil || inh == nil || *over <= *inh {
 			return
 		}
-		key := fmt.Sprintf("%s|%s|%s|%d>%d", vmID, targetID, field, *over, *inh)
+		key := vmID + "|" + targetID + "|" + field
 		if _, loaded := c.capWarned.LoadOrStore(key, struct{}{}); !loaded {
 			c.logger.Warn("virtual model capabilities override exceeds inherited target limit (advisory only; routing checks concrete targets fail-open)",
 				"virtual_model", vmID,
@@ -1614,7 +1623,10 @@ func (c *Catalog) warnVirtualCapOverrides(vmID, targetID string, inherited, over
 // to SourceModelConfig. If the override sets any token limit, inherited
 // embedded-table token limits are dropped as a set so table limits never mix
 // with operator limits. Returns (nil, nil) when no capability field is known.
-func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Capabilities, config.CapabilityProvenance) {
+// The third return value is a deep copy of the effective inherited capabilities
+// (after the drop rules, before the override merge) for callers comparing
+// override versus inherited values; nil when there was nothing to inherit.
+func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Capabilities, config.CapabilityProvenance, *config.Capabilities) {
 	var base *config.Capabilities
 	var prov config.CapabilityProvenance
 	if target != nil && target.Capabilities != nil {
@@ -1655,16 +1667,21 @@ func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Ca
 		}
 	}
 
+	var inherited *config.Capabilities
+	if base != nil {
+		inherited = base.Merge(nil)
+	}
+
 	if override != nil {
 		base, prov = base.MergeTraced(prov, override, config.CapabilitySource{Kind: config.SourceModelConfig})
 	}
 	if base == nil || len(base.SetFields()) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(prov) == 0 {
 		prov = nil
 	}
-	return base, prov
+	return base, prov, inherited
 }
 
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded

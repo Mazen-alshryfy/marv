@@ -98,6 +98,12 @@ virtual_providers:
           target: cloud/claude-haiku-4-5
         capabilities:
           context_window: 100000
+      simple_table_widen:
+        type: simple
+        route:
+          target: cloud/claude-haiku-4-5
+        capabilities:
+          context_window: 262144
       simple_explicit_from:
         type: simple
         capabilities_from: cloud/custom-large
@@ -286,6 +292,20 @@ virtual_providers:
 		t.Errorf("simple_table_override_ctx sources = %+v", tableOver.CapSources)
 	}
 
+	// 5b. Overriding context_window ABOVE a stale embedded-table limit must not
+	// warn: the table limits are dropped as a set, so nothing contradictory
+	// survives in the published entry (regression for the pre-drop comparison).
+	tableWiden, _ := cat.Get("virtual/simple_table_widen")
+	if tableWiden.Capabilities == nil || tableWiden.Capabilities.ContextWindow == nil || *tableWiden.Capabilities.ContextWindow != 262144 {
+		t.Fatalf("simple_table_widen ContextWindow = %+v", tableWiden.Capabilities)
+	}
+	if tableWiden.Capabilities.MaxInputTokens != nil || tableWiden.Capabilities.MaxOutputTokens != nil {
+		t.Errorf("embedded-table token limits must be dropped as a set, got %+v", tableWiden.Capabilities)
+	}
+	if strings.Contains(logBuf.String(), "virtual_model=virtual/simple_table_widen") {
+		t.Errorf("stale table limits dropped by the override must not trigger an exceed warning:\n%s", logBuf.String())
+	}
+
 	// 6. Simple model with explicit capabilities_from overrides default route.target.
 	expl, _ := cat.Get("virtual/simple_explicit_from")
 	if expl.CapabilitiesFrom != "cloud/custom-large" ||
@@ -359,5 +379,18 @@ virtual_providers:
 	if cClassAfter.CapabilitiesFrom != "vllm/qwen3.8-27b" ||
 		cClassAfter.Capabilities == nil || *cClassAfter.Capabilities.ContextWindow != 163840 {
 		t.Errorf("complex_from_class after ApplyConfig = %+v", cClassAfter)
+	}
+
+	// 12. Warn dedupe is bounded per (vm, target, field): raising the widened
+	// override further via the control plane must not log again.
+	widened := cfg.Clone()
+	*widened.VirtualProviders["virtual"].Models["simple_widen_ctx"].Capabilities.ContextWindow = 524288
+	cat.ApplyConfig(widened)
+	widenEntry, _ := cat.Get("virtual/simple_widen_ctx")
+	if widenEntry.Capabilities == nil || *widenEntry.Capabilities.ContextWindow != 524288 {
+		t.Errorf("simple_widen_ctx after widening = %+v", widenEntry.Capabilities)
+	}
+	if n := strings.Count(logBuf.String(), "virtual_model=virtual/simple_widen_ctx"); n != 1 {
+		t.Errorf("changed override values must stay deduplicated per field, got %d warns:\n%s", n, logBuf.String())
 	}
 }
