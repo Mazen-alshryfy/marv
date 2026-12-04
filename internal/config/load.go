@@ -13,7 +13,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-var envVarPattern = regexp.MustCompile(`\$\{env\.([A-Za-z_][A-Za-z0-9_]*)\}`)
+// envVarPattern matches `${env.NAME}`, and `$${env.NAME}`: the doubled dollar is the
+// escape, which yields the literal text `${env.NAME}` without looking NAME up (for prose
+// that mentions the syntax, such as a classifier example).
+var envVarPattern = regexp.MustCompile(`\$?\$\{env\.([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // LoadOptions customizes config loading (primarily for tests & dry-run linting).
 type LoadOptions struct {
@@ -21,7 +24,7 @@ type LoadOptions struct {
 	AllowMissingEnv bool
 }
 
-// LoadFile reads, expands `${env.VAR}`, decodes, applies defaults, and validates a YAML config file.
+// LoadFile reads, expands `${env.VAR}` (`$${env.VAR}` escapes it), decodes, applies defaults, and validates a YAML config file.
 func LoadFile(path string, opts LoadOptions) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -81,6 +84,9 @@ func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMi
 	if node.Kind == yaml.ScalarNode && strings.Contains(node.Value, "${env.") {
 		var missing []string
 		expanded := envVarPattern.ReplaceAllStringFunc(node.Value, func(match string) string {
+			if strings.HasPrefix(match, "$$") {
+				return match[1:] // escaped: keep the literal `${env.NAME}`
+			}
 			sub := envVarPattern.FindStringSubmatch(match)
 			name := sub[1]
 			val, ok := lookup(name)
