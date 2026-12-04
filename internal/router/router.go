@@ -721,10 +721,11 @@ func (r *Router) resolveComplex(
 	}
 
 	// High-water-mark floor: if escalating within the same complex virtual model under
-	// high_water_mark policy, never downgrade to a lower-index class than previously reached.
+	// high_water_mark policy (the default, so unset counts too), never downgrade to a lower-index
+	// class than previously reached. reclassify_on_trigger offers every eligible class instead.
 	// Note: classes are ordered from smallest/cheapest to largest/most capable per spec §2.8.
 	minClassIdx := -1
-	if escalatedPin != nil && escalatedPin.VirtualModelID == vmID && s.Cfg.Sessions.EscalationPolicy == "high_water_mark" {
+	if escalatedPin != nil && escalatedPin.VirtualModelID == vmID && s.Cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		minClassIdx = escalatedPin.ClassIndex
 	}
 

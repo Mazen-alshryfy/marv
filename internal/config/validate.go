@@ -41,8 +41,8 @@ func Validate(cfg *Config) error {
 	if err := validateDashboard(cfg.Dashboard, cfg.HasPlaceholderEnv); err != nil {
 		errs = append(errs, err)
 	}
-	if err := validateEscalationPolicy(cfg.Sessions.EscalationPolicy); err != nil {
-		errs = append(errs, err)
+	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
+		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
 	}
 	if len(cfg.VirtualKeys) == 0 && !cfg.Server.AllowAnonymous {
 		errs = append(errs, fmt.Errorf("no virtual_keys configured; define at least one virtual_key or set server.allow_anonymous: true to explicitly allow unauthenticated access"))

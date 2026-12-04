@@ -1,0 +1,86 @@
+# Mock Config: sticky-session escalation policies (Valid)
+# Classes are declared smallest/cheapest first, as high_water_mark requires.
+# The cheapest class (lite) has vision and a larger input budget than the
+# middle class (mid), so every kind of escalation trigger on a mid pin leaves
+# lite eligible: high_water_mark must prune it, reclassify_on_trigger may pick it.
+
+version: 1
+
+server:
+  allow_anonymous: false
+
+providers:
+  local:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://local.lan:8095
+    discover: true
+    models:
+      lite-vision-64k:
+        capabilities:
+          vision: true
+          tools: false
+          context_window: 65536
+          max_input_tokens: 60000
+          max_output_tokens: 4096
+      mid-text-16k:
+        capabilities:
+          vision: false
+          tools: true
+          context_window: 16384
+          max_input_tokens: 14000
+          max_output_tokens: 4096
+      catchall:
+        capabilities:
+          vision: false
+          tools: false
+          context_window: 32768
+          max_input_tokens: 28000
+          max_output_tokens: 4096
+
+  cloud:
+    type: anthropic
+    dialect: anthropic
+    local: false
+    keys:
+      - test-key
+    models:
+      big:
+        capabilities:
+          vision: true
+          tools: true
+          context_window: 200000
+          max_input_tokens: 180000
+          max_output_tokens: 16000
+
+virtual_keys:
+  tester:
+    name: Escalation Policy Test Key
+    key: test-secret
+
+virtual_providers:
+  virtual:
+    models:
+      escalation-lab:
+        type: complex
+        classifier:
+          target: local/lite-vision-64k
+        catch_all:
+          target: local/catchall
+        classes:
+          - name: lite
+            signals: ["Quick question"]
+            examples: ["What is 2+2?"]
+            route:
+              target: local/lite-vision-64k
+          - name: mid
+            signals: ["Tool-calling workflow"]
+            examples: ["Call get_weather for Chicago"]
+            route:
+              target: local/mid-text-16k
+          - name: big
+            signals: ["Hard problem"]
+            examples: ["Prove this lemma"]
+            route:
+              target: cloud/big
