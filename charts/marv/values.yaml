@@ -60,6 +60,19 @@ dashboard:
 # Secret name containing provider and virtual API key env vars (e.g. ANTHROPIC_API_KEY).
 envFromSecrets: []
 
+# Roll the pod when a Secret listed in envFromSecrets changes. The container reads those
+# variables only at start, so the chart puts a checksum of the Secrets' data (read from
+# the cluster with Helm's `lookup`) in a pod annotation, next to checksum/config.
+#   - It takes effect on the next Helm install/upgrade after the Secret changes, not at
+#     the moment the Secret changes: something still has to run Helm (for Flux, a
+#     HelmRelease reconcile that performs an upgrade).
+#   - Whoever runs Helm needs `get` on those Secrets in the release namespace.
+#   - `helm template` and client-side dry runs cannot read the cluster, so they render
+#     the checksum of empty data; a diff against the live release will show it changing.
+#   - The annotation is a SHA-256 over the Secrets' data. Set this to false if a hash of
+#     the keys must not appear on the pod.
+rolloutOnSecretChange: true
+
 # Plain env entries for the container, rendered as given (name/value, or valueFrom).
 # For values that are not secret; keys and tokens belong in a Secret listed above.
 # A variable set here wins over the same name from envFromSecrets.
