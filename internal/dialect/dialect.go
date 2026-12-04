@@ -1,6 +1,40 @@
 package dialect
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrUntranslatable marks a request that cannot be expressed faithfully in the target
+// dialect (unsupported content, a tool_choice naming a dropped tool, ...). The proxy
+// treats it as a per-candidate failure and moves on to the next candidate, so a later
+// target that speaks the client's dialect natively can still serve the request.
+var ErrUntranslatable = errors.New("request cannot be translated")
+
+// ErrMalformedResponse marks an upstream 2xx body that is not a completion in the
+// upstream dialect (an error envelope, no choices, wrong object type). Callers must not
+// treat it as a successful empty completion.
+var ErrMalformedResponse = errors.New("upstream returned a malformed response")
+
+// ErrStreamTruncated is returned by StreamTranslator.Finish when the upstream stream
+// ended without the dialect's terminal event ([DONE] or a finish_reason for OpenAI;
+// message_delta with a stop_reason or message_stop for Anthropic).
+var ErrStreamTruncated = errors.New("upstream stream ended before a terminal event")
+
+// UpstreamError is an error the upstream reported in-band inside an SSE stream (an
+// Anthropic `error` event or an OpenAI-style `{"error":{...}}` chunk).
+type UpstreamError struct {
+	Type    string
+	Message string
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("upstream stream error (%s): %s", e.Type, e.Message)
+}
+
+func untranslatable(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrUntranslatable, fmt.Sprintf(format, args...))
+}
 
 const (
 	OpenAI    = "openai"
@@ -67,20 +101,38 @@ type StreamTranslator interface {
 	// It returns zero or more complete SSE frames (each ending with "\n\n") ready to flush
 	// downstream, and reports whether the event carried generated content (text, thinking,
 	// or tool-call delta) for content-bearing TTFT measurement.
+	//
+	// When the upstream reports an error in-band, Feed returns a *UpstreamError together
+	// with the client-dialect error frames: before the response is committed the caller
+	// should discard the frames and fall back; after, it should write them and record a
+	// failure.
 	Feed(eventName string, data []byte) (frames [][]byte, hasContent bool, err error)
 
 	// Finish flushes any open blocks and terminal framing when the upstream stream ends.
-	// Calling Finish multiple times or after a terminal event is a no-op.
+	// If no terminal event was seen it returns a client-dialect error frame together with
+	// ErrStreamTruncated instead of fabricating a clean completion. Calling Finish
+	// multiple times or after a terminal event is a no-op.
 	Finish() (frames [][]byte, err error)
 }
 
+// KeepaliveFrame returns a frame that keeps a clientDialect SSE stream (and any
+// intermediary) alive without carrying content.
+func KeepaliveFrame(clientDialect string) []byte {
+	if clientDialect == Anthropic {
+		return []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")
+	}
+	return []byte(": keepalive\n\n")
+}
+
 // NewStreamTranslator constructs a stateful SSE translator from upstreamDialect to clientDialect.
-func NewStreamTranslator(upstreamDialect, clientDialect, responseModel string) (StreamTranslator, error) {
+// includeUsage mirrors an OpenAI client's stream_options.include_usage: when true, usage
+// is sent in a separate chunk with empty choices after the finish chunk.
+func NewStreamTranslator(upstreamDialect, clientDialect, responseModel string, includeUsage bool) (StreamTranslator, error) {
 	switch {
 	case upstreamDialect == OpenAI && clientDialect == Anthropic:
 		return newOpenAIToAnthropicStream(responseModel), nil
 	case upstreamDialect == Anthropic && clientDialect == OpenAI:
-		return newAnthropicToOpenAIStream(responseModel), nil
+		return newAnthropicToOpenAIStream(responseModel, includeUsage), nil
 	default:
 		return nil, fmt.Errorf("unsupported stream translation %q -> %q", upstreamDialect, clientDialect)
 	}

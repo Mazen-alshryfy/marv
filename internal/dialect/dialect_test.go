@@ -69,7 +69,9 @@ func TestOpenAIToAnthropicRequestFullFeatures(t *testing.T) {
 		]
 	}`
 
-	outBytes, err := TranslateRequest(OpenAI, Anthropic, []byte(reqBody), "claude-opus-5-5")
+	// claude-sonnet-4-6 still accepts temperature (Opus 4.7+ reject it; see
+	// TestOpenAIToAnthropicSamplingParams).
+	outBytes, err := TranslateRequest(OpenAI, Anthropic, []byte(reqBody), "claude-sonnet-4-6")
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
@@ -97,7 +99,7 @@ func TestOpenAIToAnthropicRequestFullFeatures(t *testing.T) {
 		t.Fatalf("unmarshal translated request: %v", err)
 	}
 
-	if got.Model != "claude-opus-5-5" || got.MaxTokens != 2048 || !got.Stream {
+	if got.Model != "claude-sonnet-4-6" || got.MaxTokens != 2048 || !got.Stream {
 		t.Fatalf("unexpected header fields: model=%q max_tokens=%d stream=%v", got.Model, got.MaxTokens, got.Stream)
 	}
 	if got.Temperature == nil || *got.Temperature != 0.3 {
@@ -255,24 +257,26 @@ func TestAnthropicToOpenAIRequestFullFeatures(t *testing.T) {
 	}
 
 	var got struct {
-		Model             string            `json:"model"`
-		MaxTokens         int               `json:"max_tokens"`
-		Stream            bool              `json:"stream"`
-		StreamOptions     *openAIStreamOpts `json:"stream_options"`
-		Stop              []string          `json:"stop"`
-		ReasoningEffort   string            `json:"reasoning_effort"`
-		User              string            `json:"user"`
-		ParallelToolCalls *bool             `json:"parallel_tool_calls"`
-		ToolChoice        any               `json:"tool_choice"`
-		Tools             []openAITool      `json:"tools"`
-		ResponseFormat    map[string]any    `json:"response_format"`
-		Messages          []json.RawMessage `json:"messages"`
+		Model               string            `json:"model"`
+		MaxTokens           int               `json:"max_tokens"`
+		MaxCompletionTokens int               `json:"max_completion_tokens"`
+		Stream              bool              `json:"stream"`
+		StreamOptions       *openAIStreamOpts `json:"stream_options"`
+		Stop                []string          `json:"stop"`
+		ReasoningEffort     string            `json:"reasoning_effort"`
+		User                string            `json:"user"`
+		ParallelToolCalls   *bool             `json:"parallel_tool_calls"`
+		ToolChoice          any               `json:"tool_choice"`
+		Tools               []openAITool      `json:"tools"`
+		ResponseFormat      map[string]any    `json:"response_format"`
+		Messages            []json.RawMessage `json:"messages"`
 	}
 	if err := json.Unmarshal(outBytes, &got); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	if got.Model != "gpt-5" || got.MaxTokens != 1024 || !got.Stream {
+	// GPT-5 is a reasoning model: max_tokens is a 400 there, max_completion_tokens is required.
+	if got.Model != "gpt-5" || got.MaxTokens != 0 || got.MaxCompletionTokens != 1024 || !got.Stream {
 		t.Fatalf("unexpected top fields: %+v", got)
 	}
 	if got.StreamOptions == nil || !got.StreamOptions.IncludeUsage {
@@ -405,10 +409,10 @@ func TestTranslateResponsesBidirectional(t *testing.T) {
 	if anth.StopReason != "tool_use" {
 		t.Fatalf("expected stop_reason tool_use when tool_calls present, got %q", anth.StopReason)
 	}
-	if len(anth.Content) != 3 ||
-		anth.Content[0].Type != "thinking" || anth.Content[0].Thinking != "pondering" ||
-		anth.Content[1].Type != "text" || anth.Content[1].Text != "Calling tool" ||
-		anth.Content[2].Type != "tool_use" || anth.Content[2].ID != "call_9" || string(anth.Content[2].Input) != `{"q":"marv"}` {
+	// reasoning_content is deliberately not returned as an (unsigned) thinking block.
+	if len(anth.Content) != 2 ||
+		anth.Content[0].Type != "text" || anth.Content[0].Text != "Calling tool" ||
+		anth.Content[1].Type != "tool_use" || anth.Content[1].ID != "call_9" || string(anth.Content[1].Input) != `{"q":"marv"}` {
 		t.Fatalf("unexpected anth content: %+v", anth.Content)
 	}
 	if anth.Usage.InputTokens != 120 || anth.Usage.CacheReadInputTokens != 80 || anth.Usage.OutputTokens != 45 {

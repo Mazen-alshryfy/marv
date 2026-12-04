@@ -73,30 +73,47 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 		switch msg.Role {
 		case "user":
 			var toolResults []openAIMessageOut
+			var toolImages []openAIContentPart
 			var userParts []openAIContentPart
 			for _, b := range blocks {
 				switch b.Type {
 				case "tool_result":
+					text, images, err := anthropicToolResultToOpenAI(b.Content)
+					if err != nil {
+						return nil, err
+					}
+					if b.IsError {
+						// OpenAI tool messages have no error flag; say it in the content.
+						text = "[tool error] " + text
+					}
 					toolResults = append(toolResults, openAIMessageOut{
 						Role:       "tool",
 						ToolCallID: b.ToolUseID,
-						Content:    anthropicToolResultToString(b.Content),
+						Content:    text,
 					})
+					toolImages = append(toolImages, images...)
 				case "text":
 					userParts = append(userParts, openAIContentPart{
 						Type: "text",
 						Text: b.Text,
 					})
 				case "image":
-					if url := anthropicImageToOpenAIURL(b.Source); url != "" {
-						userParts = append(userParts, openAIContentPart{
-							Type:     "image_url",
-							ImageURL: &openAIImageURL{URL: url},
-						})
+					url := anthropicImageToOpenAIURL(b.Source)
+					if url == "" {
+						return nil, untranslatable("image source type %q has no OpenAI equivalent", imageSourceType(b.Source))
 					}
+					userParts = append(userParts, openAIContentPart{
+						Type:     "image_url",
+						ImageURL: &openAIImageURL{URL: url},
+					})
+				default:
+					return nil, untranslatable("user content block type %q has no OpenAI equivalent", b.Type)
 				}
 			}
 			outMsgs = append(outMsgs, toolResults...)
+			// Tool messages carry text only: images a tool returned follow the tool
+			// messages in a user message, where the model can see them.
+			userParts = append(toolImages, userParts...)
 			if len(userParts) > 0 {
 				if len(userParts) == 1 && userParts[0].Type == "text" {
 					outMsgs = append(outMsgs, openAIMessageOut{Role: "user", Content: userParts[0].Text})
@@ -139,6 +156,10 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 							Arguments: args,
 						},
 					})
+				case "redacted_thinking":
+					// Opaque encrypted reasoning: meaningless to another provider.
+				default:
+					return nil, untranslatable("assistant content block type %q has no OpenAI equivalent", b.Type)
 				}
 			}
 			var content any
@@ -162,28 +183,35 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 	}
 
 	out := struct {
-		Model             string             `json:"model"`
-		Messages          []openAIMessageOut `json:"messages"`
-		MaxTokens         int                `json:"max_tokens,omitempty"`
-		Temperature       *float64           `json:"temperature,omitempty"`
-		TopP              *float64           `json:"top_p,omitempty"`
-		Stop              []string           `json:"stop,omitempty"`
-		Stream            bool               `json:"stream,omitempty"`
-		StreamOptions     *openAIStreamOpts  `json:"stream_options,omitempty"`
-		Tools             []openAITool       `json:"tools,omitempty"`
-		ToolChoice        any                `json:"tool_choice,omitempty"`
-		ParallelToolCalls *bool              `json:"parallel_tool_calls,omitempty"`
-		ResponseFormat    any                `json:"response_format,omitempty"`
-		ReasoningEffort   string             `json:"reasoning_effort,omitempty"`
-		User              string             `json:"user,omitempty"`
+		Model               string             `json:"model"`
+		Messages            []openAIMessageOut `json:"messages"`
+		MaxTokens           int                `json:"max_tokens,omitempty"`
+		MaxCompletionTokens int                `json:"max_completion_tokens,omitempty"`
+		Temperature         *float64           `json:"temperature,omitempty"`
+		TopP                *float64           `json:"top_p,omitempty"`
+		Stop                []string           `json:"stop,omitempty"`
+		Stream              bool               `json:"stream,omitempty"`
+		StreamOptions       *openAIStreamOpts  `json:"stream_options,omitempty"`
+		Tools               []openAITool       `json:"tools,omitempty"`
+		ToolChoice          any                `json:"tool_choice,omitempty"`
+		ParallelToolCalls   *bool              `json:"parallel_tool_calls,omitempty"`
+		ResponseFormat      any                `json:"response_format,omitempty"`
+		ReasoningEffort     string             `json:"reasoning_effort,omitempty"`
+		User                string             `json:"user,omitempty"`
 	}{
 		Model:       upstreamModel,
 		Messages:    outMsgs,
-		MaxTokens:   parseTolerantPositiveInt(in.MaxTokens),
 		Temperature: in.Temperature,
 		TopP:        in.TopP,
 		Stop:        in.StopSequences,
 		Stream:      in.Stream,
+	}
+	// OpenAI reasoning models (o-series, GPT-5 family) reject max_tokens and require
+	// max_completion_tokens; many OpenAI-compatible servers only know max_tokens.
+	if usesMaxCompletionTokens(upstreamModel) {
+		out.MaxCompletionTokens = parseTolerantPositiveInt(in.MaxTokens)
+	} else {
+		out.MaxTokens = parseTolerantPositiveInt(in.MaxTokens)
 	}
 
 	if in.Stream {
@@ -214,8 +242,18 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 		})
 	}
 
-	// Tool choice
-	if in.ToolChoice != nil {
+	// Tool choice. OpenAI rejects tool_choice and parallel_tool_calls without tools (built-in
+	// server tools are dropped above), and a named choice must refer to a surviving tool.
+	if in.ToolChoice != nil && in.ToolChoice.Type == "tool" && in.ToolChoice.Name != "" {
+		found := false
+		for _, t := range out.Tools {
+			found = found || t.Function.Name == in.ToolChoice.Name
+		}
+		if !found {
+			return nil, untranslatable("tool_choice names %q, which is not among the translatable tools", in.ToolChoice.Name)
+		}
+	}
+	if in.ToolChoice != nil && len(out.Tools) > 0 {
 		switch in.ToolChoice.Type {
 		case "auto":
 			out.ToolChoice = "auto"
@@ -239,25 +277,27 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 		}
 	}
 
-	// Thinking -> reasoning_effort
-	if in.Thinking != nil {
-		switch in.Thinking.Type {
-		case "enabled":
-			switch {
-			case in.Thinking.BudgetTokens <= 2048:
-				out.ReasoningEffort = "low"
-			case in.Thinking.BudgetTokens <= 8192:
-				out.ReasoningEffort = "medium"
-			default:
-				out.ReasoningEffort = "high"
-			}
-		case "adaptive":
-			if in.OutputConfig != nil && in.OutputConfig.Effort != "" {
-				out.ReasoningEffort = in.OutputConfig.Effort
-			} else {
-				out.ReasoningEffort = "medium"
-			}
+	// Thinking / effort -> reasoning_effort. output_config.effort is valid without a
+	// thinking field (always-adaptive models), so it is read on its own.
+	effort := ""
+	if in.OutputConfig != nil {
+		effort = openAIEffortForAnthropic(in.OutputConfig.Effort)
+	}
+	switch {
+	case in.Thinking != nil && in.Thinking.Type == "disabled":
+	case in.Thinking != nil && in.Thinking.Type == "enabled":
+		switch {
+		case in.Thinking.BudgetTokens <= 2048:
+			out.ReasoningEffort = "low"
+		case in.Thinking.BudgetTokens <= 8192:
+			out.ReasoningEffort = "medium"
+		default:
+			out.ReasoningEffort = "high"
 		}
+	case effort != "":
+		out.ReasoningEffort = effort
+	case in.Thinking != nil && in.Thinking.Type == "adaptive":
+		out.ReasoningEffort = "medium"
 	}
 
 	// Structured outputs: output_config.format (GA) or deprecated output_format -> response_format
@@ -284,9 +324,20 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 // openAIToAnthropicResponse translates a non-streaming OpenAI /v1/chat/completions response
 // into an Anthropic /v1/messages response.
 func openAIToAnthropicResponse(body []byte, responseModel string) ([]byte, error) {
-	var in openAIResponse
+	var in struct {
+		openAIResponse
+		Error json.RawMessage `json:"error"`
+	}
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, fmt.Errorf("decode openai response: %w", err)
+	}
+	// Some gateways answer 200 with an error envelope; never turn that (or any body with
+	// no choices) into a successful empty message.
+	if t := bytes.TrimSpace(in.Error); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+		return nil, fmt.Errorf("%w: openai body carries an error: %s", ErrMalformedResponse, truncateForError(t))
+	}
+	if len(in.Choices) == 0 {
+		return nil, fmt.Errorf("%w: openai body has no choices", ErrMalformedResponse)
 	}
 
 	id := in.ID
@@ -302,18 +353,11 @@ func openAIToAnthropicResponse(body []byte, responseModel string) ([]byte, error
 	stopReason := "end_turn"
 	hasTools := false
 
-	if len(in.Choices) > 0 {
+	{
 		ch := in.Choices[0]
-		reasoning := ch.Message.ReasoningContent
-		if reasoning == "" {
-			reasoning = ch.Message.Reasoning
-		}
-		if reasoning != "" {
-			content = append(content, anthropicContentBlock{
-				Type:     "thinking",
-				Thinking: reasoning,
-			})
-		}
+		// reasoning_content is not returned as a thinking block: Anthropic clients replay
+		// assistant blocks verbatim, and an unsigned thinking block makes every later turn
+		// that reaches a native Anthropic upstream fail with a 400.
 		if ch.Message.Content != nil && *ch.Message.Content != "" {
 			content = append(content, anthropicContentBlock{
 				Type: "text",
@@ -322,7 +366,7 @@ func openAIToAnthropicResponse(body []byte, responseModel string) ([]byte, error
 		}
 		for i, tc := range ch.Message.ToolCalls {
 			hasTools = true
-			tcID := tc.ID
+			tcID := SanitizeToolID(tc.ID)
 			if tcID == "" {
 				tcID = fmt.Sprintf("toolu_marv_%d", i+1)
 			}
@@ -444,34 +488,91 @@ func anthropicImageToOpenAIURL(src *anthropicImageSource) string {
 	}
 }
 
-func anthropicToolResultToString(content any) string {
+// anthropicToolResultToOpenAI splits Anthropic tool_result content into the text of an
+// OpenAI tool message and any images, which OpenAI tool messages cannot carry. Each image
+// leaves a short placeholder in the text; other non-text items are untranslatable.
+func anthropicToolResultToOpenAI(content any) (string, []openAIContentPart, error) {
 	if content == nil {
-		return ""
+		return "", nil, nil
 	}
 	switch v := content.(type) {
 	case string:
-		return v
+		return v, nil, nil
 	case []any:
 		var parts []string
+		var images []openAIContentPart
 		for _, item := range v {
-			if m, ok := item.(map[string]any); ok {
-				if t, _ := m["type"].(string); t == "text" {
-					if s, ok := m["text"].(string); ok {
-						parts = append(parts, s)
-						continue
-					}
+			m, _ := item.(map[string]any)
+			t, _ := m["type"].(string)
+			switch t {
+			case "text":
+				s, _ := m["text"].(string)
+				parts = append(parts, s)
+			case "image":
+				var src anthropicImageSource
+				if raw, err := json.Marshal(m["source"]); err == nil {
+					_ = json.Unmarshal(raw, &src)
 				}
-			}
-			if b, err := marshalNoEscapeHTML(item); err == nil {
-				parts = append(parts, string(b))
+				url := anthropicImageToOpenAIURL(&src)
+				if url == "" {
+					return "", nil, untranslatable("tool_result image source type %q has no OpenAI equivalent", src.Type)
+				}
+				images = append(images, openAIContentPart{Type: "image_url", ImageURL: &openAIImageURL{URL: url}})
+				parts = append(parts, "[image returned by the tool; attached in the next user message]")
+			default:
+				return "", nil, untranslatable("tool_result content type %q has no OpenAI equivalent", t)
 			}
 		}
-		return strings.Join(parts, "\n")
+		return strings.Join(parts, "\n"), images, nil
 	default:
 		b, err := marshalNoEscapeHTML(v)
 		if err != nil {
-			return ""
+			return "", nil, nil
 		}
-		return string(b)
+		return string(b), nil, nil
 	}
+}
+
+func imageSourceType(src *anthropicImageSource) string {
+	if src == nil {
+		return ""
+	}
+	return src.Type
+}
+
+// openAIEffortForAnthropic maps an Anthropic output_config.effort onto the levels OpenAI's
+// reasoning_effort accepts everywhere (low, medium, high).
+func openAIEffortForAnthropic(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high", "xhigh", "max":
+		return "high"
+	default:
+		return ""
+	}
+}
+
+// usesMaxCompletionTokens reports whether an OpenAI model needs max_completion_tokens
+// instead of max_tokens: the o-series and GPT-5 family reasoning models. An optional
+// routing prefix such as "openai/" is ignored.
+func usesMaxCompletionTokens(model string) bool {
+	m := strings.ToLower(model)
+	if i := strings.LastIndexByte(m, '/'); i >= 0 {
+		m = m[i+1:]
+	}
+	if strings.HasPrefix(m, "gpt-5") {
+		return true
+	}
+	return len(m) >= 2 && m[0] == 'o' && m[1] >= '1' && m[1] <= '9'
+}
+
+func truncateForError(b []byte) string {
+	const max = 200
+	if len(b) > max {
+		return string(b[:max]) + "..."
+	}
+	return string(b)
 }

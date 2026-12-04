@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"strings"
+	"time"
 )
+
+// reasoningPingInterval bounds how long the downstream Anthropic stream stays silent
+// while upstream reasoning deltas (which are not forwarded, see feed) are arriving.
+const reasoningPingInterval = 5 * time.Second
 
 type openAIToAnthropicStream struct {
 	responseModel string
@@ -14,24 +19,43 @@ type openAIToAnthropicStream struct {
 	model        string
 	started      bool
 	finished     bool
+	sawTerminal  bool // [DONE] or a finish_reason arrived
 	nextBlockIdx int
+	lastEmit     time.Time
 
-	openNonToolType string // "", "thinking", "text"
-	openNonToolIdx  int
+	textOpen bool
+	textIdx  int
 
-	toolBlockByOAIIdx map[int]int
-	openToolBlocks    map[int]bool // Anthropic block index -> open
-	hasToolCalls      bool
+	// Tool calls are emitted one block at a time so Anthropic clients never see two open
+	// content blocks: the first tool streams live; tools that start while it is open are
+	// buffered and emitted whole once it is closed (by text, the finish, or end of stream).
+	toolByOAIIdx map[int]*o2aStreamTool
+	liveTool     *o2aStreamTool
+	pendingTools []*o2aStreamTool
+	hasToolCalls bool
 
 	finishReason string
 	usage        *openAIUsage
 }
 
+type o2aStreamTool struct {
+	id       string
+	name     string
+	args     strings.Builder // buffered arguments (pending tools only)
+	state    int             // toolPending, toolLive, toolClosed
+	blockIdx int
+}
+
+const (
+	toolPending = iota
+	toolLive
+	toolClosed
+)
+
 func newOpenAIToAnthropicStream(responseModel string) *openAIToAnthropicStream {
 	return &openAIToAnthropicStream{
-		responseModel:     responseModel,
-		toolBlockByOAIIdx: make(map[int]int),
-		openToolBlocks:    make(map[int]bool),
+		responseModel: responseModel,
+		toolByOAIIdx:  make(map[int]*o2aStreamTool),
 	}
 }
 
@@ -62,11 +86,20 @@ type openAIStreamDelta struct {
 }
 
 func (s *openAIToAnthropicStream) Feed(_ string, data []byte) ([][]byte, bool, error) {
+	frames, hasContent, err := s.feed(data)
+	if len(frames) > 0 {
+		s.lastEmit = time.Now()
+	}
+	return frames, hasContent, err
+}
+
+func (s *openAIToAnthropicStream) feed(data []byte) ([][]byte, bool, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return nil, false, nil
 	}
 	if bytes.Equal(trimmed, []byte("[DONE]")) {
+		s.sawTerminal = true
 		frames, err := s.Finish()
 		return frames, false, err
 	}
@@ -77,21 +110,13 @@ func (s *openAIToAnthropicStream) Feed(_ string, data []byte) ([][]byte, bool, e
 	}
 
 	if chunk.Error != nil {
-		var frames [][]byte
-		frames = append(frames, s.closeAllOpenBlocks()...)
 		errType := chunk.Error.Type
 		if errType == "" {
 			errType = "api_error"
 		}
-		frames = append(frames, formatAnthropicSSE("error", map[string]any{
-			"type": "error",
-			"error": map[string]any{
-				"type":    errType,
-				"message": chunk.Error.Message,
-			},
-		}))
 		s.finished = true
-		return frames, false, nil
+		upErr := &UpstreamError{Type: errType, Message: chunk.Error.Message}
+		return [][]byte{anthropicErrorFrame(errType, chunk.Error.Message)}, false, upErr
 	}
 
 	if chunk.ID != "" && s.msgID == "" {
@@ -116,54 +141,27 @@ func (s *openAIToAnthropicStream) Feed(_ string, data []byte) ([][]byte, bool, e
 		ch := chunk.Choices[0]
 		d := ch.Delta
 
-		// 1. Reasoning / thinking delta.
-		reasoning := d.ReasoningContent
-		if reasoning == "" {
-			reasoning = d.Reasoning
-		}
-		if reasoning != "" {
+		// 1. Reasoning deltas are not forwarded: Anthropic clients replay thinking blocks
+		// verbatim, and an unsigned thinking block in history makes every later turn that
+		// reaches a native Anthropic upstream fail with a 400. Keep the client's connection
+		// alive with an occasional ping while the upstream is reasoning.
+		if d.ReasoningContent != "" || d.Reasoning != "" {
 			hasContent = true
-			if !s.started {
-				frames = append(frames, s.emitMessageStart())
+			if len(frames) == 0 && time.Since(s.lastEmit) >= reasoningPingInterval {
+				frames = append(frames, KeepaliveFrame(Anthropic))
 			}
-			if s.openNonToolType != "thinking" {
-				frames = append(frames, s.closeNonToolBlock()...)
-				idx := s.allocBlockIndex()
-				s.openNonToolType = "thinking"
-				s.openNonToolIdx = idx
-				frames = append(frames, formatAnthropicSSE("content_block_start", map[string]any{
-					"type":  "content_block_start",
-					"index": idx,
-					"content_block": map[string]any{
-						"type":     "thinking",
-						"thinking": "",
-					},
-				}))
-			}
-			frames = append(frames, formatAnthropicSSE("content_block_delta", map[string]any{
-				"type":  "content_block_delta",
-				"index": s.openNonToolIdx,
-				"delta": map[string]any{
-					"type":     "thinking_delta",
-					"thinking": reasoning,
-				},
-			}))
 		}
 
 		// 2. Text delta.
 		if d.Content != "" {
 			hasContent = true
-			if !s.started {
-				frames = append(frames, s.emitMessageStart())
-			}
-			if s.openNonToolType != "text" {
-				frames = append(frames, s.closeNonToolBlock()...)
-				idx := s.allocBlockIndex()
-				s.openNonToolType = "text"
-				s.openNonToolIdx = idx
+			frames = append(frames, s.flushTools()...)
+			if !s.textOpen {
+				s.textOpen = true
+				s.textIdx = s.allocBlockIndex()
 				frames = append(frames, formatAnthropicSSE("content_block_start", map[string]any{
 					"type":  "content_block_start",
-					"index": idx,
+					"index": s.textIdx,
 					"content_block": map[string]any{
 						"type": "text",
 						"text": "",
@@ -172,7 +170,7 @@ func (s *openAIToAnthropicStream) Feed(_ string, data []byte) ([][]byte, bool, e
 			}
 			frames = append(frames, formatAnthropicSSE("content_block_delta", map[string]any{
 				"type":  "content_block_delta",
-				"index": s.openNonToolIdx,
+				"index": s.textIdx,
 				"delta": map[string]any{
 					"type": "text_delta",
 					"text": d.Content,
@@ -180,7 +178,7 @@ func (s *openAIToAnthropicStream) Feed(_ string, data []byte) ([][]byte, bool, e
 			}))
 		}
 
-		// 3. Tool call deltas (supports both sequential and interleaved parallel tool calls).
+		// 3. Tool call deltas (sequential and interleaved parallel tool calls).
 		toolCalls := d.ToolCalls
 		if len(toolCalls) == 0 && d.FunctionCall != nil {
 			idx0 := 0
@@ -191,49 +189,42 @@ func (s *openAIToAnthropicStream) Feed(_ string, data []byte) ([][]byte, bool, e
 		}
 		for _, tc := range toolCalls {
 			hasContent = true
-			if !s.started {
-				frames = append(frames, s.emitMessageStart())
-			}
-			// Close any open thinking/text block before emitting tool_use blocks.
-			frames = append(frames, s.closeNonToolBlock()...)
-
 			oaiIdx := s.resolveToolCallIndex(tc)
-			blockIdx, exists := s.toolBlockByOAIIdx[oaiIdx]
+			t, exists := s.toolByOAIIdx[oaiIdx]
 			if !exists {
-				blockIdx = s.allocBlockIndex()
-				s.toolBlockByOAIIdx[oaiIdx] = blockIdx
-				s.openToolBlocks[blockIdx] = true
+				t = &o2aStreamTool{id: tc.ID, name: tc.Function.Name}
+				s.toolByOAIIdx[oaiIdx] = t
 				s.hasToolCalls = true
-
-				id := tc.ID
-				if id == "" {
-					id = fmt.Sprintf("toolu_marv_%d", blockIdx)
+				if s.liveTool == nil && len(s.pendingTools) == 0 {
+					frames = append(frames, s.closeTextBlock()...)
+					frames = append(frames, s.startToolBlock(t))
+				} else {
+					s.pendingTools = append(s.pendingTools, t)
 				}
-				frames = append(frames, formatAnthropicSSE("content_block_start", map[string]any{
-					"type":  "content_block_start",
-					"index": blockIdx,
-					"content_block": map[string]any{
-						"type":  "tool_use",
-						"id":    id,
-						"name":  tc.Function.Name,
-						"input": map[string]any{},
-					},
-				}))
+			} else if t.state == toolPending {
+				if t.id == "" {
+					t.id = tc.ID
+				}
+				if t.name == "" {
+					t.name = tc.Function.Name
+				}
 			}
-			if tc.Function.Arguments != "" {
-				frames = append(frames, formatAnthropicSSE("content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": blockIdx,
-					"delta": map[string]any{
-						"type":         "input_json_delta",
-						"partial_json": tc.Function.Arguments,
-					},
-				}))
+			if tc.Function.Arguments == "" {
+				continue
+			}
+			switch t.state {
+			case toolLive:
+				frames = append(frames, inputJSONDelta(t.blockIdx, tc.Function.Arguments))
+			case toolPending:
+				t.args.WriteString(tc.Function.Arguments)
+			default:
+				return nil, false, fmt.Errorf("openai SSE: arguments for tool call %d arrived after its block was closed", oaiIdx)
 			}
 		}
 
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			s.finishReason = *ch.FinishReason
+			s.sawTerminal = true
 		}
 	}
 
@@ -246,8 +237,15 @@ func (s *openAIToAnthropicStream) Finish() ([][]byte, error) {
 	}
 	s.finished = true
 
+	if !s.sawTerminal {
+		// The upstream stopped without [DONE] or a finish_reason: do not dress a truncated
+		// stream up as a clean completion.
+		return [][]byte{anthropicErrorFrame("api_error", "upstream stream ended before completion")}, ErrStreamTruncated
+	}
+
 	var frames [][]byte
-	frames = append(frames, s.closeAllOpenBlocks()...)
+	frames = append(frames, s.closeTextBlock()...)
+	frames = append(frames, s.flushTools()...)
 
 	stopReason := mapOpenAIFinishReasonToAnthropic(s.finishReason, s.hasToolCalls)
 	usageMap := map[string]any{
@@ -279,6 +277,16 @@ func (s *openAIToAnthropicStream) Finish() ([][]byte, error) {
 		"type": "message_stop",
 	}))
 	return frames, nil
+}
+
+func anthropicErrorFrame(errType, message string) []byte {
+	return formatAnthropicSSE("error", map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    errType,
+			"message": message,
+		},
+	})
 }
 
 func (s *openAIToAnthropicStream) emitMessageStart() []byte {
@@ -319,36 +327,72 @@ func (s *openAIToAnthropicStream) allocBlockIndex() int {
 	return idx
 }
 
-func (s *openAIToAnthropicStream) closeNonToolBlock() [][]byte {
-	if s.openNonToolType == "" {
-		return nil
-	}
-	idx := s.openNonToolIdx
-	s.openNonToolType = ""
-	s.openNonToolIdx = 0
-	return [][]byte{formatAnthropicSSE("content_block_stop", map[string]any{
+func contentBlockStop(idx int) []byte {
+	return formatAnthropicSSE("content_block_stop", map[string]any{
 		"type":  "content_block_stop",
 		"index": idx,
-	})}
+	})
 }
 
-func (s *openAIToAnthropicStream) closeAllOpenBlocks() [][]byte {
-	var frames [][]byte
-	frames = append(frames, s.closeNonToolBlock()...)
-	if len(s.openToolBlocks) > 0 {
-		idxs := make([]int, 0, len(s.openToolBlocks))
-		for idx := range s.openToolBlocks {
-			idxs = append(idxs, idx)
-		}
-		sort.Ints(idxs)
-		for _, idx := range idxs {
-			frames = append(frames, formatAnthropicSSE("content_block_stop", map[string]any{
-				"type":  "content_block_stop",
-				"index": idx,
-			}))
-		}
-		clear(s.openToolBlocks)
+func inputJSONDelta(idx int, partial string) []byte {
+	return formatAnthropicSSE("content_block_delta", map[string]any{
+		"type":  "content_block_delta",
+		"index": idx,
+		"delta": map[string]any{
+			"type":         "input_json_delta",
+			"partial_json": partial,
+		},
+	})
+}
+
+func (s *openAIToAnthropicStream) closeTextBlock() [][]byte {
+	if !s.textOpen {
+		return nil
 	}
+	s.textOpen = false
+	return [][]byte{contentBlockStop(s.textIdx)}
+}
+
+// startToolBlock opens t as a new content block and makes it the live tool.
+func (s *openAIToAnthropicStream) startToolBlock(t *o2aStreamTool) []byte {
+	t.blockIdx = s.allocBlockIndex()
+	t.state = toolLive
+	s.liveTool = t
+	id := t.id
+	if id == "" {
+		id = fmt.Sprintf("toolu_marv_%d", t.blockIdx)
+	}
+	return formatAnthropicSSE("content_block_start", map[string]any{
+		"type":  "content_block_start",
+		"index": t.blockIdx,
+		"content_block": map[string]any{
+			"type":  "tool_use",
+			"id":    SanitizeToolID(id),
+			"name":  t.name,
+			"input": map[string]any{},
+		},
+	})
+}
+
+// flushTools closes the live tool block, then emits every buffered tool as a complete
+// start/delta/stop sequence, leaving no tool block open.
+func (s *openAIToAnthropicStream) flushTools() [][]byte {
+	var frames [][]byte
+	if t := s.liveTool; t != nil {
+		t.state = toolClosed
+		s.liveTool = nil
+		frames = append(frames, contentBlockStop(t.blockIdx))
+	}
+	for _, t := range s.pendingTools {
+		frames = append(frames, s.startToolBlock(t))
+		if t.args.Len() > 0 {
+			frames = append(frames, inputJSONDelta(t.blockIdx, t.args.String()))
+		}
+		t.state = toolClosed
+		s.liveTool = nil
+		frames = append(frames, contentBlockStop(t.blockIdx))
+	}
+	s.pendingTools = nil
 	return frames
 }
 
@@ -357,9 +401,9 @@ func (s *openAIToAnthropicStream) resolveToolCallIndex(tc openAIToolCall) int {
 		return *tc.Index
 	}
 	if tc.ID != "" {
-		return len(s.toolBlockByOAIIdx)
+		return len(s.toolByOAIIdx)
 	}
-	if n := len(s.toolBlockByOAIIdx); n > 0 {
+	if n := len(s.toolByOAIIdx); n > 0 {
 		return n - 1
 	}
 	return 0

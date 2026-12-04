@@ -14,9 +14,12 @@ type anthropicToOpenAIStream struct {
 	model   string
 	created int64
 
-	sentRole   bool
-	sentFinish bool
-	doneSent   bool
+	includeUsage bool
+
+	sentRole    bool
+	sentFinish  bool
+	doneSent    bool
+	sawTerminal bool // message_delta with a stop_reason, or message_stop
 
 	toolIdxByBlock map[int]int
 	nextToolIdx    int
@@ -28,9 +31,10 @@ type anthropicToOpenAIStream struct {
 	hasUsage     bool
 }
 
-func newAnthropicToOpenAIStream(responseModel string) *anthropicToOpenAIStream {
+func newAnthropicToOpenAIStream(responseModel string, includeUsage bool) *anthropicToOpenAIStream {
 	return &anthropicToOpenAIStream{
 		responseModel:  responseModel,
+		includeUsage:   includeUsage,
 		created:        time.Now().Unix(),
 		toolIdxByBlock: make(map[int]int),
 	}
@@ -80,7 +84,15 @@ func (s *anthropicToOpenAIStream) Feed(eventName string, data []byte) ([][]byte,
 	}
 
 	switch evType {
-	case "ping", "content_block_stop":
+	case "content_block_stop":
+		return nil, false, nil
+
+	case "ping":
+		// Forward upstream pings as comment keepalives once the stream is under way, so
+		// the client and any intermediary see activity during long silent stretches.
+		if s.sentRole && !s.doneSent {
+			return [][]byte{KeepaliveFrame(OpenAI)}, false, nil
+		}
 		return nil, false, nil
 
 	case "message_start":
@@ -215,17 +227,23 @@ func (s *anthropicToOpenAIStream) Feed(eventName string, data []byte) ([][]byte,
 		if ev.Delta != nil {
 			stopReason = ev.Delta.StopReason
 		}
+		if stopReason == "" {
+			// A usage-only message_delta: the terminal one carries the stop_reason.
+			return nil, false, nil
+		}
+		s.sawTerminal = true
 		finishReason := mapAnthropicStopReasonToOpenAI(stopReason, s.hasToolCalls)
 		var frames [][]byte
 		if !s.sentRole {
 			s.sentRole = true
 			frames = append(frames, s.formatChunk(map[string]any{"role": "assistant"}, nil, nil))
 		}
-		frames = append(frames, s.formatChunk(map[string]any{}, &finishReason, s.buildUsage()))
+		frames = append(frames, s.formatChunk(map[string]any{}, &finishReason, nil))
 		s.sentFinish = true
 		return frames, false, nil
 
 	case "message_stop":
+		s.sawTerminal = true
 		frames, err := s.Finish()
 		return frames, false, err
 
@@ -240,14 +258,8 @@ func (s *anthropicToOpenAIStream) Feed(eventName string, data []byte) ([][]byte,
 				errType = ev.Error.Type
 			}
 		}
-		errFrame := formatOpenAISSE(map[string]any{
-			"error": map[string]any{
-				"message": msg,
-				"type":    errType,
-			},
-		})
 		s.doneSent = true
-		return [][]byte{errFrame, []byte("data: [DONE]\n\n")}, false, nil
+		return openAIErrorFrames(errType, msg), false, &UpstreamError{Type: errType, Message: msg}
 
 	default:
 		return nil, false, nil
@@ -259,14 +271,53 @@ func (s *anthropicToOpenAIStream) Finish() ([][]byte, error) {
 		return nil, nil
 	}
 	s.doneSent = true
+	if !s.sawTerminal {
+		// The upstream stopped without message_delta/message_stop: report it rather than
+		// fabricating finish_reason "stop" around a truncated reply.
+		return openAIErrorFrames("api_error", "upstream stream ended before completion"), ErrStreamTruncated
+	}
 	var frames [][]byte
 	if !s.sentFinish {
 		fr := mapAnthropicStopReasonToOpenAI("", s.hasToolCalls)
-		frames = append(frames, s.formatChunk(map[string]any{}, &fr, s.buildUsage()))
+		frames = append(frames, s.formatChunk(map[string]any{}, &fr, nil))
 		s.sentFinish = true
+	}
+	// OpenAI contract: usage travels in its own chunk with empty choices after the finish
+	// chunk, and only when the client asked for it with stream_options.include_usage.
+	if u := s.buildUsage(); u != nil && s.includeUsage {
+		frames = append(frames, s.formatUsageChunk(u))
 	}
 	frames = append(frames, []byte("data: [DONE]\n\n"))
 	return frames, nil
+}
+
+func openAIErrorFrames(errType, msg string) [][]byte {
+	errFrame := formatOpenAISSE(map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    errType,
+		},
+	})
+	return [][]byte{errFrame, []byte("data: [DONE]\n\n")}
+}
+
+func (s *anthropicToOpenAIStream) formatUsageChunk(u *openAIUsage) []byte {
+	id := s.msgID
+	if id == "" {
+		id = "chatcmpl-marv"
+	}
+	model := s.responseModel
+	if model == "" {
+		model = s.model
+	}
+	return formatOpenAISSE(map[string]any{
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": s.created,
+		"model":   model,
+		"choices": []any{},
+		"usage":   u,
+	})
 }
 
 func (s *anthropicToOpenAIStream) buildUsage() *openAIUsage {

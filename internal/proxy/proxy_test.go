@@ -1461,6 +1461,11 @@ func TestNativeMultiDialectProviderPassesThroughWithoutTranslation(t *testing.T)
 			got = append(got, seen{prefix + r.URL.Path, r.Header.Get("x-api-key"), r.Header.Get("Authorization"), r.Header.Get("anthropic-version"), string(b)})
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1/chat/completions" {
+				// A real completion: translated responses are validated, not just relayed.
+				w.Write([]byte(`{"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+				return
+			}
 			w.Write([]byte(`{"model":"m","ok":true}`))
 		}
 	}

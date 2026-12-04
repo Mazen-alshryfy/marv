@@ -17,13 +17,25 @@ type parsedSSEEvent struct {
 
 func runStreamFixture(t *testing.T, upstreamDialect, clientDialect, responseModel, inputSSE string) (events []parsedSSEEvent, contentEventCount int) {
 	t.Helper()
-	tr, err := NewStreamTranslator(upstreamDialect, clientDialect, responseModel)
+	events, contentEventCount, err := runStreamFixtureErr(t, upstreamDialect, clientDialect, responseModel, inputSSE, true)
+	if err != nil {
+		t.Fatalf("stream translation failed: %v (events %+v)", err, events)
+	}
+	return events, contentEventCount
+}
+
+// runStreamFixtureErr drives a translator the way the proxy does after commit: frames that
+// come with an error (in-band upstream error, truncation) are still written, and the
+// stream stops at the first error, which is returned.
+func runStreamFixtureErr(t *testing.T, upstreamDialect, clientDialect, responseModel, inputSSE string, includeUsage bool) (events []parsedSSEEvent, contentEventCount int, streamErr error) {
+	t.Helper()
+	tr, err := NewStreamTranslator(upstreamDialect, clientDialect, responseModel, includeUsage)
 	if err != nil {
 		t.Fatalf("NewStreamTranslator: %v", err)
 	}
 	sr := NewSSEReader(bufio.NewReader(strings.NewReader(inputSSE)), 1024*1024)
 	var out bytes.Buffer
-	for {
+	for streamErr == nil {
 		evName, data, rErr := sr.Next()
 		if errors.Is(rErr, io.EOF) {
 			break
@@ -32,26 +44,24 @@ func runStreamFixture(t *testing.T, upstreamDialect, clientDialect, responseMode
 			t.Fatalf("SSEReader.Next: %v", rErr)
 		}
 		frames, hasContent, fErr := tr.Feed(evName, data)
-		if fErr != nil {
-			t.Fatalf("Feed(%q): %v", evName, fErr)
-		}
 		if hasContent {
 			contentEventCount++
 		}
 		for _, f := range frames {
 			out.Write(f)
 		}
+		streamErr = fErr
 	}
-	finFrames, err := tr.Finish()
-	if err != nil {
-		t.Fatalf("Finish: %v", err)
-	}
-	for _, f := range finFrames {
-		out.Write(f)
-	}
-	// Verify Finish is idempotent.
-	if extra, err := tr.Finish(); err != nil || len(extra) != 0 {
-		t.Fatalf("expected idempotent Finish, got %d frames, err=%v", len(extra), err)
+	if streamErr == nil {
+		finFrames, err := tr.Finish()
+		for _, f := range finFrames {
+			out.Write(f)
+		}
+		streamErr = err
+		// Verify Finish is idempotent.
+		if extra, err := tr.Finish(); err != nil || len(extra) != 0 {
+			t.Fatalf("expected idempotent Finish, got %d frames, err=%v", len(extra), err)
+		}
 	}
 
 	outReader := NewSSEReader(bufio.NewReader(&out), 1024*1024)
@@ -65,7 +75,7 @@ func runStreamFixture(t *testing.T, upstreamDialect, clientDialect, responseMode
 		}
 		events = append(events, parsedSSEEvent{Event: evName, Data: string(data)})
 	}
-	return events, contentEventCount
+	return events, contentEventCount, streamErr
 }
 
 func TestStreamOpenAIToAnthropicThinkingTextAndInterleavedTools(t *testing.T) {
@@ -154,6 +164,13 @@ func TestStreamOpenAIToAnthropicThinkingTextAndInterleavedTools(t *testing.T) {
 				t.Fatalf("content_block_start before message_start")
 			}
 			idx := int(payload["index"].(float64))
+			// Anthropic streams blocks strictly one after another: a new block may only
+			// start once every earlier block has been stopped.
+			for openIdx, open := range blocks {
+				if !open.closed {
+					t.Fatalf("content_block_start %d while block %d is still open; seq=%v", idx, openIdx, eventSeq)
+				}
+			}
 			cb := payload["content_block"].(map[string]any)
 			bs := &blockState{typ: cb["type"].(string)}
 			if id, ok := cb["id"].(string); ok {
@@ -213,20 +230,18 @@ func TestStreamOpenAIToAnthropicThinkingTextAndInterleavedTools(t *testing.T) {
 	if gotStopReason != "tool_use" || gotInputTokens != 100 || gotCachedTokens != 50 || gotOutputTokens != 42 {
 		t.Fatalf("unexpected terminal metadata: stop=%q in=%d cached=%d out=%d", gotStopReason, gotInputTokens, gotCachedTokens, gotOutputTokens)
 	}
-	if len(blocks) != 4 {
-		t.Fatalf("expected 4 blocks (thinking, text, tool_a, tool_b), got %d", len(blocks))
+	// Reasoning is not forwarded as (unsigned) thinking blocks; see openAIToAnthropicStream.
+	if len(blocks) != 3 {
+		t.Fatalf("expected 3 blocks (text, tool_a, tool_b), got %d", len(blocks))
 	}
-	if blocks[0].typ != "thinking" || blocks[0].buf.String() != "Step 1. Step 2." {
+	if blocks[0].typ != "text" || blocks[0].buf.String() != "Running tools." {
 		t.Fatalf("unexpected block 0: %+v", blocks[0])
 	}
-	if blocks[1].typ != "text" || blocks[1].buf.String() != "Running tools." {
+	if blocks[1].typ != "tool_use" || blocks[1].id != "call_a" || blocks[1].name != "read" || blocks[1].buf.String() != `{"p":"a.go"}` {
 		t.Fatalf("unexpected block 1: %+v", blocks[1])
 	}
-	if blocks[2].typ != "tool_use" || blocks[2].id != "call_a" || blocks[2].name != "read" || blocks[2].buf.String() != `{"p":"a.go"}` {
+	if blocks[2].typ != "tool_use" || blocks[2].id != "call_b" || blocks[2].name != "list" || blocks[2].buf.String() != `{"d":"/tmp"}` {
 		t.Fatalf("unexpected block 2: %+v", blocks[2])
-	}
-	if blocks[3].typ != "tool_use" || blocks[3].id != "call_b" || blocks[3].name != "list" || blocks[3].buf.String() != `{"d":"/tmp"}` {
-		t.Fatalf("unexpected block 3: %+v", blocks[3])
 	}
 }
 
@@ -325,8 +340,17 @@ func TestStreamAnthropicToOpenAIThinkingTextAndParallelTools(t *testing.T) {
 		if chunk.Model != "virtual/coder" {
 			t.Fatalf("expected requested model virtual/coder, got %q", chunk.Model)
 		}
-		if chunk.Usage != nil {
+		// OpenAI contract (stream_options.include_usage): usage arrives in its own chunk with
+		// empty choices, after the finish chunk; no other chunk carries it.
+		if len(chunk.Choices) == 0 {
+			if chunk.Usage == nil || finishReason == "" {
+				t.Fatalf("empty-choices chunk must carry usage and follow the finish chunk: %s", ev.Data)
+			}
 			gotUsage = chunk.Usage
+			continue
+		}
+		if chunk.Usage != nil {
+			t.Fatalf("usage must not ride on a choice chunk: %s", ev.Data)
 		}
 		if len(chunk.Choices) != 1 {
 			t.Fatalf("expected 1 choice in every chunk, got %d", len(chunk.Choices))
@@ -395,7 +419,11 @@ func TestStreamMidStreamErrorsAndEOFFinish(t *testing.T) {
 		`data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}`,
 		"",
 	}, "\n")
-	oaiEvents, _ := runStreamFixture(t, Anthropic, OpenAI, "", anthErrStream)
+	oaiEvents, _, streamErr := runStreamFixtureErr(t, Anthropic, OpenAI, "", anthErrStream, true)
+	var upErr *UpstreamError
+	if !errors.As(streamErr, &upErr) || upErr.Type != "overloaded_error" {
+		t.Fatalf("expected *UpstreamError for in-band error event, got %v", streamErr)
+	}
 	if len(oaiEvents) < 3 || !strings.Contains(oaiEvents[len(oaiEvents)-2].Data, `"busy"`) || oaiEvents[len(oaiEvents)-1].Data != "[DONE]" {
 		t.Fatalf("expected error chunk + [DONE], got %+v", oaiEvents)
 	}
