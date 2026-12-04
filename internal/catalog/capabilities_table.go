@@ -96,21 +96,32 @@ var openRouterRoutingTags = []string{
 // without ever contacting external APIs (spec §2.1). Returns a fresh copy on match, or nil
 // when the model is unknown so capability checks fail open.
 func LookupEmbeddedCapabilities(modelID string) *config.Capabilities {
+	caps, _ := lookupEmbeddedCapabilities(modelID)
+	return caps
+}
+
+// lookupEmbeddedCapabilities is LookupEmbeddedCapabilities plus the provenance
+// of the match: the rule's match pattern and its source URL.
+func lookupEmbeddedCapabilities(modelID string) (*config.Capabilities, config.CapabilitySource) {
 	rules, err := loadEmbeddedCapabilities()
 	if err != nil || len(rules) == 0 {
-		return nil
+		return nil, config.CapabilitySource{}
 	}
 
 	candidates := normalizeModelCandidates(modelID)
 	if len(candidates) == 0 {
-		return nil
+		return nil, config.CapabilitySource{}
 	}
 
 	if i := matchEmbeddedRule(rules, candidates); i >= 0 {
 		// Return a fresh deep copy via Merge so callers can never mutate table state.
-		return (*config.Capabilities)(nil).Merge(rules[i].Capabilities)
+		return (*config.Capabilities)(nil).Merge(rules[i].Capabilities), config.CapabilitySource{
+			Kind: config.SourceEmbeddedTable,
+			Rule: rules[i].Match,
+			URL:  strings.TrimSpace(rules[i].Source),
+		}
 	}
-	return nil
+	return nil, config.CapabilitySource{}
 }
 
 // matchEmbeddedRule returns the index of the first rule matching any candidate, or -1.

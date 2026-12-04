@@ -231,6 +231,14 @@ func (s *openAIToAnthropicStream) feed(data []byte) ([][]byte, bool, error) {
 	return frames, hasContent, nil
 }
 
+// Usage implements StreamTranslator. OpenAI's prompt_tokens already includes cached tokens.
+func (s *openAIToAnthropicStream) Usage() (int, int, bool) {
+	if s.usage == nil {
+		return 0, 0, false
+	}
+	return s.usage.PromptTokens, s.usage.CompletionTokens, true
+}
+
 func (s *openAIToAnthropicStream) Finish() ([][]byte, error) {
 	if s.finished || !s.started {
 		return nil, nil

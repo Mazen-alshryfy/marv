@@ -54,6 +54,7 @@ type DecisionRecord struct {
 	Attempts          int           `json:"attempts"`
 	StatusCode        int           `json:"status_code"`
 	TTFTMs            int64         `json:"ttft_ms,omitempty"`
+	Usage             *TokenUsage   `json:"usage,omitempty"` // upstream-reported token usage; nil when none was reported
 	DurationMs        int64         `json:"duration_ms"`
 	Error             string        `json:"error,omitempty"`
 	RequestBodyDebug  string        `json:"request_body_debug,omitempty"`
@@ -66,6 +67,10 @@ type DecisionRecord struct {
 	// UpstreamAttempts has one entry per upstream attempt when the request is traced
 	// (see BeginUpstreamAttempt), exported as per-attempt client spans.
 	UpstreamAttempts []UpstreamAttempt `json:"-"`
+
+	// CapabilityRejections lists targets dropped by a capability check and where
+	// the failing value came from (embedded table rule and source URL, config, discovery).
+	CapabilityRejections []CapabilityRejection `json:"capability_rejections,omitempty"`
 
 	approxBytes int64
 }
@@ -186,6 +191,7 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 	for _, a := range r.UpstreamAttempts {
 		n += len(a.SpanID) + len(a.Provider) + len(a.Model) + len(a.Host) + len(a.FallbackReason) + len(a.ErrorType) + 128
 	}
+	n += capabilityRejectionsBytes(r.CapabilityRejections)
 	return int64(n)
 }
 
@@ -203,6 +209,7 @@ type Collector struct {
 	pruneTotal *prometheus.CounterVec
 	dialectNS  *prometheus.CounterVec
 	countTok   *prometheus.CounterVec
+	tokens     *tokenMetrics
 	otlp       *otlpExporter
 }
 
@@ -271,6 +278,8 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 	}, []string{"outcome"})
 
 	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok, otlpSpans)
+	tokens := newTokenMetrics()
+	reg.MustRegister(tokens.collectors()...)
 
 	return &Collector{
 		cfg:        cfg,
@@ -285,6 +294,7 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		pruneTotal: pruneTotal,
 		dialectNS:  dialectNS,
 		countTok:   countTok,
+		tokens:     tokens,
 		otlp:       newOTLPExporter(cfg.OTLP, logger, otlpSpans),
 	}
 }
@@ -402,6 +412,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 			c.ttftDur.WithLabelValues(rec.UpstreamProvider, rec.UpstreamModel).Observe(float64(rec.TTFTMs) / 1000.0)
 		}
 	}
+	c.tokens.record(&rec)
 	if rec.ClassifierModel != "" {
 		outcome := rec.ClassifierChoice
 		if strings.HasPrefix(outcome, "error") {
@@ -445,6 +456,9 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"ttft_ms", rec.TTFTMs,
 		"duration_ms", rec.DurationMs,
 		"error", rec.Error,
+	}
+	if len(rec.CapabilityRejections) > 0 {
+		logAttrs = append(logAttrs, "capability_rejections", rec.CapabilityRejections)
 	}
 	if rec.TraceID != "" {
 		logAttrs = append(logAttrs, "trace_id", rec.TraceID)

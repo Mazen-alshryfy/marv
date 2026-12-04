@@ -737,6 +737,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					finalTTFT, streamErr := s.streamTranslatedSSE(r.Context(), attemptCancel, attemptStart, w, sseReader, tr, clientDialect, initialFrames, firstDataTTFT, firstContentTTFT)
 					upResp.Body.Close()
 					attemptCancel()
+					rec.Usage = translatorTokenUsage(tr)
 
 					if finalTTFT > 0 {
 						rec.TTFTMs = finalTTFT.Milliseconds()
@@ -819,9 +820,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				w.WriteHeader(upResp.StatusCode)
 
 				// Flush buffered initial lines and stream the remainder strictly under stream_idle.
-				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect)
+				usage := &sseUsageTracker{}
+				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect, usage)
 				upResp.Body.Close()
 				attemptCancel()
+				rec.Usage = usage.result()
 
 				if finalTTFT > 0 {
 					rec.TTFTMs = finalTTFT.Milliseconds()
@@ -944,6 +947,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
+			upstreamBody := respBody // for token usage, read once the response is written
 			if translated {
 				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 					responseModel := ""
@@ -990,6 +994,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 			w.WriteHeader(upResp.StatusCode)
 			_, _ = w.Write(respBody)
+			rec.Usage = bodyTokenUsage(upResp.StatusCode, upstreamBody)
 
 			rec.DurationMs = time.Since(start).Milliseconds()
 			s.telemetry.RecordDecision(rec)
@@ -1195,6 +1200,12 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 				Reason:       p.Reason,
 			}
 		}
+	}
+	rec.CapabilityRejections = nil
+	for _, cr := range dec.CapabilityRejections {
+		rec.CapabilityRejections = append(rec.CapabilityRejections, telemetry.CapabilityRejection{
+			Target: cr.Target, Field: cr.Field, Detail: cr.Detail, Source: cr.Source,
+		})
 	}
 	rec.ClassifierModel = dec.ClassifierModel
 	rec.ClassifierChoice = dec.ClassifierChoice
@@ -1669,6 +1680,7 @@ func (s *Server) streamSSE(
 	firstContentTTFT time.Duration,
 	rewriteModel string,
 	dialect string,
+	usage *sseUsageTracker,
 ) (time.Duration, error) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{}) // disable write deadline for long-running SSE streams
@@ -1703,6 +1715,7 @@ func (s *Server) streamSSE(
 	pendingFlush := false
 	for _, line := range initialLines {
 		noteFailure(line)
+		usage.note(line)
 		if rewriteModel != "" {
 			line = rewriteSSEDataLineModel(line, rewriteModel, dialect)
 		}
@@ -1737,6 +1750,10 @@ func (s *Server) streamSSE(
 		if ctx.Err() != nil {
 			return pickTTFT(), ctx.Err()
 		}
+		if !pendingFlush {
+			// The previous event is on the wire: only now parse any usage it carried.
+			usage.drain()
+		}
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			if idleTimer != nil {
@@ -1745,6 +1762,7 @@ func (s *Server) streamSSE(
 			if !responseFailed {
 				noteFailure(line)
 			}
+			usage.note(line)
 			if firstContentTTFT == 0 {
 				trimmed := bytes.TrimSpace(line)
 				if bytes.HasPrefix(trimmed, []byte("data:")) && isContentBearingSSEData(trimmed, dialect) {

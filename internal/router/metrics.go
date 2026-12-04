@@ -58,6 +58,26 @@ var (
 		"Slot utilization at which the provider is marked saturated (threshold=open) and released again (threshold=close), after gpu_pool policy overrides.",
 		[]string{"provider", "threshold"}, nil,
 	)
+	providerQueueDesc = prometheus.NewDesc(
+		"marv_provider_queue_requests",
+		"Requests the provider reported on its last /metrics poll, by state: waiting (vllm:num_requests_waiting) or running (vllm:num_requests_running), including work marv did not send. Only providers whose queue depth marv polls (local vLLM) have this series.",
+		[]string{"provider", "state"}, nil,
+	)
+	providerQueuePollDesc = prometheus.NewDesc(
+		"marv_provider_queue_last_poll_timestamp_seconds",
+		"Unix time of the provider's last successful queue-depth poll. The router ignores a reading older than two discover intervals plus the probe timeout.",
+		[]string{"provider"}, nil,
+	)
+	providerQueueSaturatedDesc = prometheus.NewDesc(
+		"marv_provider_queue_saturated",
+		"1 while the router holds the provider's queue saturated (waiting reached queue_depth_open and has not yet fallen to queue_depth_close), else 0. A saturated provider is tried after every other candidate, not skipped.",
+		[]string{"provider"}, nil,
+	)
+	providerQueueThresholdDesc = prometheus.NewDesc(
+		"marv_provider_queue_depth_threshold",
+		"Waiting requests at which the provider's queue is marked saturated (threshold=open) and released again (threshold=close), after gpu_pool policy overrides. Absent while the queue signal is disabled (queue_depth_open 0).",
+		[]string{"provider", "threshold"}, nil,
+	)
 )
 
 var breakerStates = [...]BreakerState{BreakerClosed, BreakerOpen, BreakerHalfOpen}
@@ -65,9 +85,10 @@ var breakerStates = [...]BreakerState{BreakerClosed, BreakerOpen, BreakerHalfOpe
 // ProviderSlotStatus is a read-only copy of the breaker's per-provider
 // concurrency and slot-saturation latch.
 type ProviderSlotStatus struct {
-	Provider  string
-	InFlight  int
-	Saturated bool
+	Provider       string
+	InFlight       int
+	Saturated      bool
+	QueueSaturated bool
 }
 
 // ProviderSlotSnapshot returns the per-provider in-flight counts and saturation
@@ -78,7 +99,7 @@ func (cb *CircuitBreaker) ProviderSlotSnapshot() []ProviderSlotStatus {
 	defer cb.mu.Unlock()
 	out := make([]ProviderSlotStatus, 0, len(cb.providerSlots))
 	for id, ps := range cb.providerSlots {
-		out = append(out, ProviderSlotStatus{Provider: id, InFlight: ps.inFlight, Saturated: ps.saturated})
+		out = append(out, ProviderSlotStatus{Provider: id, InFlight: ps.inFlight, Saturated: ps.saturated, QueueSaturated: ps.queueSaturated})
 	}
 	return out
 }
@@ -104,6 +125,10 @@ func (c *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- providerSlotsPollDesc
 	ch <- providerSlotsSaturatedDesc
 	ch <- providerSlotsThresholdDesc
+	ch <- providerQueueDesc
+	ch <- providerQueuePollDesc
+	ch <- providerQueueSaturatedDesc
+	ch <- providerQueueThresholdDesc
 }
 
 // Collect implements prometheus.Collector.
@@ -206,6 +231,7 @@ func (c *StateCollector) collectProviders(ch chan<- prometheus.Metric, cfg *conf
 		if c.r.catalog == nil {
 			continue
 		}
+		c.collectQueue(ch, cb, id, cfg.Providers[id], ps)
 		slots, ok := c.r.catalog.ProviderSlots(id)
 		if !ok {
 			continue
@@ -223,5 +249,28 @@ func (c *StateCollector) collectProviders(ch chan<- prometheus.Metric, cfg *conf
 		ch <- prometheus.MustNewConstMetric(providerSlotsSaturatedDesc, prometheus.GaugeValue, saturated, id)
 		ch <- prometheus.MustNewConstMetric(providerSlotsThresholdDesc, prometheus.GaugeValue, pol.SlotUtilizationOpen, id, "open")
 		ch <- prometheus.MustNewConstMetric(providerSlotsThresholdDesc, prometheus.GaugeValue, pol.SlotUtilizationClose, id, "close")
+	}
+}
+
+// collectQueue exports the provider's polled request-queue depth (vLLM /metrics), when the
+// catalog has a reading for it.
+func (c *StateCollector) collectQueue(ch chan<- prometheus.Metric, cb *CircuitBreaker, id string, pCfg *config.ProviderConfig, ps ProviderSlotStatus) {
+	q, ok := c.r.catalog.ProviderQueue(id)
+	if !ok {
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(providerQueueDesc, prometheus.GaugeValue, float64(q.Waiting), id, "waiting")
+	ch <- prometheus.MustNewConstMetric(providerQueueDesc, prometheus.GaugeValue, float64(q.Running), id, "running")
+	if !q.UpdatedAt.IsZero() {
+		ch <- prometheus.MustNewConstMetric(providerQueuePollDesc, prometheus.GaugeValue, float64(q.UpdatedAt.UnixNano())/1e9, id)
+	}
+	saturated := 0.0
+	if ps.QueueSaturated {
+		saturated = 1
+	}
+	ch <- prometheus.MustNewConstMetric(providerQueueSaturatedDesc, prometheus.GaugeValue, saturated, id)
+	if open, closeAt := cb.queueThresholds(pCfg); open > 0 {
+		ch <- prometheus.MustNewConstMetric(providerQueueThresholdDesc, prometheus.GaugeValue, float64(open), id, "open")
+		ch <- prometheus.MustNewConstMetric(providerQueueThresholdDesc, prometheus.GaugeValue, float64(closeAt), id, "close")
 	}
 }

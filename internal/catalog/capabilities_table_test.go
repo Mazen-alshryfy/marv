@@ -160,8 +160,10 @@ func TestEmbeddedCapabilitiesRuleExamplesSelectTheirRule(t *testing.T) {
 				t.Errorf("example %q of rule %d %q selected %s (index %d)", ex, i, rule.Match, name, got)
 			}
 		}
-		if rule.Capabilities.MaxInputTokens != nil {
-			t.Errorf("rule %q sets max_input_tokens; the table publishes context_window only", rule.Match)
+		// max_input_tokens appears only where the vendor publishes it next to a
+		// larger context window (see the table header).
+		if c := rule.Capabilities; c.MaxInputTokens != nil && (c.ContextWindow == nil || *c.MaxInputTokens >= *c.ContextWindow) {
+			t.Errorf("rule %q sets max_input_tokens without a larger context_window", rule.Match)
 		}
 	}
 }
@@ -195,6 +197,14 @@ func TestEmbeddedCapabilitiesNearMissesFailOpen(t *testing.T) {
 		"mistral-large-2512", "mistral-large-4-0", "mistral-large-latest", "devstral-2512", "devstral-small-latest",
 		"codestral-embed", "codestral-latest",
 		"kimi-k2.5", "kimi-k2.6", "kimi-k2.7-code", "kimi-k2-thinking", "moonshotai/kimi-k2-thinking",
+		// GPT-5 family: shut down (or days from it), access-gated, moving aliases,
+		// undocumented snapshots, and releases the table does not name.
+		"gpt-5", "gpt-5-2025-08-07", "gpt-5-mini", "gpt-5-mini-2025-08-07", "gpt-5-nano-2025-08-07",
+		"gpt-5-pro", "gpt-5-pro-2025-10-06", "gpt-5-codex", "gpt-5-chat-latest",
+		"gpt-5.1-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini", "gpt-5.1-chat-latest",
+		"gpt-5.2-codex", "gpt-5.2-chat-latest", "gpt-5.3", "gpt-5.3-chat-latest",
+		"gpt-5.4-cyber", "gpt-5.5-cyber-preview", "gpt-5.6-cyber", "gpt-5.5-mini", "gpt-5.6-pro",
+		"gpt-5.6-sol-2027-01-15", "gpt-5.4-2026-01-01", "gpt-5.7", "gpt-6.2-sol", "openai/gpt-5",
 	} {
 		if got := LookupEmbeddedCapabilities(id); got != nil {
 			t.Errorf("near-miss %q matched the embedded table: %+v", id, got)
@@ -248,7 +258,7 @@ func TestResolveCapsLooksUpUpstreamIDOnly(t *testing.T) {
 	remote := &config.ProviderConfig{}
 
 	// Familiar alias name -> local VL model: upstream decides (vision true, no gpt-4o-mini limits).
-	c := resolveCaps(remote, "gpt-4o-mini", "Qwen/Qwen2.5-VL-7B-Instruct", nil)
+	c, _ := resolveCaps(remote, "gpt-4o-mini", "Qwen/Qwen2.5-VL-7B-Instruct", nil)
 	if c.Vision == nil || !*c.Vision || c.MaxOutputTokens != nil || c.ContextWindow != nil {
 		t.Fatalf("alias gpt-4o-mini -> Qwen2.5-VL: want upstream caps (vision=true, no limits), got %+v", c)
 	}
@@ -257,13 +267,13 @@ func TestResolveCapsLooksUpUpstreamIDOnly(t *testing.T) {
 	}
 
 	// Familiar alias name -> unknown upstream: nothing from the table.
-	c = resolveCaps(remote, "claude-haiku-4-5", "my-private-finetune", nil)
+	c, _ = resolveCaps(remote, "claude-haiku-4-5", "my-private-finetune", nil)
 	if *c != (config.Capabilities{}) {
 		t.Fatalf("alias claude-haiku-4-5 -> unknown upstream: want empty caps, got %+v", c)
 	}
 
 	// Alias with no resolved upstream (zero hits): nothing from the table either.
-	c = resolveCaps(remote, "gpt-4o", "", nil)
+	c, _ = resolveCaps(remote, "gpt-4o", "", nil)
 	if *c != (config.Capabilities{}) {
 		t.Fatalf("zero-hit alias gpt-4o: want empty caps, got %+v", c)
 	}
@@ -275,7 +285,7 @@ func TestResolveCapsDoesNotMixTokenLimitSources(t *testing.T) {
 
 	// Provider default sets only context_window.
 	p := &config.ProviderConfig{DefaultCapabilities: &config.Capabilities{ContextWindow: intp(1000000)}}
-	c := resolveCaps(p, "claude-haiku-4-5", "claude-haiku-4-5", nil)
+	c, _ := resolveCaps(p, "claude-haiku-4-5", "claude-haiku-4-5", nil)
 	if c.MaxInputTokens != nil || c.MaxOutputTokens != nil || *c.ContextWindow != 1000000 {
 		t.Fatalf("default context_window override: want only cw=1000000, got cw=%v in=%v out=%v", c.ContextWindow, c.MaxInputTokens, c.MaxOutputTokens)
 	}
@@ -290,26 +300,26 @@ func TestResolveCapsDoesNotMixTokenLimitSources(t *testing.T) {
 	p = &config.ProviderConfig{Models: map[string]*config.ModelOverrideCfg{
 		"gpt-4.1": {Capabilities: &config.Capabilities{ContextWindow: intp(32768)}},
 	}}
-	c = resolveCaps(p, "gpt-4.1", "gpt-4.1", nil)
+	c, _ = resolveCaps(p, "gpt-4.1", "gpt-4.1", nil)
 	if c.MaxInputTokens != nil || c.MaxOutputTokens != nil || *c.ContextWindow != 32768 {
 		t.Fatalf("per-model context_window override: want only cw=32768, got cw=%v in=%v out=%v", c.ContextWindow, c.MaxInputTokens, c.MaxOutputTokens)
 	}
 
 	// Discovery sets a window smaller than the table's max_output_tokens.
-	c = resolveCaps(&config.ProviderConfig{}, "gpt-4.1", "gpt-4.1", &config.Capabilities{ContextWindow: intp(16384), MaxInputTokens: intp(16384)})
+	c, _ = resolveCaps(&config.ProviderConfig{}, "gpt-4.1", "gpt-4.1", &config.Capabilities{ContextWindow: intp(16384), MaxInputTokens: intp(16384)})
 	if c.MaxOutputTokens != nil {
 		t.Fatalf("discovered 16k window kept table max_output_tokens=%d", *c.MaxOutputTokens)
 	}
 
 	// No higher layer sets a limit: the table's limits apply.
-	c = resolveCaps(&config.ProviderConfig{}, "claude-haiku-4-5", "claude-haiku-4-5", nil)
+	c, _ = resolveCaps(&config.ProviderConfig{}, "claude-haiku-4-5", "claude-haiku-4-5", nil)
 	if c.ContextWindow == nil || *c.ContextWindow != 200000 || c.MaxOutputTokens == nil || *c.MaxOutputTokens != 64000 {
 		t.Fatalf("table limits missing: %+v", c)
 	}
 }
 
 func TestResolveCapsLocalProviderTakesNoTableLimits(t *testing.T) {
-	c := resolveCaps(&config.ProviderConfig{Local: true}, "gpt-4.1", "gpt-4.1", nil)
+	c, _ := resolveCaps(&config.ProviderConfig{Local: true}, "gpt-4.1", "gpt-4.1", nil)
 	if c.ContextWindow != nil || c.MaxInputTokens != nil || c.MaxOutputTokens != nil {
 		t.Fatalf("local provider took table limits: %+v", c)
 	}
@@ -337,7 +347,7 @@ providers:
 	if p.UseEmbeddedCapabilities() {
 		t.Fatalf("embedded_capabilities: false not honoured by UseEmbeddedCapabilities")
 	}
-	c := resolveCaps(p, "claude-haiku-4-5", "claude-haiku-4-5", nil)
+	c, _ := resolveCaps(p, "claude-haiku-4-5", "claude-haiku-4-5", nil)
 	if *c != (config.Capabilities{}) {
 		t.Fatalf("embedded_capabilities: false still applied the table: %+v", c)
 	}
@@ -364,7 +374,7 @@ func TestEmbeddedTableDoesNotRejectNewerModels(t *testing.T) {
 		{"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B", RequestCapabilities{EstimatedInputTokens: 150000}},
 		{"meta-llama/Llama-4-Scout-17B-16E-Instruct", RequestCapabilities{HasImages: true, EstimatedInputTokens: 500000}},
 	} {
-		c := resolveCaps(&config.ProviderConfig{}, tc.id, tc.id, nil)
+		c, _ := resolveCaps(&config.ProviderConfig{}, tc.id, tc.id, nil)
 		if err := CheckCapabilities(c, tc.req); err != nil {
 			t.Errorf("%s: request rejected by embedded table: %v (caps %+v)", tc.id, err, c)
 		}
@@ -386,6 +396,63 @@ func TestEmbeddedCapabilitiesCurrentClaudeLimits(t *testing.T) {
 		}
 		if err := CheckCapabilities(c, RequestCapabilities{RequestedMaxOutput: 128001}); err == nil {
 			t.Errorf("%s: 128001 max_tokens should exceed the documented 128K", id)
+		}
+	}
+}
+
+// GPT-5 family rows carry the figures on OpenAI's model pages: 128,000 max
+// output, and a 1,050,000 or 400,000 context window.
+func TestEmbeddedCapabilitiesGPT5Limits(t *testing.T) {
+	for _, tc := range []struct {
+		id         string
+		ctx        int
+		structured bool // the page lists structured outputs
+		maxIn      int  // the page's "Maximum input tokens", 0 when it states none
+	}{
+		{"gpt-5.6-sol", 1050000, true, 922000}, {"gpt-5.6", 1050000, true, 922000}, {"openai/gpt-5.6-sol", 1050000, true, 922000},
+		{"gpt-5.6-terra", 1050000, true, 922000}, {"gpt-5.6-luna", 1050000, true, 922000},
+		{"gpt-5.5", 1050000, true, 0}, {"gpt-5.5-2026-04-23", 1050000, true, 0},
+		{"gpt-5.5-pro", 1050000, true, 0}, {"gpt-5.5-pro-2026-04-23", 1050000, true, 0},
+		{"gpt-5.4", 1050000, true, 0}, {"gpt-5.4-2026-03-05", 1050000, true, 0},
+		{"gpt-5.4-pro", 1050000, false, 0}, {"gpt-5.4-pro-2026-03-05", 1050000, false, 0},
+		{"gpt-5.4-mini", 400000, true, 272000}, {"gpt-5.4-mini-2026-03-17", 400000, true, 272000},
+		{"gpt-5.4-nano", 400000, true, 272000}, {"gpt-5.4-nano-2026-03-17", 400000, true, 272000},
+		{"gpt-5.3-codex", 400000, true, 272000},
+		{"gpt-5.2", 400000, true, 0}, {"gpt-5.2-2025-12-11", 400000, true, 0},
+		{"gpt-5.2-pro", 400000, false, 0}, {"gpt-5.2-pro-2025-12-11", 400000, false, 0},
+		{"gpt-5.1", 400000, true, 0}, {"gpt-5.1-2025-11-13", 400000, true, 0},
+	} {
+		c := LookupEmbeddedCapabilities(tc.id)
+		if c == nil {
+			t.Errorf("%s: not in the table", tc.id)
+			continue
+		}
+		if c.ContextWindow == nil || *c.ContextWindow != tc.ctx || c.MaxOutputTokens == nil || *c.MaxOutputTokens != 128000 {
+			t.Errorf("%s: want %d context / 128000 output, got %+v", tc.id, tc.ctx, c)
+		}
+		if tc.maxIn == 0 && c.MaxInputTokens != nil {
+			t.Errorf("%s: the page states no maximum input, got max_input_tokens %d", tc.id, *c.MaxInputTokens)
+		}
+		if tc.maxIn != 0 && (c.MaxInputTokens == nil || *c.MaxInputTokens != tc.maxIn) {
+			t.Errorf("%s: want max_input_tokens %d from the page, got %v", tc.id, tc.maxIn, c.MaxInputTokens)
+		}
+		if c.Vision == nil || !*c.Vision || c.Tools == nil || !*c.Tools || c.Reasoning == nil || !*c.Reasoning {
+			t.Errorf("%s: want vision, tools and reasoning true, got %+v", tc.id, c)
+		}
+		if tc.structured != (c.StructuredOutputs != nil && *c.StructuredOutputs) || (!tc.structured && c.StructuredOutputs != nil) {
+			t.Errorf("%s: structured_outputs want %v (unset when the page does not list it), got %v", tc.id, tc.structured, c.StructuredOutputs)
+		}
+		// max_completion_tokens is read into RequestedMaxOutput (tokenest), so this
+		// is the check a Chat Completions request with max_completion_tokens meets.
+		if err := CheckCapabilities(c, RequestCapabilities{RequestedMaxOutput: 128001}); err == nil {
+			t.Errorf("%s: 128001 output tokens should exceed the documented 128,000", tc.id)
+		}
+		within := tc.ctx - 128000
+		if tc.maxIn != 0 {
+			within = tc.maxIn
+		}
+		if err := CheckCapabilities(c, RequestCapabilities{HasImages: true, HasTools: true, RequestedMaxOutput: 1000, EstimatedInputTokens: within}); err != nil {
+			t.Errorf("%s: a request within the documented limits was rejected: %v", tc.id, err)
 		}
 	}
 }

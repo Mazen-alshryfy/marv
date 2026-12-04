@@ -126,6 +126,12 @@ type StreamTranslator interface {
 	// ErrStreamTruncated instead of fabricating a clean completion. Calling Finish
 	// multiple times or after a terminal event is a no-op.
 	Finish() (frames [][]byte, err error)
+
+	// Usage returns the token usage the upstream has reported so far, as total input
+	// tokens (cache reads and writes included) and output tokens, from the state the
+	// translator already keeps for its own usage frames. ok is false while the upstream
+	// has reported none.
+	Usage() (inputTokens, outputTokens int, ok bool)
 }
 
 // KeepaliveFrame returns a frame that keeps a clientDialect SSE stream (and any

@@ -16,6 +16,7 @@ import (
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/dialect"
+	"github.com/mwpastore/marv/internal/store"
 )
 
 var (
@@ -153,6 +154,10 @@ type Decision struct {
 	sessionFloors    map[string]string // see SessionPin.Floors; replaced, never mutated in place
 	sessionKey       SessionKey
 	sessionsActive   bool
+
+	// CapabilityRejections lists targets dropped by a capability check, with the
+	// source of the failing value (see capability_provenance.go).
+	CapabilityRejections []CapabilityRejection `json:"capability_rejections,omitempty"`
 }
 
 // Snapshot is an immutable compiled routing table swapped atomically via atomic.Pointer.
@@ -182,12 +187,23 @@ type Router struct {
 	catalog    *catalog.Catalog
 	classifier Classifier
 	logger     *slog.Logger
-	sessions   SessionStore
+	store      *store.Store
+	sessions   SessionStore // == store.Sessions
 	breaker    *CircuitBreaker
 	randFloat  func() float64 // injectable for deterministic weighted tests
 }
 
+// New builds a router over the default pure in-memory store.
 func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, error) {
+	return NewWithStore(cfg, cat, clf, store.NewMemory(cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration))
+}
+
+// NewWithStore builds a router whose sticky sessions and drains live in st. The
+// control plane reaches st (including its route overrides) through Store.
+func NewWithStore(cfg *config.Config, cat *catalog.Catalog, clf Classifier, st *store.Store) (*Router, error) {
+	if err := st.Validate(); err != nil {
+		return nil, err
+	}
 	s, err := compileSnapshot(cfg, 1)
 	if err != nil {
 		return nil, err
@@ -199,8 +215,9 @@ func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, err
 		catalog:    cat,
 		classifier: clf,
 		logger:     slog.Default(),
-		sessions:   NewMemorySessionStore(cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration),
-		breaker:    NewCircuitBreaker(cfg.CircuitBreakers, cat),
+		store:      st,
+		sessions:   st.Sessions,
+		breaker:    newCircuitBreaker(cfg.CircuitBreakers, cat, st.Drains),
 		randFloat:  rand.Float64,
 	}
 	r.snap.Store(s)
@@ -217,6 +234,11 @@ func (r *Router) SetLogger(logger *slog.Logger) {
 // Breaker returns the router's live circuit-breaker & drain controller.
 func (r *Router) Breaker() *CircuitBreaker {
 	return r.breaker
+}
+
+// Store returns the runtime state store shared with the control plane.
+func (r *Router) Store() *store.Store {
+	return r.store
 }
 
 // Sessions returns the router's sticky session store.
@@ -693,7 +715,7 @@ func (r *Router) resolveTarget(
 	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
 	if !isCatchAll {
-		if err := r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities); err != nil {
+		if err := r.checkTargetCapabilitiesFor(dec, rt.CanonicalID, req.Capabilities); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrCapabilityMismatch, err)
 		}
 	}
@@ -735,7 +757,7 @@ func (r *Router) resolveComplex(
 			if cls.Name != preferredPin.ClassName {
 				continue
 			}
-			if ok, _ := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1); ok {
+			if ok, _ := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1, nil); ok {
 				steps, err := r.resolveRouteSpec(ctx, s, cls.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin)
 				if err == nil && len(steps) > 0 {
 					if promoted, matched := promotePinnedTarget(steps, preferredPin.TargetID); matched {
@@ -792,7 +814,7 @@ func (r *Router) resolveComplex(
 			})
 			continue
 		}
-		ok, reason := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1)
+		ok, reason := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1, dec)
 		if !ok {
 			dec.PrunedClasses = append(dec.PrunedClasses, PrunedClass{
 				VirtualModel: vmID,
@@ -929,6 +951,7 @@ func (r *Router) classEligibleForClassification(
 	localOnly bool,
 	visited map[string]bool,
 	depth int,
+	dec *Decision, // records a capability rejection when non-nil
 ) (bool, string) {
 	pruned := pruneRouteForLocalOnly(s, cls.Route, localOnly)
 	if pruned == nil || pruned.Target == "" {
@@ -951,7 +974,7 @@ func (r *Router) classEligibleForClassification(
 
 	// Primary target is a real model:
 	// Rule A: Capabilities checked on PRIMARY target only (fail-open).
-	if err := r.checkTargetCapabilities(pruned.Target, req.Capabilities); err != nil {
+	if err := r.checkTargetCapabilitiesFor(dec, pruned.Target, req.Capabilities); err != nil {
 		return false, "capability:" + err.Error()
 	}
 
@@ -992,7 +1015,7 @@ func (r *Router) virtualModelReachable(
 			}
 		}
 		for _, cls := range vm.Classes {
-			if ok, _ := r.classEligibleForClassification(s, cls, req, localOnly, visited, depth+1); ok {
+			if ok, _ := r.classEligibleForClassification(s, cls, req, localOnly, visited, depth+1, nil); ok {
 				return true
 			}
 		}
@@ -1102,7 +1125,7 @@ func (r *Router) resolveRouteSpec(
 		if !providerCompatibleWithDialect(rt.ProviderCfg, reqDialect, req.RequireNativeDialect) {
 			return
 		}
-		capOK := skipCaps || r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities) == nil
+		capOK := skipCaps || r.checkTargetCapabilitiesFor(dec, rt.CanonicalID, req.Capabilities) == nil
 		if capOK && r.isTargetAvailable(s, rt.CanonicalID) {
 			seenReal[target] = struct{}{}
 			out = append(out, PlanStep{Target: &rt})
@@ -1158,7 +1181,7 @@ func (r *Router) resolveRouteSpec(
 		if !r.isTargetAvailable(s, fb.Target) {
 			continue
 		}
-		if !skipCaps && r.checkTargetCapabilities(fb.Target, req.Capabilities) != nil {
+		if !skipCaps && r.checkTargetCapabilitiesFor(dec, fb.Target, req.Capabilities) != nil {
 			continue
 		}
 		eligibleFB = append(eligibleFB, fb)
@@ -1482,7 +1505,7 @@ func (r *Router) checkTargetCapabilities(canonicalID string, reqCaps catalog.Req
 	if !ok {
 		return nil // fail-open when unknown
 	}
-	return catalog.CheckCapabilities(entry.Capabilities, reqCaps)
+	return catalog.CheckCapabilitiesWithSources(entry.Capabilities, entry.CapSources, reqCaps)
 }
 
 func (r *Router) weightedOrder(items []config.FallbackTarget) []config.FallbackTarget {
