@@ -397,7 +397,7 @@ assert.equal(sourceLink("javascript:alert(1)"), "", "sourceLink must only link h
 // Issue #54: legends are per-entry lists, not run-on lines. Pin the structure
 // so a legend cannot regress to '·'-joined definitions or anonymous divs.
 function legendEntries(html, label) {
-  const m = html.match(/<div class="legend"><ul>([\s\S]*?)<\/ul><\/div>/);
+  const m = html.match(/<div class="legend"><ul role="list">([\s\S]*?)<\/ul><\/div>/);
   assert.ok(m, label + " legend must be a ul inside div.legend");
   assert.ok(!m[1].includes("·"), label + " legend must not join entries with '·': " + m[1]);
   return (m[1].match(/<li>/g) || []).length;
