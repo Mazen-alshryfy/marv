@@ -69,7 +69,7 @@ on:
           below; changing this without changing the checksum fails the install.
         type: string
         required: false
-        default: 4.2.4
+        default: 4.3.2
 
 jobs:
   chart:
