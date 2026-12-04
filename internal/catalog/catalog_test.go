@@ -336,7 +336,10 @@ func TestServingTierVariantExposureAndAnnotation(t *testing.T) {
 			{"id":"priv/hidden-model"},
 			{"id":"priv/hidden-model:beta"},
 			{"id":"leak/team-tier-2.5-pro"},
-			{"id":"leak/team-tier-2.5-pro:solo"}
+			{"id":"leak/team-tier-2.5-pro:solo"},
+			{"id":"wld/w-model"},
+			{"id":"wld/w-model:free"},
+			{"id":"wld/w-model:free:online"}
 		]}`))
 	}))
 	defer srv.Close()
@@ -352,10 +355,17 @@ providers:
       - "*-2.5-pro"
       - "exact/team-model"
       - "priv/hidden-model:*"
+      - "wld/*:free"
     models:
       "google/gemini-2.5-pro":
         capabilities:
           vision: false
+      "google/gemini-2.5-pro:free":
+        capabilities:
+          max_output_tokens: 1024
+      "vanishing/model-x":
+        capabilities:
+          vision: true
     aliases:
       - match: "leak/team-tier-2.5-pro:solo"
         as: "bargain"
@@ -370,11 +380,15 @@ virtual_providers:
           target: aggregator/google/gemini-2.5-pro:free
           fallbacks:
             - target: aggregator/meta-llama/llama-3.1-8b-instruct
-              weight: 25
+              weight: 20
             - target: aggregator/meta-llama/llama-3.1-8b-instruct:free
-              weight: 25
+              weight: 20
             - target: aggregator/priv/hidden-model
-              weight: 50
+              weight: 20
+            - target: aggregator/vanishing/model-x
+              weight: 20
+            - target: aggregator/vanishing/model-x:free
+              weight: 20
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
 	if err != nil {
@@ -465,6 +479,49 @@ virtual_providers:
 	// Operator capability overrides configured on the base apply to its variant.
 	if variant.Capabilities == nil || variant.Capabilities.Vision == nil || *variant.Capabilities.Vision {
 		t.Fatalf("expected inherited vision:false override on variant, got %+v", variant.Capabilities)
+	}
+
+	// Exposure inheritance steps parent-by-parent through wildcard-exposed
+	// intermediates: "wld/*:free" glob-exposes "wld/w-model:free", which then
+	// exposes the stacked ":free:online" even though neither matches a root-level
+	// glob and the root "wld/w-model" stays unexposed.
+	if e, ok := cat.Get("aggregator/wld/w-model"); ok && e.Exposed {
+		t.Fatalf("root of an intermediate-wildcard chain must stay unexposed, got %+v", e)
+	}
+	wFree, ok := cat.Get("aggregator/wld/w-model:free")
+	if !ok || !wFree.Exposed {
+		t.Fatalf("expected wildcard-glob-exposed variant, got %+v", wFree)
+	}
+	if wFree.VariantOf != "" {
+		t.Fatalf("no annotation while the base stays unexposed, got %q", wFree.VariantOf)
+	}
+	wDeep, ok := cat.Get("aggregator/wld/w-model:free:online")
+	if !ok || !wDeep.Exposed || wDeep.VariantOf != "aggregator/wld/w-model:free" {
+		t.Fatalf("expected transitively inherited stacked variant, got %+v", wDeep)
+	}
+
+	// Partial variant overrides LAYER on top of base guardrails instead of
+	// replacing them: vision:false from the base survives alongside the variant's
+	// own max_output_tokens.
+	if variant.Capabilities == nil || variant.Capabilities.MaxOutputTokens == nil || *variant.Capabilities.MaxOutputTokens != 1024 {
+		t.Fatalf("expected variant's own max_output_tokens override, got %+v", variant.Capabilities)
+	}
+	if variant.Capabilities == nil || variant.Capabilities.Vision == nil || *variant.Capabilities.Vision {
+		t.Fatalf("base vision:false guardrail must survive partial variant override, got %+v", variant.Capabilities)
+	}
+
+	// ensureTracked entries (routing-referenced but absent from upstream
+	// discovery) inherit base capability overrides too — the merge needs only
+	// config, never discovery state.
+	vanishFree, ok := cat.Get("aggregator/vanishing/model-x:free")
+	if !ok || vanishFree.Exposed {
+		t.Fatalf("expected referenced pre-discovery variant tracked but unexposed, got %+v", vanishFree)
+	}
+	if vanishFree.Capabilities == nil || vanishFree.Capabilities.Vision == nil || !*vanishFree.Capabilities.Vision {
+		t.Fatalf("pre-discovery variant must inherit base vision:true override, got %+v", vanishFree.Capabilities)
+	}
+	if vanishFree.VariantOf != "" {
+		t.Fatalf("pre-discovery variant must not annotate an unexposed base, got %q", vanishFree.VariantOf)
 	}
 
 	// Routing-referencing the variant enrolls it (health-check tracked).

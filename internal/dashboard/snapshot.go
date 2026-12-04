@@ -356,7 +356,14 @@ func buildModels(
 			} else {
 				// A variant exposed by inheriting its glob-named base's exposure has no
 				// passthrough pattern of its own; it is still listed via passthrough.
-				mv.Passthrough = passthroughMatches(pi.passthrough, e.UpstreamID) || (e.Exposed && e.VariantOf != "")
+				// Local-discovery providers list everything upstream serves, so a
+				// locally discovered variant must not wear the badge.
+				localDiscover := false
+				if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
+					localDiscover = p.Local && p.Discover
+				}
+				mv.Passthrough = passthroughMatches(pi.passthrough, e.UpstreamID) ||
+					(!localDiscover && e.Exposed && e.VariantOf != "")
 			}
 		}
 		mv.Metrics = metricsIdx.forModel(e.Provider, e.UpstreamID, e.ID)

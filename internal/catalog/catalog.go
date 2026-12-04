@@ -1327,21 +1327,33 @@ func (c *Catalog) rebuildEntries() {
 			uidExposed[uid] = exp
 		}
 
-		// Resolve variant exposure over the sorted IDs so a stacked "a:free:online"
-		// sees its parent "a:free" already resolved (every prefix sorts before its
-		// extensions). Aliased IDs never inherit: their exposure is governed solely
-		// by the alias rules below.
+		// Resolve variant exposure parent-by-parent over the sorted IDs: a stacked
+		// "a:free:online" sees its parent "a:free" already resolved (every prefix
+		// sorts before its extensions). Inheritance steps one level up at a time and
+		// requires the parent to be wildcard-glob-exposed itself, so an intermediate
+		// that is aliased, missing, or only exactly-passthroughed stops the chain —
+		// it never jumps past one to a wildcard-hit root.
 		variantExposed := make(map[string]bool, len(uidExposed))
 		for uid, exp := range uidExposed {
 			variantExposed[uid] = exp
+		}
+		globExposed := make(map[string]bool, len(uidGlobHit))
+		for uid := range uidGlobHit {
+			if uidExposed[uid] {
+				globExposed[uid] = true
+			}
 		}
 		for _, uid := range upstreamIDs {
 			if variantExposed[uid] || uidAlias[uid] != "" {
 				continue
 			}
-			root, isVariant := variantRootBase(discovered, uid)
-			if isVariant && uidGlobHit[root] && variantExposed[root] {
+			parent, ok := splitVariantSuffix(uid)
+			if !ok {
+				continue
+			}
+			if _, exists := discovered[parent]; exists && globExposed[parent] {
 				variantExposed[uid] = true
+				globExposed[uid] = true
 			}
 		}
 
@@ -1357,7 +1369,7 @@ func (c *Catalog) rebuildEntries() {
 			exposed := variantExposed[uid]
 			_, referenced := refModels[uid]
 			if exposed || referenced {
-				caps, capSrc := resolveCaps(pr.cfg, capabilityOverrideName(pr.cfg, uid), uid, dm.capabilities)
+				caps, capSrc := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
 				canon := id + "/" + uid
 				next[canon] = &ModelEntry{
 					ID:           canon,
@@ -1562,48 +1574,32 @@ func splitVariantSuffix(uid string) (base string, ok bool) {
 	return base, true
 }
 
-// variantRootBase walks the "<model>:<tier>" chain of a discovered model up to
-// its deepest non-variant ancestor on the same provider ("a:free:online" roots at
-// "a"). The second result reports whether uid was a variant at all.
-func variantRootBase(discovered map[string]*discoveredModel, uid string) (string, bool) {
-	cur := uid
-	for {
+// mergedVariantOverrides layers a model's operator capabilities overrides from
+// the outermost variant base down to modelName itself, so a variant entry that
+// sets a single field (or is empty) still inherits the guardrails configured on
+// its base instead of silently dropping them; inner (more specific) fields win.
+// Entries absent or with nil Capabilities contribute nothing. The chain walk
+// also covers pre-discovery entries (ensureTracked): the override merge needs
+// only config, never discovery state.
+func mergedVariantOverrides(pCfg *config.ProviderConfig, modelName string) *config.Capabilities {
+	var chain []string
+	for cur := modelName; ; {
+		chain = append(chain, cur)
 		base, ok := splitVariantSuffix(cur)
 		if !ok {
-			return cur, cur != uid
-		}
-		if _, exists := discovered[base]; !exists {
-			return cur, cur != uid
+			break
 		}
 		cur = base
 	}
-}
-
-// capabilityOverrideName picks the config key whose operator capabilities
-// override applies to uid: uid itself when it defines one, otherwise the nearest
-// variant base in the "<model>:<tier>" chain that does — an exposed variant must
-// not bypass guardrails (token caps, vision: false, ...) configured on its base.
-// Returns "" when no override anywhere in the chain applies, which resolveCaps
-// treats as "no override".
-func capabilityOverrideName(pCfg *config.ProviderConfig, uid string) string {
-	if pCfg.Models != nil {
-		if _, ok := pCfg.Models[uid]; ok {
-			return uid
+	var out *config.Capabilities
+	for i := len(chain) - 1; i >= 0; i-- {
+		m, ok := pCfg.Models[chain[i]]
+		if !ok || m == nil || m.Capabilities == nil {
+			continue
 		}
+		out = out.Merge(m.Capabilities)
 	}
-	cur := uid
-	for {
-		base, ok := splitVariantSuffix(cur)
-		if !ok {
-			return ""
-		}
-		if pCfg.Models != nil {
-			if _, ok := pCfg.Models[base]; ok {
-				return base
-			}
-		}
-		cur = base
-	}
+	return out
 }
 
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded
@@ -1624,9 +1620,7 @@ func capabilityOverrideName(pCfg *config.ProviderConfig, uid string) string {
 func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, discovered *config.Capabilities) (*config.Capabilities, config.CapabilityProvenance) {
 	var override *config.Capabilities
 	if pCfg.Models != nil {
-		if mCfg, ok := pCfg.Models[modelName]; ok && mCfg != nil {
-			override = mCfg.Capabilities
-		}
+		override = mergedVariantOverrides(pCfg, modelName)
 	}
 
 	var embedded *config.Capabilities
