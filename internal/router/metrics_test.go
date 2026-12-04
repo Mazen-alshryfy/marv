@@ -2,10 +2,12 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -333,5 +335,86 @@ func TestStateCollectorDropsSeriesAfterReload(t *testing.T) {
 	assertBreakerState(t, got, "provider", "la", "", "", BreakerOpen)
 	if got[providerKey("marv_provider_slots", "la")] != 2 {
 		t.Errorf("la slots lost after reload: %v", got)
+	}
+}
+
+func TestStateCollectorQueueFromFakeVLLM(t *testing.T) {
+	var waiting atomic.Int32
+	waiting.Store(9)
+	vllm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"q1"}]}`))
+		case "/metrics":
+			fmt.Fprintf(w, "vllm:num_requests_waiting{model_name=\"q1\"} %d\nvllm:num_requests_running{model_name=\"q1\"} 4\n", waiting.Load())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer vllm.Close()
+
+	yaml := strings.Replace(metricsTestYAML, `  cloud:
+    type: openrouter`, `  vq:
+    type: vllm
+    dialect: openai
+    local: true
+    discover: true
+    gpu_pool: gpu1
+    base_url: `+vllm.URL+`
+  cloud:
+    type: openrouter`, 1)
+	yaml = strings.Replace(yaml, `  pools:
+`, `  pools:
+    gpu1:
+      queue_depth_open: 6
+      queue_depth_close: 2
+`, 1)
+	rt, cat, cfg := newMetricsTestRouter(t, yaml)
+	before := time.Now()
+	cat.RefreshAll(context.Background())
+
+	got := gather(t, rt)
+	want := map[string]float64{
+		providerKey("marv_provider_queue_requests", "vq", "state", "waiting"):          9,
+		providerKey("marv_provider_queue_requests", "vq", "state", "running"):          4,
+		providerKey("marv_provider_queue_saturated", "vq"):                             0, // nothing has evaluated the latch yet
+		providerKey("marv_provider_queue_depth_threshold", "vq", "threshold", "open"):  6,
+		providerKey("marv_provider_queue_depth_threshold", "vq", "threshold", "close"): 2,
+	}
+	for k, v := range want {
+		if g, ok := got[k]; !ok || g != v {
+			t.Errorf("%s = %v (present %v), want %v", k, g, ok, v)
+		}
+	}
+	ts := got[providerKey("marv_provider_queue_last_poll_timestamp_seconds", "vq")]
+	if ts < float64(before.Unix()) || ts > float64(time.Now().Unix()+1) {
+		t.Errorf("last poll timestamp %v not within the refresh", ts)
+	}
+	// Providers whose queue marv does not poll get no queue series.
+	for k := range got {
+		if strings.Contains(k, "marv_provider_queue") && !strings.Contains(k, "provider=vq") {
+			t.Errorf("unexpected queue series %s", k)
+		}
+	}
+
+	// The router evaluates the latch on its next routing check: 9 waiting >= 6 opens it.
+	if sat, _ := rt.Breaker().QueueSaturated("vq", cfg.Providers["vq"]); !sat {
+		t.Fatalf("expected vq queue saturated")
+	}
+	if got := gather(t, rt)[providerKey("marv_provider_queue_saturated", "vq")]; got != 1 {
+		t.Errorf("queue_saturated = %v after the latch opened, want 1", got)
+	}
+
+	// A fresh poll below the close threshold releases it.
+	waiting.Store(1)
+	time.Sleep(10 * time.Millisecond) // the next poll must be newer than the last one seen
+	cat.RefreshAll(context.Background())
+	if sat, _ := rt.Breaker().QueueSaturated("vq", cfg.Providers["vq"]); sat {
+		t.Fatalf("expected vq queue released")
+	}
+	got = gather(t, rt)
+	if got[providerKey("marv_provider_queue_requests", "vq", "state", "waiting")] != 1 || got[providerKey("marv_provider_queue_saturated", "vq")] != 0 {
+		t.Errorf("after release: waiting=%v saturated=%v, want 1 and 0",
+			got[providerKey("marv_provider_queue_requests", "vq", "state", "waiting")], got[providerKey("marv_provider_queue_saturated", "vq")])
 	}
 }
