@@ -39,6 +39,25 @@ type Inspection struct {
 	// Raw identifiers are never stored.
 	SessionHint string
 	UserTurns   int
+	// Responses holds OpenAI Responses API request properties that routing must act on
+	// (state held by one upstream, background mode, network-reaching hosted tools).
+	Responses ResponsesFeatures
+}
+
+// ResponsesFeatures describes OpenAI Responses API request properties that change how the
+// request may be routed. All are detected by request shape, so they are also set (and
+// ignored) for bodies sent to other endpoints.
+type ResponsesFeatures struct {
+	// Stateful is set when the request refers to conversation state held by the upstream
+	// that created it: `previous_response_id`, `conversation`, or an `item_reference` input
+	// item. Such state lives with one provider (and one account/project), and its size is
+	// invisible here, so EstimatedInputTokens is a lower bound only.
+	Stateful bool
+	// Background is set for `background: true`, which needs GET/cancel endpoints marv does not serve.
+	Background bool
+	// NetworkTools lists hosted tool types that make the upstream itself contact the network
+	// (web search, remote MCP servers).
+	NetworkTools []string
 }
 
 // Estimator wraps infinigence/tokenestimate (zero-alloc linear regression over character classes,
@@ -106,6 +125,9 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	ins.Capabilities.HasTools = len(tools) > 0 || len(functions) > 0
 
 	ins.Capabilities.HasStructuredOutput = needsStructuredOutput(top, tools)
+	ins.Responses.Background = jsonTrue(top["background"])
+	ins.Responses.NetworkTools = networkHostedTools(tools)
+	ins.Responses.Stateful = nonEmptyJSONValue(top["previous_response_id"]) || nonEmptyJSONValue(top["conversation"])
 
 	imageCount := 0
 	estTokens := 0
@@ -157,7 +179,7 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	if rawInput, ok := top["input"]; ok && isNonNullJSON(rawInput) {
 		var strInput string
 		if json.Unmarshal(rawInput, &strInput) == nil {
-			estTokens += 4 + e.estimateTextWithoutBase64(strInput)
+			estTokens += 4 + e.EstimateText(strInput)
 			if strInput != "" {
 				userTurns = append(userTurns, strInput)
 			}
@@ -165,6 +187,9 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 			var items []json.RawMessage
 			if json.Unmarshal(rawInput, &items) == nil {
 				for _, itemRaw := range items {
+					if isItemReference(itemRaw) {
+						ins.Responses.Stateful = true
+					}
 					toks, imgs, role, turnText := e.inspectMessageOrItem(itemRaw)
 					estTokens += toks
 					imageCount += imgs
@@ -358,7 +383,7 @@ func userIDSessionComponent(userID string) string {
 func (e *Estimator) inspectMessageOrItem(itemRaw json.RawMessage) (tokens int, images int, role string, turnText string) {
 	var strItem string
 	if json.Unmarshal(itemRaw, &strItem) == nil {
-		return 4 + e.estimateTextWithoutBase64(strItem), 0, "user", strItem
+		return 4 + e.EstimateText(strItem), 0, "user", strItem
 	}
 
 	var itemMap map[string]json.RawMessage
@@ -387,11 +412,25 @@ func (e *Estimator) inspectMessageOrItem(itemRaw json.RawMessage) (tokens int, i
 	}
 
 	// Responses API function_call_output / computer_call_output carry tool results in `output`
-	// (string, content-part array, or screenshot object).
+	// (string, content-part array, or a single screenshot object). The single-object form is
+	// specific to `output`; object-valued `content` keeps the raw-JSON estimate.
 	if rawOutput, ok := itemMap["output"]; ok && isNonNullJSON(rawOutput) {
+		if trimmed := bytes.TrimSpace(rawOutput); trimmed[0] == '{' {
+			rawOutput = json.RawMessage("[" + string(trimmed) + "]")
+		}
 		toks, imgs, _ := e.inspectContent(rawOutput, false)
 		tokens += toks
 		images += imgs
+	}
+
+	// A replayed image_generation_call carries the generated image as bare base64 in
+	// `result`: it is an image in context, not prompt text.
+	skipResult := false
+	if itemType == "image_generation_call" {
+		if rawResult, ok := itemMap["result"]; ok && isNonNullJSON(rawResult) {
+			images++
+			skipResult = true
+		}
 	}
 
 	// Bare typed content items inside Responses `input` arrays (without a wrapping `content`).
@@ -406,7 +445,7 @@ func (e *Estimator) inspectMessageOrItem(itemRaw json.RawMessage) (tokens int, i
 			if rawText, ok := itemMap["text"]; ok && isNonNullJSON(rawText) {
 				var txt string
 				if json.Unmarshal(rawText, &txt) == nil {
-					tokens += e.estimateTextWithoutBase64(txt)
+					tokens += e.EstimateText(txt)
 					if role == "" || role == "user" || role == "system" || role == "developer" {
 						turnText = txt
 					}
@@ -418,9 +457,18 @@ func (e *Estimator) inspectMessageOrItem(itemRaw json.RawMessage) (tokens int, i
 
 	// Inspect all other non-content fields (OpenAI tool_calls, function_call, arguments,
 	// reasoning_content, summary, name, call_id, etc.) conservatively so agentic payloads
-	// are never undercounted.
+	// are never undercounted. Item bookkeeping (`id`, `status`, `type`) is not prompt text,
+	// and `encrypted_content` (replayed reasoning) is an opaque blob whose size says nothing
+	// about its token cost.
 	for k, v := range itemMap {
 		if k == "role" || k == "content" || k == "output" || !isNonNullJSON(v) {
+			continue
+		}
+		switch k {
+		case "id", "status", "type", "encrypted_content":
+			continue
+		}
+		if skipResult && k == "result" {
 			continue
 		}
 		if skipImageURL && k == "image_url" {
@@ -435,8 +483,8 @@ func (e *Estimator) inspectMessageOrItem(itemRaw json.RawMessage) (tokens int, i
 }
 
 // inspectContent recursively inspects an OpenAI/Anthropic message content payload
-// (string, single content object, or array of content blocks, including nested tool_result
-// or Responses function_call_output content arrays).
+// (string or array of content blocks, including nested tool_result or Responses
+// function_call_output content arrays).
 func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (tokens int, images int, userText string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -445,20 +493,14 @@ func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (t
 	var strContent string
 	if err := json.Unmarshal(trimmed, &strContent); err == nil {
 		if collectUserText {
-			return e.estimateTextWithoutBase64(strContent), 0, strContent
+			return e.EstimateText(strContent), 0, strContent
 		}
-		return e.estimateTextWithoutBase64(strContent), 0, ""
+		return e.EstimateText(strContent), 0, ""
 	}
 
 	var blocks []json.RawMessage
 	if err := json.Unmarshal(trimmed, &blocks); err != nil {
-		// Handle single-object content payloads (e.g. Responses computer_call_output
-		// `output: {"type": "computer_screenshot", "image_url": "..."}`).
-		if len(trimmed) > 0 && trimmed[0] == '{' {
-			blocks = []json.RawMessage{trimmed}
-		} else {
-			return e.estimateRawWithoutBase64(trimmed), 0, ""
-		}
+		return e.estimateRawWithoutBase64(trimmed), 0, ""
 	}
 
 	var turnBuf strings.Builder
@@ -480,7 +522,7 @@ func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (t
 			images++
 		case "text", "input_text", "output_text", "summary_text":
 			if hdr.Text != "" {
-				tokens += e.estimateTextWithoutBase64(hdr.Text)
+				tokens += e.EstimateText(hdr.Text)
 				if collectUserText {
 					if turnBuf.Len() > 0 {
 						turnBuf.WriteByte('\n')
@@ -518,14 +560,47 @@ func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (t
 	return tokens, images, turnBuf.String()
 }
 
-func (e *Estimator) estimateTextWithoutBase64(s string) int {
-	if s == "" {
-		return 0
+// nonEmptyJSONValue reports whether raw is present, non-null, and not an empty string.
+func nonEmptyJSONValue(raw json.RawMessage) bool {
+	if !isNonNullJSON(raw) {
+		return false
 	}
-	if strings.Contains(s, ";base64,") {
-		s = dataURIBase64Re.ReplaceAllString(s, "data:stripped;base64,")
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s) != ""
 	}
-	return e.EstimateText(s)
+	return true
+}
+
+// isItemReference reports whether a Responses input item is an `item_reference`, which
+// points at an item stored by the upstream.
+func isItemReference(raw json.RawMessage) bool {
+	item := jsonObject(raw)
+	if item == nil {
+		return false
+	}
+	var typ string
+	return json.Unmarshal(item["type"], &typ) == nil && typ == "item_reference"
+}
+
+// networkHostedTools returns the hosted tool types in tools that make the upstream itself
+// reach the network: OpenAI web search (all versions) and remote MCP servers.
+func networkHostedTools(tools []json.RawMessage) []string {
+	var out []string
+	for _, t := range tools {
+		tool := jsonObject(t)
+		if tool == nil {
+			continue
+		}
+		var typ string
+		if json.Unmarshal(tool["type"], &typ) != nil {
+			continue
+		}
+		if typ == "mcp" || strings.HasPrefix(typ, "web_search") {
+			out = append(out, typ)
+		}
+	}
+	return out
 }
 
 func (e *Estimator) estimateRawWithoutBase64(raw json.RawMessage) int {
@@ -562,15 +637,25 @@ func isNonNullJSON(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
+// stripDataURIs replaces the payload of every base64 data URI in s, so excerpts sent to a
+// classifier never carry embedded files.
+func stripDataURIs(s string) string {
+	if !strings.Contains(s, ";base64,") {
+		return s
+	}
+	return dataURIBase64Re.ReplaceAllString(s, "data:stripped;base64,")
+}
+
 func buildClassifierExcerpt(userTurns []string, imageCount, toolCount, estTokens int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[metadata: est_input_tokens=%d, images=%d, tools=%d, user_turns=%d]\n", estTokens, imageCount, toolCount, len(userTurns))
 	if len(userTurns) == 0 {
 		return b.String()
 	}
-	last := userTurns[len(userTurns)-1]
+	// Strip before truncating, so a cut cannot leave half a payload behind.
+	last := stripDataURIs(userTurns[len(userTurns)-1])
 	if len(userTurns) > 1 {
-		first := truncateMiddle(userTurns[0], maxClassifierExcerptLen/3)
+		first := truncateMiddle(stripDataURIs(userTurns[0]), maxClassifierExcerptLen/3)
 		b.WriteString("First user turn:\n")
 		b.WriteString(first)
 		b.WriteString("\n\nLatest user turn:\n")
