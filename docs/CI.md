@@ -138,7 +138,7 @@ affordances guarded by the `preflight` job:
 
 Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
 `nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` (4.3.2) is version+sha256 pinned with a matching-version guard; the
-refresh command is in the step comment. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
+refresh command is in the step comment. `shellcheck` (0.12.0) is sha256-pinned in the `lint` job
 and version-pinned in `mise.toml`; `scripts/lint.sh` refuses to run
 without it (actionlint otherwise skips `run:` scripts silently). It also
 fails unless every golang `image:`/`FROM` carries one identical digest; unless
@@ -199,7 +199,7 @@ go.mod's directive and mise's `go` to 1.26.0, in a scratch copy: one branch
 | `golang` tag+digest (4 sites), `go` directive (go.mod) + `go` (mise.toml) | Renovate, group `golang toolchain` | one PR, because lint.sh refuses a split; the image's patch release and the two version strings come from different lookups, so lint.sh may hold the PR red until a later run brings the other half |
 | distroless `nonroot`, BuildKit `# syntax` | Renovate, group `base images` | distroless moves by digest only — `nonroot` is not a version |
 | `actionlint`, `govulncheck`, `x/tools` in `scripts/` | Renovate, group `CI tool pins` | looked up and fetched through the module proxy, so the checksum DB verifies them; `minimumReleaseAge: 3 days`, like the Actions group, since the PR's own CI runs the new release |
-| `helm` 4.3.2 + sha256, `shellcheck` 0.11.0 + sha256 | **hand**; Renovate lists new releases on the dashboard | Renovate cannot recompute a tarball digest; shellcheck is pinned twice (mise.toml + the `lint` job), the `mise` manager sees only one, and lint.sh fails if they disagree. See "Dashboard-only notices" below |
+| `helm` 4.3.2 + sha256, `shellcheck` 0.12.0 + sha256 | **hand**; Renovate lists new releases on the dashboard | Renovate cannot recompute a tarball digest; shellcheck is pinned twice (mise.toml + the `lint` job), the `mise` manager sees only one, and lint.sh fails if they disagree. See "Dashboard-only notices" below |
 
 ### Dashboard-only notices (helm, shellcheck)
 
@@ -227,7 +227,7 @@ Measured with renovate 45.14.1 (`--platform=local`, `--dry-run=extract` and
 `--dry-run=lookup`): helm is found by the `custom.regex` manager in
 `_chart.yaml` as `helm/helm`, datasource `github-releases`, current `4.3.2`.
 shellcheck is found by the `mise` manager as `koalaman/shellcheck`, datasource
-`github-releases`, current `0.11.0`. Both lookups return updates. A local
+`github-releases`, current `0.12.0`. Both lookups return updates. A local
 platform stops before branches are processed, so the Pending Approval listing
 itself is only visible on a real run.
 

@@ -9,7 +9,7 @@
 # Two things this script refuses to leave to chance:
 #   * shellcheck must be on PATH. actionlint only checks `run:` scripts when
 #     it finds one and SKIPS THAT PASS SILENTLY otherwise, so a machine
-#     without it would lint less and still print "clean". Pinned at 0.11.0 in
+#     without it would lint less and still print "clean". Pinned at 0.12.0 in
 #     mise.toml (local) and in ci.yaml's lint job (CI).
 #   * every `image:` / `FROM` that names the golang toolchain must carry the
 #     SAME digest. The pin lives in four places (Dockerfile builder,
