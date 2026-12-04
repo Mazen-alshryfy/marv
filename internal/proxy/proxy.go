@@ -965,7 +965,9 @@ var overflowCodes = map[string]bool{
 // and are relayed, not retried on another (possibly paid) model.
 var overflowMessage = regexp.MustCompile(`(?i)^\s*(?:[\w.]*(?:error|exception)\s*:\s*)?(?:` +
 	`this (?:model|endpoint)'s maximum context length is \d+` + // OpenAI, vLLM, OpenRouter
-	`|prompt is too long:` + // Anthropic
+	`|prompt is too long:` + // Anthropic, prompt alone
+	"|input length and `?max_tokens`? exceed context limit:" + // Anthropic, prompt + max_tokens
+	`|input length \(\d+\) exceeds (?:the )?model's maximum context length` + // vLLM get_max_tokens
 	`|the decoder prompt \(length \d+\) is longer than the maximum model length` + // vLLM
 	`|(?:the )?request (?:\(\d+ tokens\) )?exceeds the available context size` + // llama.cpp
 	`|input is too long for (?:the )?(?:requested )?model` +

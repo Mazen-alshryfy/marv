@@ -37,6 +37,12 @@ func TestIsContextOverflowError(t *testing.T) {
 		{"openrouter_endpoint", `{"error":{"message":"This endpoint's maximum context length is 131072 tokens. However, you requested about 140000 tokens.","code":400}}`, true},
 		{"class_prefixed", `{"error":{"message":"litellm.BadRequestError: prompt is too long: 210000 tokens > 200000 maximum"}}`, true},
 		{"error_as_string", `{"error":"context length exceeded"}`, true},
+		// Anthropic prompt + max_tokens overflow (body as returned by the API, quoted in
+		// slopus/happy#73 and Aider-AI/aider#3618).
+		{"anthropic_prompt_plus_max_tokens", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length or `max_tokens` and try again\"},\"request_id\":\"req_x\"}", true},
+		{"vllm_input_length", `{"object":"error","message":"Input length (40000) exceeds model's maximum context length (32768).","type":"BadRequestError","code":400}`, true},
+		{"anthropic_output_cap", `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 100000 > 64000, which is the maximum allowed number of output tokens for claude-opus-5-5"}}`, false},
+		{"anthropic_phrase_echoed", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.0.content: unexpected value 'why: input length and `max_tokens` exceed context limit: 1 + 2 > 3'\"}}", false},
 		// Review false positives: ordinary client errors must be relayed, not retried elsewhere.
 		{"stop_sequence_tokens", `{"error":{"type":"invalid_request_error","message":"Invalid 'stop': too many tokens in stop sequence"}}`, false},
 		{"max_tokens_cap", `{"error":{"type":"invalid_request_error","message":"max_tokens must be <= the maximum number of tokens"}}`, false},
