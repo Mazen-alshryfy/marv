@@ -9,6 +9,12 @@ func (c *Config) Clone() *Config {
 	out := *c
 	out.Telemetry.RedactLocalOnlyBodies = cloneBoolPtr(c.Telemetry.RedactLocalOnlyBodies)
 	out.Telemetry.Prometheus.Enabled = cloneBoolPtr(c.Telemetry.Prometheus.Enabled)
+	if c.Telemetry.OTLP.Headers != nil {
+		out.Telemetry.OTLP.Headers = make(map[string]string, len(c.Telemetry.OTLP.Headers))
+		for k, v := range c.Telemetry.OTLP.Headers {
+			out.Telemetry.OTLP.Headers[k] = v
+		}
+	}
 	out.ControlPlane.RestEnabled = cloneBoolPtr(c.ControlPlane.RestEnabled)
 	out.ControlPlane.MCPEnabled = cloneBoolPtr(c.ControlPlane.MCPEnabled)
 

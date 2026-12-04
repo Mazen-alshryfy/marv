@@ -293,9 +293,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		errors.Is(routeErr, config.ErrUnknownModifier) ||
 		strings.Contains(strings.ToLower(ins.Model), ":local")
 
+	traceID, parentSpanID := s.telemetry.StartTrace(r.Header.Get("traceparent"))
 	rec := telemetry.DecisionRecord{
 		Timestamp:        start.UTC(),
 		RequestID:        reqID,
+		TraceID:          traceID,
+		ParentSpanID:     parentSpanID,
 		VirtualKeyID:     auth.VirtualKeyID,
 		RequestedModel:   ins.Model,
 		ClientDialect:    clientDialect,

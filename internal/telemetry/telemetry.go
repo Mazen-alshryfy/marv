@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -26,6 +27,8 @@ type PrunedClass struct {
 type DecisionRecord struct {
 	Timestamp         time.Time     `json:"timestamp"`
 	RequestID         string        `json:"request_id"`
+	TraceID           string        `json:"trace_id,omitempty"`
+	ParentSpanID      string        `json:"-"`
 	VirtualKeyID      string        `json:"virtual_key_id"`
 	RequestedModel    string        `json:"requested_model"`
 	RouteModel        string        `json:"route_model,omitempty"` // config-bounded identity used for metrics
@@ -140,6 +143,7 @@ type Collector struct {
 	pruneTotal *prometheus.CounterVec
 	dialectNS  *prometheus.CounterVec
 	countTok   *prometheus.CounterVec
+	otlp       *otlpExporter
 }
 
 func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
@@ -216,7 +220,28 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		pruneTotal: pruneTotal,
 		dialectNS:  dialectNS,
 		countTok:   countTok,
+		otlp:       newOTLPExporter(cfg.OTLP, logger),
 	}
+}
+
+// StartTrace extracts an incoming W3C traceparent header when present, or generates a new
+// trace ID when OTLP export is enabled so slog logs and Tempo traces share a trace_id.
+func (c *Collector) StartTrace(traceparent string) (traceID, parentSpanID string) {
+	if tid, pid, ok := ParseTraceparent(traceparent); ok {
+		return tid, pid
+	}
+	if c != nil && c.otlp != nil {
+		return NewTraceID(), ""
+	}
+	return "", ""
+}
+
+// Shutdown flushes any queued OTLP spans before process exit.
+func (c *Collector) Shutdown(ctx context.Context) error {
+	if c == nil || c.otlp == nil {
+		return nil
+	}
+	return c.otlp.Shutdown(ctx)
 }
 
 // RecordCountTokens counts one token-count request. source is "upstream", "estimated"
@@ -279,6 +304,9 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 
 func (c *Collector) RecordDecision(rec DecisionRecord) {
 	c.ring.Push(rec)
+	if c.otlp != nil {
+		c.otlp.EnqueueDecision(rec)
+	}
 
 	localStr := "false"
 	if rec.LocalOnly {
@@ -318,7 +346,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		c.pruneTotal.WithLabelValues(vm, reason).Inc()
 	}
 
-	c.logger.Info("routing_decision",
+	logAttrs := []any{
 		"request_id", rec.RequestID,
 		"virtual_key", rec.VirtualKeyID,
 		"requested_model", rec.RequestedModel,
@@ -339,7 +367,11 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"ttft_ms", rec.TTFTMs,
 		"duration_ms", rec.DurationMs,
 		"error", rec.Error,
-	)
+	}
+	if rec.TraceID != "" {
+		logAttrs = append(logAttrs, "trace_id", rec.TraceID)
+	}
+	c.logger.Info("routing_decision", logAttrs...)
 }
 
 func (c *Collector) RecordFallback(fromModel, toModel, reason string) {

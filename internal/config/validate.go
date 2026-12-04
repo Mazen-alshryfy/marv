@@ -41,6 +41,14 @@ func Validate(cfg *Config) error {
 	if err := validateDashboard(cfg.Dashboard, cfg.HasPlaceholderEnv); err != nil {
 		errs = append(errs, err)
 	}
+	if cfg.Telemetry.OTLP.Enabled {
+		ep := strings.TrimSpace(cfg.Telemetry.OTLP.Endpoint)
+		if ep == "" {
+			errs = append(errs, fmt.Errorf("telemetry.otlp.endpoint is required when telemetry.otlp.enabled is true"))
+		} else if parsed, err := url.Parse(ep); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			errs = append(errs, fmt.Errorf("telemetry.otlp.endpoint %q must be a valid http:// or https:// URL", ep))
+		}
+	}
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
 	}

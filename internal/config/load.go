@@ -154,6 +154,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Telemetry.Prometheus.Path == "" {
 		cfg.Telemetry.Prometheus.Path = "/metrics"
 	}
+	if cfg.Telemetry.OTLP.ServiceName == "" {
+		cfg.Telemetry.OTLP.ServiceName = "marv"
+	}
 
 	if cfg.Dashboard.SessionTTL.Duration == 0 {
 		cfg.Dashboard.SessionTTL.Duration = 12 * time.Hour
@@ -249,9 +252,6 @@ func NormalizeBaseURL(raw string) string {
 // schema but not yet active in this build, so operators are warned at startup.
 func (c *Config) UnimplementedWarnings() []string {
 	var warnings []string
-	if c.Telemetry.OTLP.Enabled {
-		warnings = append(warnings, "telemetry.otlp.enabled is configured but OTLP export is not yet implemented")
-	}
 	if c.Sessions.Enabled && c.Sessions.EscalationPolicy == "reclassify_on_trigger" {
 		warnings = append(warnings, "sessions.escalation_policy 'reclassify_on_trigger' is not yet implemented; behaving as standard reclassification without high-water-mark floor")
 	}

@@ -145,6 +145,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	defer cancelShut()
 	_ = dataHTTP.Shutdown(shutCtx)
 	_ = adminHTTP.Shutdown(shutCtx)
+	_ = tel.Shutdown(shutCtx)
 
 	return serveErr
 }
