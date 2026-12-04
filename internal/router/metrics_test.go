@@ -33,20 +33,23 @@ circuit_breakers:
       slot_utilization_close: 0.5
 providers:
   la:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
   lb:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:2
     passthrough: ["m2"]
   cloud:
-    dialects: [openai]
-    base_url: http://127.0.0.1:3
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:3
 virtual_providers:
   v:
     models:
@@ -302,11 +305,12 @@ func TestStateCollectorDropsSeriesAfterReload(t *testing.T) {
 	// providers it was built with, so lb/m2 (a passthrough model) is still in it:
 	// the effective config, not the catalog, decides what a live provider is.
 	reloaded := strings.Replace(metricsTestYAML, `  lb:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:2
     passthrough: ["m2"]
 `, "", 1)
 	reloaded = strings.Replace(reloaded, `            - target: lb/m2
@@ -353,15 +357,18 @@ func TestStateCollectorQueueFromFakeVLLM(t *testing.T) {
 	defer vllm.Close()
 
 	yaml := strings.Replace(metricsTestYAML, `  cloud:
-    dialects: [openai]`, `  vq:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]`, `  vq:
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: `+vllm.URL+`
     local: true
     discover: true
     gpu_pool: gpu1
-    base_url: `+vllm.URL+`
   cloud:
-    dialects: [openai]`, 1)
+    endpoint:
+      dialects: [openai]`, 1)
 	yaml = strings.Replace(yaml, `  pools:
 `, `  pools:
     gpu1:

@@ -22,7 +22,8 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
 `)
 	resp, body := postJSON(t, srv.URL+"/v1/messages", `{"model":"oai/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)

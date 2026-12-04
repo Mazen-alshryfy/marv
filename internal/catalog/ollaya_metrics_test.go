@@ -85,8 +85,9 @@ server:
   allow_anonymous: true
 providers:
   "ollaya[yoshi]":
-    engine: ollaya
-    base_url: `+srv.URL+`
+    endpoint:
+      engine: ollaya
+      base_url: `+srv.URL+`
     keys: ["k"]
     local: true
     discover: true

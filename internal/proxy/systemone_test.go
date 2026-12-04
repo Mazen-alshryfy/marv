@@ -45,12 +45,14 @@ server:
   allow_anonymous: true
 providers:
   ts:
-    dialects: [typesafe]
-    base_url: `+ts.URL+`
+    endpoint:
+      dialects: [typesafe]
+      base_url: `+ts.URL+`
     keys: ["ts-secret"]
     passthrough: ["jev-latest"]
   chat:
-    base_url: `+chat.URL+`
+    endpoint:
+      base_url: `+chat.URL+`
     keys: ["k"]
     passthrough: ["m"]
 virtual_providers:

@@ -62,7 +62,7 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 	if localOnly && (!target.Local || target.ProviderCfg == nil || !target.ProviderCfg.Local) {
 		return "", fmt.Errorf("%w: classifier pre-egress guard blocked non-local target %q", ErrLocalOnlyViolation, target.CanonicalID)
 	}
-	if target.ProviderCfg == nil || target.ProviderCfg.BaseURL == "" {
+	if target.ProviderCfg == nil || target.ProviderCfg.Endpoint.BaseURL == "" {
 		return "", fmt.Errorf("classifier target %s has no base_url", target.CanonicalID)
 	}
 
@@ -75,10 +75,10 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 	primaryDialect := target.ProviderCfg.PrimaryDialect()
 	switch primaryDialect {
 	case config.DialectTypeSafe:
-		url = target.ProviderCfg.BaseURL + typeSafeSystemOnePath
+		url = target.ProviderCfg.Endpoint.BaseURL + typeSafeSystemOnePath
 		payload, err = json.Marshal(buildTypeSafeClassifierRequest(target.UpstreamModel, promptExcerpt, classes))
 	case "anthropic":
-		url = target.ProviderCfg.BaseURL + "/v1/messages"
+		url = target.ProviderCfg.Endpoint.BaseURL + "/v1/messages"
 		reqBody := map[string]any{
 			"model":      target.UpstreamModel,
 			"max_tokens": 64,
@@ -89,7 +89,7 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 		}
 		payload, err = json.Marshal(reqBody)
 	default: // openai
-		url = target.ProviderCfg.BaseURL + "/v1/chat/completions"
+		url = target.ProviderCfg.Endpoint.BaseURL + "/v1/chat/completions"
 		enumValues := append(append([]string(nil), validNames...), BailOutClass)
 		reqBody := map[string]any{
 			"model":       target.UpstreamModel,

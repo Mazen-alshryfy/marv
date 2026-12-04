@@ -108,11 +108,13 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    dialects: [anthropic]
-    base_url: `+anth.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
 `)
@@ -147,17 +149,20 @@ server:
   allow_anonymous: true
 providers:
   failing:
-    dialects: [anthropic]
-    base_url: `+failing.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+failing.URL+`
     keys: ["k"]
     passthrough: ["c"]
   late:
-    dialects: [anthropic]
-    base_url: `+lateFail.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+lateFail.URL+`
     keys: ["k"]
     passthrough: ["c"]
   good:
-    base_url: `+good.URL+`
+    endpoint:
+      base_url: `+good.URL+`
     passthrough: ["m"]
 virtual_providers:
   virtual:
@@ -194,11 +199,13 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    dialects: [anthropic]
-    base_url: `+anth.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
 virtual_providers:
@@ -238,10 +245,12 @@ server:
   allow_anonymous: true
 providers:
   bad:
-    base_url: `+bad.URL+`
+    endpoint:
+      base_url: `+bad.URL+`
     passthrough: ["m"]
   good:
-    base_url: `+good.URL+`
+    endpoint:
+      base_url: `+good.URL+`
     passthrough: ["m"]
 virtual_providers:
   virtual:
@@ -277,7 +286,8 @@ server:
     stream_idle: 100ms
 providers:
   oai:
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
 `)
 	_, body := postJSON(t, srv.URL+"/v1/messages", `{"model":"oai/m","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
@@ -342,17 +352,20 @@ server:
     ttft_per_1k_tokens: 0ms
 providers:
   stall:
-    dialects: [anthropic]
-    base_url: `+stall.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+stall.URL+`
     keys: ["k"]
     passthrough: ["c"]
   hangup:
-    dialects: [anthropic]
-    base_url: `+hangup.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+hangup.URL+`
     keys: ["k"]
     passthrough: ["c"]
   oai:
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
 virtual_providers:
   virtual:
@@ -395,7 +408,8 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
 `)
 	// tool_choice names a tool that only exists as a dropped server tool.

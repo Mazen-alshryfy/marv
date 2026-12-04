@@ -93,18 +93,20 @@ server:
   admin_key: secret-admin
 providers:
   "llamacpp[yoshi]":
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localSrv.URL + `
     local: true
-    base_url: ` + localSrv.URL + `
     discover: true
     aliases:
       - match: "qwen3.8-flash-next*"
         as: "qwen3.8-flash-next"
   openrouter:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["or-secret"]
     passthrough:
       - "qwen/qwen4-max"
@@ -335,10 +337,11 @@ server:
     stream_idle: 150ms
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + slowSrv.URL + `
     local: true
-    base_url: ` + slowSrv.URL + `
     discover: true
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
@@ -424,22 +427,25 @@ server:
   allow_anonymous: true
 providers:
   trunc:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + truncSrv.URL + `
     local: true
-    base_url: ` + truncSrv.URL + `
     discover: true
   rl:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + rlSrv.URL + `
     local: true
-    base_url: ` + rlSrv.URL + `
     discover: true
   dead:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     passthrough: ["dead-model"]
 `
 	cfg, _ := config.Load([]byte(rawYAML), config.LoadOptions{})
@@ -726,29 +732,33 @@ server:
   allow_anonymous: true
 providers:
   authfail:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + auth401Srv.URL + `
     local: true
-    base_url: ` + auth401Srv.URL + `
     keys: ["bad-up-key"]
     discover: true
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + auth401Srv.URL + `
     local: false
-    base_url: ` + auth401Srv.URL + `
     keys: ["cloud-key"]
     passthrough: ["cloud-clf"]
   localok:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localOKSrv.URL + `
     local: true
-    base_url: ` + localOKSrv.URL + `
     discover: true
   localclf:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localClfSrv.URL + `
     local: true
-    base_url: ` + localClfSrv.URL + `
     discover: true
 virtual_providers:
   virtual:
@@ -959,22 +969,25 @@ circuit_breakers:
     cooldown: 30s
 providers:
   p1:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + primarySrv.URL + `
     local: false
-    base_url: ` + primarySrv.URL + `
     keys: ["k1"]
     passthrough: ["a"]
   p2:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + secondarySrv.URL + `
     local: false
-    base_url: ` + secondarySrv.URL + `
     keys: ["k2"]
     passthrough: ["b"]
   p3:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + slowStreamSrv.URL + `
     local: true
-    base_url: ` + slowStreamSrv.URL + `
     discover: true
 virtual_providers:
   virtual:
@@ -1105,13 +1118,15 @@ sessions:
   enabled: true
 providers:
   p1:
-    dialects: [openai, anthropic]
-    base_url: ` + primary.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: ` + primary.URL + `
     keys: ["k1"]
     passthrough: ["a"]
   p2:
-    dialects: [openai, anthropic]
-    base_url: ` + secondary.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: ` + secondary.URL + `
     keys: ["k2"]
     passthrough: ["b"]
 virtual_providers:
@@ -1241,15 +1256,17 @@ server:
     stream_idle: 1s
 providers:
   p1:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + stalledSrv.URL + `
     local: false
-    base_url: ` + stalledSrv.URL + `
     keys: ["k1"]
     passthrough: ["stalled"]
   p2:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + contentDelaySrv.URL + `
     local: false
-    base_url: ` + contentDelaySrv.URL + `
     keys: ["k2"]
     passthrough: ["ok"]
 virtual_providers:
@@ -1339,9 +1356,10 @@ server:
 ` + timeoutsYAML + `
 providers:
   p1:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + upstream.URL + `
     local: false
-    base_url: ` + upstream.URL + `
     keys: ["k1"]
     passthrough: ["slow"]
 `
@@ -1471,20 +1489,23 @@ server:
   allow_anonymous: true
 providers:
   both:
-    engine: llamacpp
-    dialects: [openai, anthropic]
-    base_url: ` + main.URL + `
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   split:
-    dialects: [openai, anthropic]
-    dialect_base_urls:
-      anthropic: ` + alt.URL + `
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      dialect_base_urls:
+        anthropic: ` + alt.URL + `
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   single:
-    base_url: ` + main.URL + `
+    endpoint:
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
 `
@@ -1607,35 +1628,40 @@ server:
   allow_anonymous: true
 providers:
   sloppy:
-    dialects: [openai, anthropic]
-    dialect_base_urls:
-      anthropic: ` + alt.URL + `/anth/v1/
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      dialect_base_urls:
+        anthropic: ` + alt.URL + `/anth/v1/
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   anth:
-    dialects: [anthropic, openai]
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [anthropic, openai]
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   beareronly:
-    dialects: [openai, anthropic]
-    dialect_auth:
-      anthropic: bearer
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      dialect_auth:
+        anthropic: bearer
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   loc:
-    engine: vllm
+    endpoint:
+      engine: vllm
+      dialects: [openai, anthropic]
+      dialect_base_urls:
+        anthropic: ` + alt.URL + `
+      base_url: ` + main.URL + `
     local: true
-    dialects: [openai, anthropic]
-    dialect_base_urls:
-      anthropic: ` + alt.URL + `
-    base_url: ` + main.URL + `
     passthrough: ["m"]
   overdeclared:
-    dialects: [openai, anthropic]
-    base_url: ` + missing.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: ` + missing.URL + `
     keys: ["k"]
     passthrough: ["m"]
 `

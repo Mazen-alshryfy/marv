@@ -93,11 +93,12 @@ config: |
     admin_listen: "127.0.0.1:9090"
   providers:
     local-stub:
-      engine: llamacpp
-      # Add `anthropic` if your llama-server build serves /v1/messages (January 2026 onwards):
-      dialects: [openai]
+      endpoint:
+        engine: llamacpp
+        base_url: http://127.0.0.1:8081
+        # Add `anthropic` if your llama-server build serves /v1/messages (January 2026 onwards):
+        dialects: [openai]
       local: true
-      base_url: http://127.0.0.1:8081
       discover: false
   virtual_keys:
     default:

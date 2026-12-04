@@ -86,14 +86,16 @@ server:
   allow_anonymous: true
 providers:
   ts:
-    dialects: [typesafe]
-    base_url: ` + ts.srv.URL + `
+    endpoint:
+      dialects: [typesafe]
+      base_url: ` + ts.srv.URL + `
     keys: ["ts-secret"]
   chat:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + chat.URL + `
     local: true
-    base_url: ` + chat.URL + `
     discover: true
 virtual_providers:
   virtual:
@@ -124,8 +126,8 @@ virtual_providers:
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if p := cfg.Providers["ts"]; p.PrimaryDialect() != config.DialectTypeSafe || len(p.Dialects) != 1 {
-		t.Fatalf("expected typesafe dialect alone, got %v", p.Dialects)
+	if p := cfg.Providers["ts"]; p.PrimaryDialect() != config.DialectTypeSafe || len(p.Endpoint.Dialects) != 1 {
+		t.Fatalf("expected typesafe dialect alone, got %v", p.Endpoint.Dialects)
 	}
 	cat, err := catalog.New(cfg, nil)
 	if err != nil {

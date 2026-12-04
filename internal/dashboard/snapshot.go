@@ -86,7 +86,7 @@ func (d *Dashboard) buildState() *StateView {
 	provEngineByID := make(map[string]string, len(cfg.Providers))
 	for id, p := range cfg.Providers {
 		if p != nil {
-			provEngineByID[id] = p.Engine
+			provEngineByID[id] = p.Endpoint.Engine
 		}
 	}
 	for i := range models {
@@ -271,11 +271,11 @@ func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []Provid
 		}
 		view := ProviderView{
 			ID:               id,
-			Engine:           p.Engine,
-			Dialects:         append([]string{}, p.Dialects...),
+			Engine:           p.Endpoint.Engine,
+			Dialects:         append([]string{}, p.Endpoint.Dialects...),
 			Local:            p.Local,
 			Discover:         p.Discover,
-			BaseURL:          sanitizeURLForView(p.BaseURL),
+			BaseURL:          sanitizeURLForView(p.Endpoint.BaseURL),
 			DiscoverInterval: p.DiscoverInterval.Duration.String(),
 			Keys:             len(p.Keys),
 			Passthrough:      p.Passthrough,
@@ -347,7 +347,7 @@ func buildModels(
 		mv := modelViewFromEntry(e, referenced, pi)
 		if pi != nil {
 			if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
-				mv.MissingAttrs = missingCapabilities(p.Engine, e.Capabilities)
+				mv.MissingAttrs = missingCapabilities(p.Endpoint.Engine, e.Capabilities)
 			}
 			modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
 			if mv.Aliased {

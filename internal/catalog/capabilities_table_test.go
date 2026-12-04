@@ -81,11 +81,12 @@ server:
   allow_anonymous: true
 providers:
   local_vllm:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: true
     discover: true
-    base_url: ` + srv.URL + `
     aliases:
       - match: "meta-llama/Llama-3.3-70B*"
         as: "my-llama"
@@ -337,8 +338,9 @@ server:
   allow_anonymous: true
 providers:
   cloud:
-    dialects: [anthropic]
-    base_url: https://api.anthropic.com
+    endpoint:
+      dialects: [anthropic]
+      base_url: https://api.anthropic.com
     keys: [sk-test]
     embedded_capabilities: false
 `), config.LoadOptions{})

@@ -8,10 +8,11 @@ server:
 
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
 
 virtual_keys:
   k1:

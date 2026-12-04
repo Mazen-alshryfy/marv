@@ -29,8 +29,9 @@ func TestCapabilityRejectionProvenance(t *testing.T) {
 version: 1
 providers:
   cloud:
-    dialects: [anthropic]
-    base_url: ` + srv.URL + `
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + srv.URL + `
     keys: [sk-test]
     passthrough: [claude-sonnet-4-6, quick]
     aliases:

@@ -22,12 +22,13 @@ dashboard:
 
 providers:
   openrouter:
-    dialects: [openai]
-    # OpenRouter documents an Anthropic Messages endpoint at /api/v1/messages, under the same
-    # base URL as its OpenAI API (the default https://openrouter.ai/api), with bearer auth.
-    # Left disabled: it has not been tested against the live endpoint, and its docs do not say
-    # whether non-Anthropic models (all the routes below) work through it. See PR #5.
-    # dialects: [openai, anthropic]
+    # `endpoint.base_url` (https://openrouter.ai/api) and `endpoint.dialects` ([openai])
+    # default from the provider name. OpenRouter documents an Anthropic Messages endpoint at
+    # /api/v1/messages under the same base URL with bearer auth; left disabled because it has
+    # not been tested against the live endpoint and its docs do not say whether non-Anthropic
+    # models work through it. See PR #5.
+    # endpoint:
+    #   dialects: [openai, anthropic]
     local: false
     keys:
       - ${env.OPENROUTER_API_KEY}
@@ -76,7 +77,6 @@ providers:
           max_output_tokens: 943718
 
   anthropic:
-    dialects: [anthropic]
     local: false
     keys:
       - ${env.ANTHROPIC_API_KEY}
@@ -97,8 +97,8 @@ providers:
 
   # TypeSafe is not a chat API: it uses its own `typesafe` dialect (GET /v1/models listing
   # `models[].name`, and POST /v1/systemone answering questions about a piece of content).
-  # `dialects` and `base_url` both default from the provider name `typesafe`, stated here
-  # for clarity. marv uses it two ways:
+  # `endpoint.dialects` ([typesafe]) and `endpoint.base_url` (https://api.typesafe.ai) both
+  # default from the provider name `typesafe`. marv uses it two ways:
   #   - as a classifier (see virtual/coder), called in this dialect whatever the client speaks;
   #   - as passthrough: clients may POST /v1/systemone to marv with a passed-through model
   #     (`typesafe/jev-latest`, or `system-1` through the route-system-one rule) and get
@@ -106,20 +106,19 @@ providers:
   # An OpenAI or Anthropic request is never routed to it, and a /v1/systemone request is
   # never routed anywhere else.
   typesafe:
-    dialects: [typesafe]
     local: false
-    base_url: https://api.typesafe.ai
     keys:
       - ${env.TYPESAFE_API_KEY}
     passthrough:
       - jev-latest
 
   "strata[yoshi]":
-    engine: llamacpp
-    # Strata (a llama.cpp fork) serves POST /v1/messages on the same host:port as its OpenAI API (0.2.x docs).
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: llamacpp
+      base_url: http://yoshi.lab.home.arpa:8095
+      # Strata (a llama.cpp fork) serves POST /v1/messages on the same host:port as its OpenAI API (0.2.x docs).
+      dialects: [openai, anthropic]
     local: true
-    base_url: http://yoshi.lab.home.arpa:8095
     keys:
       - ${env.STRATA_API_KEY}
     discover: true
@@ -139,12 +138,13 @@ providers:
           reasoning: true
 
   "vllm[yoshi]":
-    engine: vllm
-    # vLLM serves POST /v1/messages on the OpenAI server port (v0.11.1 and later; confirmed on
-    # this host at v0.34.0). Its auth middleware accepts only `Authorization: Bearer`.
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: vllm
+      base_url: http://yoshi.lab.home.arpa:8000
+      # vLLM serves POST /v1/messages on the OpenAI server port (v0.11.1 and later; confirmed on
+      # this host at v0.34.0). Its auth middleware accepts only `Authorization: Bearer`.
+      dialects: [openai, anthropic]
     local: true
-    base_url: http://yoshi.lab.home.arpa:8000
     keys:
       - ${env.VLLM_API_KEY}
     discover: true
@@ -165,11 +165,12 @@ providers:
           max_output_tokens: 147456
 
   "llamacpp[iapetus]":
-    engine: llamacpp
-    # llama-server serves POST /v1/messages natively (builds from January 2026 onwards).
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: llamacpp
+      base_url: http://iapetus.lab.home.arpa:8095
+      # llama-server serves POST /v1/messages natively (builds from January 2026 onwards).
+      dialects: [openai, anthropic]
     local: true
-    base_url: http://iapetus.lab.home.arpa:8095
     # Keyless provider (no keys block)
     discover: true
     # Expected discovered model: llamacpp[iapetus]/ternary-bonsai-2.5-27b

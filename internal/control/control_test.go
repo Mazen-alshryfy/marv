@@ -151,9 +151,10 @@ control_plane:
   rest_enabled: true
 providers:
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + upSrv.URL + `
     local: false
-    base_url: ` + upSrv.URL + `
     keys: ["k"]
     passthrough: ["m1"]
 virtual_providers:
@@ -299,10 +300,11 @@ control_plane:
   mcp_enabled: false
 providers:
   p:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
 `
 	cfgOff, err := config.Load([]byte(bothFalseYAML), config.LoadOptions{})
 	if err != nil {
@@ -331,10 +333,11 @@ control_plane:
   rest_enabled: true
 providers:
   p:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
 `
 	if _, err := config.Load([]byte(noKeyYAML), config.LoadOptions{}); err == nil {
 		t.Fatalf("expected config.Load to require server.admin_key when control_plane is enabled on loopback")
@@ -450,9 +453,10 @@ control_plane:
   rest_enabled: true
 providers:
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + upSrv.URL + `
     local: false
-    base_url: ` + upSrv.URL + `
     keys: ["k"]
     passthrough: ["m1"]
 virtual_providers:

@@ -22,16 +22,18 @@ circuit_breakers:
     queue_depth_close: 2
 providers:
   v1:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     discover_interval: 20s
     passthrough: ["m"]
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: false
-    base_url: http://127.0.0.1:2
     keys: ["k"]
     passthrough: ["m"]
 virtual_providers:
@@ -136,10 +138,11 @@ server:
 ` + breakersYAML + `
 providers:
   v1:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     passthrough: ["m"]
 ` + providerExtra
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
@@ -256,10 +259,11 @@ server:
 circuit_breakers:
 ` + tc.breakers + `providers:
   p1:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:8000
     local: true
-    base_url: http://127.0.0.1:8000
 `
 			_, err := config.Load([]byte(raw), config.LoadOptions{})
 			if (err != nil) != tc.wantErr {
@@ -280,15 +284,17 @@ sessions:
   enabled: true
 providers:
   v1:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     passthrough: ["m"]
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: false
-    base_url: http://127.0.0.1:2
     keys: ["k"]
     passthrough: ["m"]
 virtual_providers:

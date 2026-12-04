@@ -75,10 +75,11 @@ server:
   allow_anonymous: true
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     discover: false
 `
 	tmpCfg := filepath.Join(t.TempDir(), "conflict.yaml")

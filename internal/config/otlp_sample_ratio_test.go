@@ -18,7 +18,8 @@ telemetry:
 `+ratioLine+`
 providers:
   p1:
-    base_url: http://127.0.0.1:8000
+    endpoint:
+      base_url: http://127.0.0.1:8000
 `), LoadOptions{})
 	}
 

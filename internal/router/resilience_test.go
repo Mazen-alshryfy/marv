@@ -126,9 +126,10 @@ sessions:
   enabled: true
 providers:
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: false
-    base_url: http://127.0.0.1:1
     keys: ["k"]
     passthrough: ["a", "b", "c"]
 routing:
@@ -446,11 +447,12 @@ server:
   allow_anonymous: true
 providers:
   llama:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:1
     discover: false
     discover_interval: 30s
 `
@@ -503,16 +505,18 @@ server:
   allow_anonymous: true
 providers:
   clfbox:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     discover: false
   worker:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
-    base_url: http://127.0.0.1:2
     discover: false
 virtual_providers:
   virtual:
@@ -603,10 +607,11 @@ circuit_breakers:
     cooldown: 30s
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: true
-    base_url: ` + srv.URL + `
     discover: true
 virtual_providers:
   virtual:
@@ -692,17 +697,19 @@ server:
   allow_anonymous: true
 providers:
   la:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:1
   lb:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:2
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
 	if err != nil {

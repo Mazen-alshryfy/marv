@@ -8,10 +8,11 @@ version: 1
 
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
     discover: true
     models:
       tiny-16k:
@@ -44,9 +45,10 @@ providers:
           max_output_tokens: 4096
 
   cloud:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: https://api.anthropic.com
     local: false
-    base_url: https://api.anthropic.com
     keys:
       - ${env.ANTHROPIC_API_KEY}
     models:

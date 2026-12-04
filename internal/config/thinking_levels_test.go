@@ -14,7 +14,8 @@ server:
   allow_anonymous: true
 providers:
   p:
-    base_url: http://127.0.0.1:1
+    endpoint:
+      base_url: http://127.0.0.1:1
     keys: ["k"]
     passthrough: ["m"]
     default_capabilities:

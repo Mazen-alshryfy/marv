@@ -59,25 +59,28 @@ func TestCatalogDiscoveryAliasingCapabilitiesAnd429(t *testing.T) {
 version: 1
 providers:
   "llamacpp[yoshi]":
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + llamaSrv.URL + `
     local: true
-    base_url: ` + llamaSrv.URL + `
     discover: true
     aliases:
       - match: "qwen3.8-flash-next*"
         as: "qwen3.8-flash-next"
   "vllm[yoshi]":
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + vllmSrv.URL + `
     local: true
-    base_url: ` + vllmSrv.URL + `
     keys: ["vllm-secret"]
     discover: true
   anthropic:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["ant-secret"]
     passthrough:
       - "claude-*-5-5"
@@ -160,9 +163,10 @@ server:
   allow_anonymous: true
 providers:
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: false
-    base_url: ` + srv.URL + `
     keys: ["key-a", "key-b"]
     passthrough: ["m-limited", "m-fine"]
 `
@@ -267,9 +271,10 @@ server:
   allow_anonymous: true
 providers:
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: false
-    base_url: ` + srv.URL + `
     aliases:
       - match: "qwen-*"
         as: "qwen-internal"
@@ -345,9 +350,10 @@ func TestServingTierVariantExposureAndAnnotation(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: false
-    base_url: ` + srv.URL + `
     passthrough:
       - "*-2.5-pro"
       - "exact/team-model"

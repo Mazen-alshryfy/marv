@@ -67,11 +67,12 @@ server:
   allow_anonymous: true
 providers:
   "vllm[yoshi]":
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + vllmSrv.URL + `
     local: true
     discover: true
-    base_url: ` + vllmSrv.URL + `
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
 	if err != nil {
@@ -136,10 +137,11 @@ server:
     health_check: 10s
 providers:
   v1:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: `+srv.URL+`
     local: true
-    base_url: `+srv.URL+`
     keys: ["k1", "k2"]
     passthrough: ["m"]
 `), config.LoadOptions{})
@@ -216,14 +218,16 @@ server:
   allow_anonymous: true
 providers:
   friend-vllm:
-    engine: vllm
+    endpoint:
+      engine: vllm
+      base_url: `+vllmSrv.URL+`
     local: false
-    base_url: `+vllmSrv.URL+`
     passthrough: ["remote-vllm"]
   friend-llama:
-    engine: llamacpp
+    endpoint:
+      engine: llamacpp
+      base_url: `+llamaSrv.URL+`
     local: false
-    base_url: `+llamaSrv.URL+`
     passthrough: ["remote-llama"]
 `), config.LoadOptions{})
 	if err != nil {

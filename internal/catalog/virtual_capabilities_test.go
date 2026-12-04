@@ -38,10 +38,11 @@ server:
   allow_anonymous: true
 providers:
   vllm:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + vllmSrv.URL + `
     local: true
-    base_url: ` + vllmSrv.URL + `
     discover: true
     embedded_capabilities: false
     models:
@@ -51,9 +52,10 @@ providers:
           tools: true
           max_output_tokens: 32768
   cloud:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["k"]
     models:
       custom-large:

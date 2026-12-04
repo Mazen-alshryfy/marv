@@ -58,7 +58,8 @@ circuit_breakers:
 
 providers:
   anthropic:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
     local: false
     keys:
       - ${env.ANTHROPIC_API_KEY_PRIMARY}
@@ -78,7 +79,8 @@ providers:
           max_output_tokens: 32000
 
   openai:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
     local: false
     keys:
       - ${env.OPENAI_API_KEY}
@@ -86,10 +88,11 @@ providers:
       - "gpt-5*"
 
   "llamacpp[yoshi]":
-    engine: llamacpp
-    dialects: [openai, anthropic] # also serves /v1/messages natively: no translation needed
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic] # also serves /v1/messages natively: no translation needed
+      base_url: http://yoshi.lab.home.arpa:8095
     local: true
-    base_url: http://yoshi.lab.home.arpa:8095
     discover: true
     gpu_pool: yoshi-gpu-0
     aliases:
@@ -107,10 +110,11 @@ providers:
           max_output_tokens: 8192
 
   "vllm[iapetus]":
-    engine: vllm
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: vllm
+      dialects: [openai, anthropic]
+      base_url: http://iapetus.lab.home.arpa:8000
     local: true
-    base_url: http://iapetus.lab.home.arpa:8000
     discover: true
     embedded_capabilities: false # fine-tunes served under their base model's name: don't apply the built-in table
     # Keyless provider + manual fallback defaults if /props unavailable

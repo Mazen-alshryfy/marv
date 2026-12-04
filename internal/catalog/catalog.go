@@ -809,7 +809,7 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	}
 	pr.mu.RUnlock()
 
-	if pr.cfg.BaseURL == "" {
+	if pr.cfg.Endpoint.BaseURL == "" {
 		pr.mu.Lock()
 		pr.status = StatusUnhealthy
 		pr.statusReason = "missing base_url"
@@ -838,7 +838,7 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 
 	// Optional zero-cost metadata and slot probes for llama.cpp (and compatible forks).
 	var slots SlotStats
-	if pr.cfg.Engine == config.EngineLlamaCpp {
+	if pr.cfg.Endpoint.Engine == config.EngineLlamaCpp {
 		if propsCaps, totalSlots := c.probeLlamaProps(ctx, pr); propsCaps != nil {
 			for _, dm := range discovered {
 				dm.capabilities = dm.capabilities.Merge(propsCaps)
@@ -874,8 +874,8 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 // slow or hanging /metrics never delays a /v1/models status change. It is skipped while
 // the provider is unhealthy or backing off from a rate-limited probe.
 func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
-	parse := queueMetricsParser(pr.cfg.Engine)
-	if parse == nil || pr.cfg.BaseURL == "" {
+	parse := queueMetricsParser(pr.cfg.Endpoint.Engine)
+	if parse == nil || pr.cfg.Endpoint.BaseURL == "" {
 		return
 	}
 	pr.mu.RLock()
@@ -921,7 +921,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 
 	for page := 0; page < maxModelPages; page++ {
 		primaryDialect := pr.cfg.PrimaryDialect()
-		modelsURL := pr.cfg.BaseURL + "/v1/models"
+		modelsURL := pr.cfg.Endpoint.BaseURL + "/v1/models"
 		if primaryDialect == "anthropic" {
 			q := url.Values{}
 			q.Set("limit", "1000")
@@ -1001,7 +1001,7 @@ func (c *Catalog) markProbeError(pr *providerRuntime, now time.Time, reason stri
 }
 
 func (c *Catalog) probeLlamaProps(ctx context.Context, pr *providerRuntime) (*config.Capabilities, int) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/props", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.Endpoint.BaseURL+"/props", nil)
 	if err != nil {
 		return nil, 0
 	}
@@ -1043,7 +1043,7 @@ func (c *Catalog) probeLlamaProps(ctx context.Context, pr *providerRuntime) (*co
 }
 
 func (c *Catalog) probeLlamaSlots(ctx context.Context, pr *providerRuntime) (SlotStats, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/slots", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.Endpoint.BaseURL+"/slots", nil)
 	if err != nil {
 		return SlotStats{}, false
 	}
@@ -1092,7 +1092,7 @@ func queueMetricsParser(engine string) func(body []byte) (waiting int, running i
 // `ollaya_requests_queued` and `ollaya_requests_in_flight`). Failures are ignored cleanly
 // so deployments that do not expose /metrics keep working without degradation.
 func (c *Catalog) probeQueueMetrics(ctx context.Context, pr *providerRuntime, parse func([]byte) (int, int, bool)) (QueueStats, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/metrics", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.Endpoint.BaseURL+"/metrics", nil)
 	if err != nil {
 		return QueueStats{}, false
 	}

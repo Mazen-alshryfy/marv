@@ -122,10 +122,11 @@ server:
     ttft_per_1k_tokens: 0s
 providers:
   localbox:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localSrv.URL + `
     local: true
-    base_url: ` + localSrv.URL + `
     discover: true
     models:
       qwen3-local:
@@ -133,9 +134,10 @@ providers:
           vision: false
           structured_outputs: false
   openai:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["sk-upstream"]
     passthrough: ["gpt-4.1"]
     models:

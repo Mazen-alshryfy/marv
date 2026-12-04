@@ -54,11 +54,12 @@ circuit_breakers:
     slot_utilization_close: 0.9
 providers:
   la:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: %s
     local: true
     discover: true
-    base_url: %s
 %s
 virtual_providers:
   v:
@@ -70,8 +71,9 @@ virtual_providers:
 %s
 `
 	cfgA, err := config.Load([]byte(fmt.Sprintf(base, llama.URL, `  cloud:
-    dialects: [openai]
-    base_url: http://127.0.0.1:1`, `          fallbacks:
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:1`, `          fallbacks:
             - target: cloud/x
               weight: 100`)), config.LoadOptions{})
 	if err != nil {

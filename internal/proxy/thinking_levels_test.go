@@ -49,9 +49,10 @@ server:
   response_model_mode: requested
 providers:
   anth:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthUpstream.URL + `
     local: false
-    base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
     models:
@@ -159,9 +160,10 @@ server:
   response_model_mode: requested
 providers:
   anth:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthUpstream.URL + `
     local: false
-    base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
     models:
@@ -170,9 +172,10 @@ providers:
           reasoning: true
           thinking_levels: [medium, xhigh]
   oai2:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + oaiUpstream.URL + `
     local: true
-    base_url: ` + oaiUpstream.URL + `
     keys: ["oai-secret"]
     passthrough: ["qwen3.8-27b"]
 virtual_providers:

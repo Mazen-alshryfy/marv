@@ -182,37 +182,37 @@ func applyDefaults(cfg *Config) {
 		if p == nil {
 			continue
 		}
-		// Canonicalise engine and dialect declarations so later comparisons are exact: names
-		// are trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
-		p.Engine = normalizeDialectName(p.Engine)
-		for i, d := range p.Dialects {
-			p.Dialects[i] = normalizeDialectName(d)
+		// Canonicalise endpoint engine and dialect declarations so later comparisons are exact:
+		// names are trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
+		p.Endpoint.Engine = normalizeDialectName(p.Endpoint.Engine)
+		for i, d := range p.Endpoint.Dialects {
+			p.Endpoint.Dialects[i] = normalizeDialectName(d)
 		}
-		p.DialectBaseURLs = normalizeDialectMap(p.DialectBaseURLs, NormalizeBaseURL)
-		p.DialectAuth = normalizeDialectMap(p.DialectAuth, normalizeDialectName)
-		if p.Dialects == nil {
+		p.Endpoint.DialectBaseURLs = normalizeDialectMap(p.Endpoint.DialectBaseURLs, NormalizeBaseURL)
+		p.Endpoint.DialectAuth = normalizeDialectMap(p.Endpoint.DialectAuth, normalizeDialectName)
+		if p.Endpoint.Dialects == nil {
 			switch {
 			case id == "anthropic":
-				p.Dialects = []string{"anthropic"}
-			case id == "typesafe", p.Engine == EngineOllaya:
-				p.Dialects = []string{DialectTypeSafe}
+				p.Endpoint.Dialects = []string{"anthropic"}
+			case id == "typesafe", p.Endpoint.Engine == EngineOllaya:
+				p.Endpoint.Dialects = []string{DialectTypeSafe}
 			default:
-				p.Dialects = []string{"openai"}
+				p.Endpoint.Dialects = []string{"openai"}
 			}
 		}
-		if p.BaseURL == "" {
+		if p.Endpoint.BaseURL == "" {
 			switch id {
 			case "anthropic":
-				p.BaseURL = "https://api.anthropic.com"
+				p.Endpoint.BaseURL = "https://api.anthropic.com"
 			case "openai":
-				p.BaseURL = "https://api.openai.com"
+				p.Endpoint.BaseURL = "https://api.openai.com"
 			case "openrouter":
-				p.BaseURL = "https://openrouter.ai/api"
+				p.Endpoint.BaseURL = "https://openrouter.ai/api"
 			case "typesafe":
-				p.BaseURL = "https://api.typesafe.ai"
+				p.Endpoint.BaseURL = "https://api.typesafe.ai"
 			}
 		}
-		p.BaseURL = NormalizeBaseURL(p.BaseURL)
+		p.Endpoint.BaseURL = NormalizeBaseURL(p.Endpoint.BaseURL)
 		if p.DiscoverInterval.Duration == 0 {
 			p.DiscoverInterval.Duration = 30 * time.Second
 		}

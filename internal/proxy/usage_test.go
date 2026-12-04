@@ -29,15 +29,17 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    base_url: `
+    endpoint:
+      base_url: `
 )
 
 func usageTestConfig(oaiURL, anthURL string) string {
 	return usageTestYAML1 + oaiURL + `
     passthrough: ["m"]
   anth:
-    dialects: [anthropic]
-    base_url: ` + anthURL + `
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthURL + `
     keys: ["k"]
     passthrough: ["c"]
 `

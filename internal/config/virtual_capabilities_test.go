@@ -13,11 +13,13 @@ server:
   allow_anonymous: true
 providers:
   p1:
-    dialects: [openai]
-    base_url: http://127.0.0.1:9001
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:9001
   p2:
-    dialects: [openai]
-    base_url: http://127.0.0.1:9002
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:9002
 `
 }
 

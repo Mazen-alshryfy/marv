@@ -47,10 +47,11 @@ func newModelsTestServer(t *testing.T) *httptest.Server {
 version: 1
 providers:
   "llamacpp[yoshi]":
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localSrv.URL + `
     local: true
-    base_url: ` + localSrv.URL + `
     discover: true
     models:
       alpha:
@@ -59,9 +60,10 @@ providers:
           context_window: 32768
           max_output_tokens: 4096
   openrouter:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["or-secret"]
     passthrough:
       - "qwen/qwen4-max"
@@ -531,10 +533,11 @@ func TestListAndGetVirtualModelCapabilities(t *testing.T) {
 version: 1
 providers:
   local:
-    engine: vllm
-    dialects: [openai]
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + vllmSrv.URL + `
     local: true
-    base_url: ` + vllmSrv.URL + `
     discover: true
     embedded_capabilities: false
     models:
@@ -710,9 +713,10 @@ func TestListModelsAnnotatesServingTierVariants(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["agg-secret"]
     passthrough:
       - "*-2.5-pro"
@@ -875,9 +879,10 @@ func TestListAndGetLocalOnlyVariants(t *testing.T) {
 version: 1
 providers:
   loc:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + localSrv.URL + `
     local: true
-    base_url: ` + localSrv.URL + `
     discover: true
     passthrough:
       - "missing-local"
@@ -897,14 +902,16 @@ providers:
         capabilities:
           context_window: 99999
   loc-hidden:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + hiddenLocalSrv.URL + `
     local: true
-    base_url: ` + hiddenLocalSrv.URL + `
     discover: false
   cloud:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["cloud-secret"]
     passthrough:
       - "gpt"

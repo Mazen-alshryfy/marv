@@ -158,14 +158,16 @@ func TestServingTierVariantsRouteAsFirstClassModels(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: https://aggregator.example.com
     local: false
-    base_url: https://aggregator.example.com
   localgg:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:9090
     local: true
-    base_url: http://127.0.0.1:9090
 virtual_keys:
   k1: { name: k1, key: s1 }
 `
@@ -225,9 +227,10 @@ func TestVirtualModelRoutesToVariantTarget(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: https://aggregator.example.com
     local: false
-    base_url: https://aggregator.example.com
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -270,10 +273,11 @@ func TestLazyComplexVirtualFallbackResolution(t *testing.T) {
 version: 1
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -369,10 +373,11 @@ func TestClassifierErrorSanitizedAndFallbackCandidatesTried(t *testing.T) {
 version: 1
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -445,7 +450,7 @@ virtual_providers:
 	_, err = httpClf.Classify(context.Background(), ResolvedTarget{
 		CanonicalID: "cloud/clf",
 		Local:       false,
-		ProviderCfg: &config.ProviderConfig{Local: false, BaseURL: "http://127.0.0.1:1"},
+		ProviderCfg: &config.ProviderConfig{Local: false, Endpoint: config.ProviderEndpoint{BaseURL: "http://127.0.0.1:1"}},
 	}, true, "secret", cfg.VirtualProviders["virtual"].Models["cx"].Classes)
 	if !errors.Is(err, ErrLocalOnlyViolation) {
 		t.Fatalf("expected HTTPClassifier pre-egress ErrLocalOnlyViolation, got %v", err)
@@ -457,10 +462,11 @@ func TestLocalFallbackPriorityAndDeduplication(t *testing.T) {
 version: 1
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -622,10 +628,11 @@ server:
     classifier: 120ms
 providers:
   local:
-    engine: llamacpp
-    dialects: [openai]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 routing:
   rules:
     - name: hdr-rule
@@ -697,8 +704,8 @@ func TestSnapshotVirtualModelLocalCapable(t *testing.T) {
 	}
 
 	providers := map[string]*config.ProviderConfig{
-		"local": {Engine: config.EngineLlamaCpp, Dialects: []string{"openai"}, Local: true, BaseURL: "http://127.0.0.1:8081"},
-		"cloud": {Dialects: []string{"openai"}, Local: false, BaseURL: "https://api.openai.com"},
+		"local": {Endpoint: config.ProviderEndpoint{Engine: config.EngineLlamaCpp, Dialects: []string{"openai"}, BaseURL: "http://127.0.0.1:8081"}, Local: true},
+		"cloud": {Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}, BaseURL: "https://api.openai.com"}, Local: false},
 	}
 
 	makeSnap := func(maxDepth int, vms map[string]*config.VirtualModel) *Snapshot {

@@ -21,7 +21,8 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["gpt-5.4-mini"]
 `)
 	resp, body := postJSON(t, srv.URL+"/v1/chat/completions",

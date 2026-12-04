@@ -47,8 +47,9 @@ server:
   allow_anonymous: true
 providers:
   ts:
-    dialects: [typesafe]
-    base_url: `+srv.URL+`
+    endpoint:
+      dialects: [typesafe]
+      base_url: `+srv.URL+`
     keys: ["k"]
 `), config.LoadOptions{})
 	if err != nil {

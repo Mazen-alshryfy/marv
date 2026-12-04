@@ -18,8 +18,9 @@ func TestEmbeddedCapabilityTableRouting(t *testing.T) {
 version: 1
 providers:
   cloud:
-    dialects: [anthropic]
-    base_url: http://127.0.0.1:1
+    endpoint:
+      dialects: [anthropic]
+      base_url: http://127.0.0.1:1
     keys: [sk-test]
     passthrough: [claude-opus-5-6, claude-haiku-4-5, claude-sonnet-4-6]
 virtual_keys:

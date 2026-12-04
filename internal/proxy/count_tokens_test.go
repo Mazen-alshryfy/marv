@@ -195,14 +195,16 @@ server:
   allow_anonymous: true
 providers:
   anth:
-    dialects: [anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
   dual:
-    engine: vllm
-    dialects: [openai, anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      engine: vllm
+      dialects: [openai, anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
 `, nil)
@@ -289,13 +291,15 @@ circuit_breakers:
     cooldown: 30s
 providers:
   single:
-    dialects: [openai]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [openai]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
   dual:
-    dialects: [openai, anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
 `, nil)
@@ -383,16 +387,18 @@ server:
   admin_key: a
 providers:
   cloud:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+cloud.URL+`
     local: false
-    base_url: `+cloud.URL+`
     keys: ["k"]
     passthrough: ["m"]
   loc:
-    engine: llamacpp
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: `+local.URL+`
     local: true
-    dialects: [openai, anthropic]
-    base_url: `+local.URL+`
     passthrough: ["m"]
 virtual_keys:
   open:
@@ -457,8 +463,9 @@ server:
   admin_key: a
 providers:
   anth:
-    dialects: [anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m", "other"]
 virtual_keys:
@@ -504,8 +511,9 @@ sessions:
   enabled: true
 providers:
   anth:
-    dialects: [anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["small", "big", "fallback", "clf"]
 virtual_providers:
@@ -611,18 +619,21 @@ server:
   allow_anonymous: true
 providers:
   p1:
-    dialects: [anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k-secret-one"]
     passthrough: ["m"]
   p2:
-    dialects: [anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k-secret-two"]
     passthrough: ["m"]
   p3:
-    dialects: [anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k-secret-three"]
     passthrough: ["m"]
 `, nil, func(s *Server) { s.logger = slog.New(logs) })

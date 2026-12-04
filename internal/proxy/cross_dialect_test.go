@@ -97,15 +97,17 @@ server:
   response_model_mode: requested
 providers:
   anth:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthUpstream.URL + `
     local: false
-    base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
   oai:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + oaiUpstream.URL + `
     local: true
-    base_url: ` + oaiUpstream.URL + `
     keys: ["oai-secret"]
     passthrough: ["qwen3.8-27b"]
 virtual_providers:
@@ -335,19 +337,22 @@ server:
     ttft_per_1k_tokens: 0ms
 providers:
   slow_oai:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + slowOAI.URL + `
     local: true
-    base_url: ` + slowOAI.URL + `
     passthrough: ["slow"]
   fast_oai:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + fastOAI.URL + `
     local: true
-    base_url: ` + fastOAI.URL + `
     passthrough: ["fast"]
   fast_anth:
-    dialects: [anthropic]
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + fastAnth.URL + `
     local: false
-    base_url: ` + fastAnth.URL + `
     keys: ["k"]
     passthrough: ["claude-fast"]
 virtual_providers:
@@ -510,9 +515,10 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    dialects: [openai]
+    endpoint:
+      dialects: [openai]
+      base_url: ` + oaiErrServer.URL + `
     local: true
-    base_url: ` + oaiErrServer.URL + `
     passthrough: ["bad", "rl", "corrupt"]
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
