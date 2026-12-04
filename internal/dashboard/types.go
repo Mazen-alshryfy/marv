@@ -77,9 +77,8 @@ type VirtualKeyView struct {
 
 type ProviderView struct {
 	ID               string      `json:"id"`
-	Type             string      `json:"type"`
-	Dialect          string      `json:"dialect"`
-	Dialects         []string    `json:"dialects,omitempty"`
+	Engine           string      `json:"engine,omitempty"`
+	Dialects         []string    `json:"dialects"`
 	Local            bool        `json:"local"`
 	Discover         bool        `json:"discover"`
 	BaseURL          string      `json:"base_url"`
@@ -243,7 +242,7 @@ type OverrideInfo struct {
 type ModelCapabilityGap struct {
 	ID           string    `json:"id"`
 	Provider     string    `json:"provider"`
-	ProviderType string    `json:"provider_type"`
+	Engine       string    `json:"engine,omitempty"`
 	MissingAttrs []AttrGap `json:"missing_attrs"`
 	// TableAttrs are attributes known only because marv's embedded capability
 	// table filled them: nothing in config or discovery set them.

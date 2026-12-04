@@ -58,8 +58,7 @@ circuit_breakers:
 
 providers:
   anthropic:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     keys:
       - ${env.ANTHROPIC_API_KEY_PRIMARY}
@@ -79,8 +78,7 @@ providers:
           max_output_tokens: 32000
 
   openai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     keys:
       - ${env.OPENAI_API_KEY}
@@ -88,8 +86,7 @@ providers:
       - "gpt-5*"
 
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
     dialects: [openai, anthropic] # also serves /v1/messages natively: no translation needed
     local: true
     base_url: http://yoshi.lab.home.arpa:8095
@@ -110,8 +107,7 @@ providers:
           max_output_tokens: 8192
 
   "vllm[iapetus]":
-    type: vllm
-    dialect: openai
+    engine: vllm
     dialects: [openai, anthropic]
     local: true
     base_url: http://iapetus.lab.home.arpa:8000

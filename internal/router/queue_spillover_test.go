@@ -22,15 +22,14 @@ circuit_breakers:
     queue_depth_close: 2
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
     discover_interval: 20s
     passthrough: ["m"]
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: http://127.0.0.1:2
     keys: ["k"]
@@ -137,8 +136,8 @@ server:
 ` + breakersYAML + `
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
     passthrough: ["m"]
@@ -257,8 +256,8 @@ server:
 circuit_breakers:
 ` + tc.breakers + `providers:
   p1:
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:8000
 `
@@ -281,14 +280,13 @@ sessions:
   enabled: true
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
     passthrough: ["m"]
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: http://127.0.0.1:2
     keys: ["k"]

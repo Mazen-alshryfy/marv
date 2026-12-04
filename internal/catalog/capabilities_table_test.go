@@ -81,8 +81,8 @@ server:
   allow_anonymous: true
 providers:
   local_vllm:
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     discover: true
     base_url: ` + srv.URL + `
@@ -337,8 +337,8 @@ server:
   allow_anonymous: true
 providers:
   cloud:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
+    base_url: https://api.anthropic.com
     keys: [sk-test]
     embedded_capabilities: false
 `), config.LoadOptions{})

@@ -45,12 +45,11 @@ server:
   allow_anonymous: true
 providers:
   ts:
-    type: typesafe-compatible
+    dialects: [typesafe]
     base_url: `+ts.URL+`
     keys: ["ts-secret"]
     passthrough: ["jev-latest"]
   chat:
-    type: openai-compatible
     base_url: `+chat.URL+`
     keys: ["k"]
     passthrough: ["m"]

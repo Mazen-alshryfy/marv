@@ -83,10 +83,10 @@ func (d *Dashboard) buildState() *StateView {
 
 	// Capability gaps: real models with unknown (nil) capability attributes.
 	gaps := make([]ModelCapabilityGap, 0)
-	provTypeByID := make(map[string]string, len(cfg.Providers))
+	provEngineByID := make(map[string]string, len(cfg.Providers))
 	for id, p := range cfg.Providers {
 		if p != nil {
-			provTypeByID[id] = p.Type
+			provEngineByID[id] = p.Engine
 		}
 	}
 	for i := range models {
@@ -101,7 +101,7 @@ func (d *Dashboard) buildState() *StateView {
 		gaps = append(gaps, ModelCapabilityGap{
 			ID:           m.ID,
 			Provider:     m.Provider,
-			ProviderType: provTypeByID[m.Provider],
+			Engine:       provEngineByID[m.Provider],
 			MissingAttrs: m.MissingAttrs,
 			TableAttrs:   tableAttrs,
 		})
@@ -271,9 +271,8 @@ func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []Provid
 		}
 		view := ProviderView{
 			ID:               id,
-			Type:             p.Type,
-			Dialect:          p.Dialect,
-			Dialects:         append([]string(nil), p.Dialects...),
+			Engine:           p.Engine,
+			Dialects:         append([]string{}, p.Dialects...),
 			Local:            p.Local,
 			Discover:         p.Discover,
 			BaseURL:          sanitizeURLForView(p.BaseURL),
@@ -348,7 +347,7 @@ func buildModels(
 		mv := modelViewFromEntry(e, referenced, pi)
 		if pi != nil {
 			if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
-				mv.MissingAttrs = missingCapabilities(p.Type, e.Capabilities)
+				mv.MissingAttrs = missingCapabilities(p.Engine, e.Capabilities)
 			}
 			modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
 			if mv.Aliased {

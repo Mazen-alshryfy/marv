@@ -22,7 +22,6 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
     base_url: `+oai.URL+`
     passthrough: ["m"]
 `)

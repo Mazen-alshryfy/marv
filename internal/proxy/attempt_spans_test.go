@@ -130,17 +130,16 @@ telemetry:
     enabled: true
     endpoint: ` + collector.URL + `
 providers:
-  clfbad: { type: llamacpp, dialect: openai, local: true, base_url: ` + clfBad.URL + `, discover: true }
-  clfgood: { type: llamacpp, dialect: openai, local: true, base_url: ` + clfGood.URL + `, discover: true }
+  clfbad: { engine: llamacpp, dialects: [openai], local: true, base_url: ` + clfBad.URL + `, discover: true }
+  clfgood: { engine: llamacpp, dialects: [openai], local: true, base_url: ` + clfGood.URL + `, discover: true }
   p1:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + limited.URL + `
     keys: ["k1", "k2"]
     passthrough: ["m"]
-  p2: { type: openai, dialect: openai, local: true, base_url: ` + fbA.URL + `, passthrough: ["m"] }
-  p3: { type: openai, dialect: openai, local: true, base_url: ` + fbB.URL + `, passthrough: ["m"] }
+  p2: { dialects: [openai], local: true, base_url: ` + fbA.URL + `, passthrough: ["m"] }
+  p3: { dialects: [openai], local: true, base_url: ` + fbB.URL + `, passthrough: ["m"] }
 virtual_providers:
   virtual:
     models:
@@ -334,8 +333,8 @@ telemetry:
     enabled: true
     endpoint: ` + collector.URL + `
 providers:
-  p1: { type: openai, dialect: openai, local: true, base_url: ` + stall.URL + `, passthrough: ["m"] }
-  p2: { type: openai, dialect: openai, local: true, base_url: ` + trunc.URL + `, passthrough: ["m"] }
+  p1: { dialects: [openai], local: true, base_url: ` + stall.URL + `, passthrough: ["m"] }
+  p2: { dialects: [openai], local: true, base_url: ` + trunc.URL + `, passthrough: ["m"] }
 virtual_providers:
   virtual:
     models:

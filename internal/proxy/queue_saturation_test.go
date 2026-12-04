@@ -57,14 +57,13 @@ server:
   allow_anonymous: true
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     base_url: ` + vllmSrv.URL + `
     passthrough: ["m"]
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + cloudSrv.URL + `
     keys: ["k"]

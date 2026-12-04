@@ -37,8 +37,7 @@ func TestDashboardAccessorsListAllDiscoveredAndProviderHealth(t *testing.T) {
 		},
 		Providers: map[string]*config.ProviderConfig{
 			"llama": {
-				Type:             "llamacpp",
-				Dialect:          "openai",
+				Engine:           config.EngineLlamaCpp,
 				Dialects:         []string{"openai"},
 				Local:            true,
 				BaseURL:          srv.URL,
@@ -103,8 +102,6 @@ func TestDashboardAccessorsUnhealthyProvider(t *testing.T) {
 		},
 		Providers: map[string]*config.ProviderConfig{
 			"dead": {
-				Type:     "openai",
-				Dialect:  "openai",
 				Dialects: []string{"openai"},
 				BaseURL:  "http://127.0.0.1:1",
 				Keys:     []string{"k"},

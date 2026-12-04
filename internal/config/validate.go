@@ -87,11 +87,11 @@ func Validate(cfg *Config) error {
 			}
 			errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
 		}
-		if to, ok := renamedProviderTypes[p.Type]; ok {
-			errs = append(errs, fmt.Errorf("provider %q: type %q was renamed to %q", id, p.Type, to))
+		if p.Engine != "" && p.Engine != EngineLlamaCpp && p.Engine != EngineVLLM {
+			errs = append(errs, fmt.Errorf("provider %q: unsupported engine %q (expected 'llamacpp' or 'vllm')", id, p.Engine))
 		}
-		if !knownDialect(p.Dialect) {
-			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai', 'anthropic' or 'typesafe')", id, p.Dialect))
+		if len(p.Dialects) == 0 {
+			errs = append(errs, fmt.Errorf("provider %q: dialects must not be empty", id))
 		}
 		seenDialects := make(map[string]bool, len(p.Dialects))
 		for _, d := range p.Dialects {
@@ -108,17 +108,12 @@ func Validate(cfg *Config) error {
 			}
 			seenDialects[d] = true
 		}
-		if len(p.Dialects) == 0 {
-			errs = append(errs, fmt.Errorf("provider %q: dialects must not be empty", id))
-		}
-		if len(p.Dialects) > 0 && p.Dialects[0] != p.Dialect {
-			errs = append(errs, fmt.Errorf("provider %q: dialect %q must be the first entry of dialects %v (the primary dialect is used for discovery and classification)", id, p.Dialect, p.Dialects))
-		}
+		primaryDialect := p.PrimaryDialect()
 		for d, u := range p.DialectBaseURLs {
 			if !seenDialects[d] {
 				errs = append(errs, fmt.Errorf("provider %q: dialect_base_urls has an entry for %q, which is not listed in dialects", id, d))
 			}
-			if d == p.Dialect {
+			if d == primaryDialect && primaryDialect != "" {
 				// Discovery, health probes and classifier calls use base_url, so an override
 				// here would send primary-dialect inference to a host none of them watch.
 				errs = append(errs, fmt.Errorf("provider %q: dialect_base_urls must not override the primary dialect %q; set base_url instead", id, d))

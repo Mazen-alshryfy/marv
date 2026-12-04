@@ -19,8 +19,7 @@ func TestAnthropicStructuredOutputPruning(t *testing.T) {
 version: 1
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
     dialects: [openai, anthropic]
     local: true
     base_url: http://127.0.0.1:8081

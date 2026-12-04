@@ -4,8 +4,7 @@ version: 1
 
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     keys:
       - ${env.OPENAI_API_KEY}

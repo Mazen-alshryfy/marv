@@ -39,8 +39,7 @@ dashboard:
 
 providers:
   openai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     keys:
       - ${env.OPENAI_API_KEY}
@@ -48,8 +47,8 @@ providers:
       - "gpt-5*"
 
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://yoshi.lab.home.arpa:8095
     discover: true

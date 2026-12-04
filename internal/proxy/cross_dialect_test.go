@@ -97,15 +97,13 @@ server:
   response_model_mode: requested
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
   oai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + oaiUpstream.URL + `
     keys: ["oai-secret"]
@@ -337,20 +335,17 @@ server:
     ttft_per_1k_tokens: 0ms
 providers:
   slow_oai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + slowOAI.URL + `
     passthrough: ["slow"]
   fast_oai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + fastOAI.URL + `
     passthrough: ["fast"]
   fast_anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     base_url: ` + fastAnth.URL + `
     keys: ["k"]
@@ -515,8 +510,7 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + oaiErrServer.URL + `
     passthrough: ["bad", "rl", "corrupt"]

@@ -158,12 +158,12 @@ func TestServingTierVariantsRouteAsFirstClassModels(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: https://aggregator.example.com
   localgg:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:9090
 virtual_keys:
@@ -225,7 +225,7 @@ func TestVirtualModelRoutesToVariantTarget(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: https://aggregator.example.com
 virtual_keys:
@@ -270,8 +270,8 @@ func TestLazyComplexVirtualFallbackResolution(t *testing.T) {
 version: 1
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:8081
 virtual_keys:
@@ -369,8 +369,8 @@ func TestClassifierErrorSanitizedAndFallbackCandidatesTried(t *testing.T) {
 version: 1
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:8081
 virtual_keys:
@@ -457,8 +457,8 @@ func TestLocalFallbackPriorityAndDeduplication(t *testing.T) {
 version: 1
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:8081
 virtual_keys:
@@ -622,8 +622,8 @@ server:
     classifier: 120ms
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:8081
 routing:
@@ -697,8 +697,8 @@ func TestSnapshotVirtualModelLocalCapable(t *testing.T) {
 	}
 
 	providers := map[string]*config.ProviderConfig{
-		"local": {Type: "llamacpp", Dialect: "openai", Local: true, BaseURL: "http://127.0.0.1:8081"},
-		"cloud": {Type: "openai", Dialect: "openai", Local: false, BaseURL: "https://api.openai.com"},
+		"local": {Engine: config.EngineLlamaCpp, Dialects: []string{"openai"}, Local: true, BaseURL: "http://127.0.0.1:8081"},
+		"cloud": {Dialects: []string{"openai"}, Local: false, BaseURL: "https://api.openai.com"},
 	}
 
 	makeSnap := func(maxDepth int, vms map[string]*config.VirtualModel) *Snapshot {

@@ -80,20 +80,20 @@ telemetry:
     endpoint: ` + collector.URL + `
 providers:
   clf:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: ` + clf.URL + `
     discover: true
   infa:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: ` + infA.URL + `
     discover: true
   infb:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: ` + infB.URL + `
     discover: true

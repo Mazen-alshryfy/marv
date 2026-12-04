@@ -213,8 +213,6 @@ func loadFixture(t *testing.T) *config.Config {
 	// A non-local provider with discovered-but-never-surfaced models: drives
 	// the hidden-model path in the dashboard state.
 	cfg.Providers["hiddenprov"] = &config.ProviderConfig{
-		Type:     "openai-compatible",
-		Dialect:  "openai",
 		Dialects: []string{"openai"},
 		Local:    false,
 		// "*tier-model" matches the base but NOT its ":free" variant, so the
@@ -229,7 +227,7 @@ func loadFixture(t *testing.T) *config.Config {
 	// A referenced-only model on a provider that does not expose it downstream:
 	// it must appear as visible + referenced + not exposed.
 	cfg.Providers["refonly"] = &config.ProviderConfig{
-		Type: "openai-compatible", Dialect: "openai", Dialects: []string{"openai"}, Local: false,
+		Dialects: []string{"openai"}, Local: false,
 		BaseURL: fakeProvider(t, `{"data":[{"id":"secret-model"}]}`).URL,
 		Keys:    []string{"k"},
 	}

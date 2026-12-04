@@ -22,8 +22,7 @@ dashboard:
 
 providers:
   openrouter:
-    type: openrouter
-    dialect: openai
+    dialects: [openai]
     # OpenRouter documents an Anthropic Messages endpoint at /api/v1/messages, under the same
     # base URL as its OpenAI API (the default https://openrouter.ai/api), with bearer auth.
     # Left disabled: it has not been tested against the live endpoint, and its docs do not say
@@ -77,8 +76,7 @@ providers:
           max_output_tokens: 943718
 
   anthropic:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     keys:
       - ${env.ANTHROPIC_API_KEY}
@@ -97,10 +95,10 @@ providers:
       claude-haiku-5-5:
         capabilities: *claude_5_5_limits
 
-  # TypeSafe is not a chat API: `type: typesafe-compatible` selects its own dialect (GET
-  # /v1/models listing `models[].name`, and POST /v1/systemone answering questions about a
-  # piece of content). `dialect` and `base_url` are that type's defaults, stated here for
-  # clarity. marv uses it two ways:
+  # TypeSafe is not a chat API: it uses its own `typesafe` dialect (GET /v1/models listing
+  # `models[].name`, and POST /v1/systemone answering questions about a piece of content).
+  # `dialects` and `base_url` both default from the provider name `typesafe`, stated here
+  # for clarity. marv uses it two ways:
   #   - as a classifier (see virtual/coder), called in this dialect whatever the client speaks;
   #   - as passthrough: clients may POST /v1/systemone to marv with a passed-through model
   #     (`typesafe/jev-latest`, or `system-1` through the route-system-one rule) and get
@@ -108,8 +106,7 @@ providers:
   # An OpenAI or Anthropic request is never routed to it, and a /v1/systemone request is
   # never routed anywhere else.
   typesafe:
-    type: typesafe-compatible
-    dialect: typesafe
+    dialects: [typesafe]
     local: false
     base_url: https://api.typesafe.ai
     keys:
@@ -118,9 +115,8 @@ providers:
       - jev-latest
 
   "strata[yoshi]":
-    type: strata
-    dialect: openai
-    # Strata serves POST /v1/messages on the same host:port as its OpenAI API (0.2.x docs).
+    engine: llamacpp
+    # Strata (a llama.cpp fork) serves POST /v1/messages on the same host:port as its OpenAI API (0.2.x docs).
     dialects: [openai, anthropic]
     local: true
     base_url: http://yoshi.lab.home.arpa:8095
@@ -143,8 +139,7 @@ providers:
           reasoning: true
 
   "vllm[yoshi]":
-    type: vllm
-    dialect: openai
+    engine: vllm
     # vLLM serves POST /v1/messages on the OpenAI server port (v0.11.1 and later; confirmed on
     # this host at v0.34.0). Its auth middleware accepts only `Authorization: Bearer`.
     dialects: [openai, anthropic]
@@ -170,8 +165,7 @@ providers:
           max_output_tokens: 147456
 
   "llamacpp[iapetus]":
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
     # llama-server serves POST /v1/messages natively (builds from January 2026 onwards).
     dialects: [openai, anthropic]
     local: true

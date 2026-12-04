@@ -178,41 +178,37 @@ func applyDefaults(cfg *Config) {
 		cfg.Sessions.EscalationPolicy = "high_water_mark"
 	}
 
-	for _, p := range cfg.Providers {
+	for id, p := range cfg.Providers {
 		if p == nil {
 			continue
 		}
-		// Canonicalise the dialect declarations so later comparisons are exact: names are
-		// trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
+		// Canonicalise engine and dialect declarations so later comparisons are exact: names
+		// are trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
+		p.Engine = normalizeDialectName(p.Engine)
 		for i, d := range p.Dialects {
 			p.Dialects[i] = normalizeDialectName(d)
 		}
 		p.DialectBaseURLs = normalizeDialectMap(p.DialectBaseURLs, NormalizeBaseURL)
 		p.DialectAuth = normalizeDialectMap(p.DialectAuth, normalizeDialectName)
-		if p.Dialect == "" {
-			switch {
-			case len(p.Dialects) > 0:
-				p.Dialect = p.Dialects[0]
-			case p.Type == TypeAnthropicCompatible:
-				p.Dialect = "anthropic"
-			case p.Type == TypeTypeSafeCompatible:
-				p.Dialect = DialectTypeSafe
+		if p.Dialects == nil {
+			switch id {
+			case "anthropic":
+				p.Dialects = []string{"anthropic"}
+			case "typesafe":
+				p.Dialects = []string{DialectTypeSafe}
 			default:
-				p.Dialect = "openai"
+				p.Dialects = []string{"openai"}
 			}
 		}
-		if len(p.Dialects) == 0 {
-			p.Dialects = []string{p.Dialect}
-		}
 		if p.BaseURL == "" {
-			switch p.Type {
-			case TypeAnthropicCompatible:
+			switch id {
+			case "anthropic":
 				p.BaseURL = "https://api.anthropic.com"
 			case "openai":
 				p.BaseURL = "https://api.openai.com"
 			case "openrouter":
 				p.BaseURL = "https://openrouter.ai/api"
-			case TypeTypeSafeCompatible:
+			case "typesafe":
 				p.BaseURL = "https://api.typesafe.ai"
 			}
 		}

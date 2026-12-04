@@ -122,8 +122,8 @@ server:
     ttft_per_1k_tokens: 0s
 providers:
   localbox:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: ` + localSrv.URL + `
     discover: true
@@ -133,8 +133,7 @@ providers:
           vision: false
           structured_outputs: false
   openai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + cloudSrv.URL + `
     keys: ["sk-upstream"]

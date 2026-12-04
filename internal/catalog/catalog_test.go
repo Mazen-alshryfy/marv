@@ -59,8 +59,8 @@ func TestCatalogDiscoveryAliasingCapabilitiesAnd429(t *testing.T) {
 version: 1
 providers:
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: ` + llamaSrv.URL + `
     discover: true
@@ -68,15 +68,14 @@ providers:
       - match: "qwen3.8-flash-next*"
         as: "qwen3.8-flash-next"
   "vllm[yoshi]":
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     base_url: ` + vllmSrv.URL + `
     keys: ["vllm-secret"]
     discover: true
   anthropic:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     base_url: ` + cloudSrv.URL + `
     keys: ["ant-secret"]
@@ -161,8 +160,7 @@ server:
   allow_anonymous: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + srv.URL + `
     keys: ["key-a", "key-b"]
@@ -269,8 +267,7 @@ server:
   allow_anonymous: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + srv.URL + `
     aliases:
@@ -348,7 +345,7 @@ func TestServingTierVariantExposureAndAnnotation(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + srv.URL + `
     passthrough:

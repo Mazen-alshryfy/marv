@@ -47,7 +47,7 @@ func TestDashboardStateJSONContract(t *testing.T) {
 		},
 		Providers: map[string]*config.ProviderConfig{
 			"local": {
-				Type: "llamacpp", Dialect: "openai", Dialects: []string{"openai"},
+				Engine: config.EngineLlamaCpp, Dialects: []string{"openai"},
 				Local: true, Discover: true, BaseURL: srv.URL,
 				DefaultCapabilities: fullCaps,
 			},

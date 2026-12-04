@@ -54,8 +54,8 @@ circuit_breakers:
     slot_utilization_close: 0.9
 providers:
   la:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     discover: true
     base_url: %s
@@ -70,8 +70,7 @@ virtual_providers:
 %s
 `
 	cfgA, err := config.Load([]byte(fmt.Sprintf(base, llama.URL, `  cloud:
-    type: openrouter
-    dialect: openai
+    dialects: [openai]
     base_url: http://127.0.0.1:1`, `          fallbacks:
             - target: cloud/x
               weight: 100`)), config.LoadOptions{})

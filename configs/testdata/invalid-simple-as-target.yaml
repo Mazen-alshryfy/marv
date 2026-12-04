@@ -6,8 +6,8 @@ version: 1
 
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://local.lan:8095
 

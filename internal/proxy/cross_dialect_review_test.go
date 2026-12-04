@@ -108,11 +108,10 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
     base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    type: anthropic-compatible
+    dialects: [anthropic]
     base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
@@ -148,17 +147,16 @@ server:
   allow_anonymous: true
 providers:
   failing:
-    type: anthropic-compatible
+    dialects: [anthropic]
     base_url: `+failing.URL+`
     keys: ["k"]
     passthrough: ["c"]
   late:
-    type: anthropic-compatible
+    dialects: [anthropic]
     base_url: `+lateFail.URL+`
     keys: ["k"]
     passthrough: ["c"]
   good:
-    type: openai
     base_url: `+good.URL+`
     passthrough: ["m"]
 virtual_providers:
@@ -196,11 +194,10 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
     base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    type: anthropic-compatible
+    dialects: [anthropic]
     base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
@@ -241,11 +238,9 @@ server:
   allow_anonymous: true
 providers:
   bad:
-    type: openai
     base_url: `+bad.URL+`
     passthrough: ["m"]
   good:
-    type: openai
     base_url: `+good.URL+`
     passthrough: ["m"]
 virtual_providers:
@@ -282,7 +277,6 @@ server:
     stream_idle: 100ms
 providers:
   oai:
-    type: openai
     base_url: `+oai.URL+`
     passthrough: ["m"]
 `)
@@ -348,17 +342,16 @@ server:
     ttft_per_1k_tokens: 0ms
 providers:
   stall:
-    type: anthropic-compatible
+    dialects: [anthropic]
     base_url: `+stall.URL+`
     keys: ["k"]
     passthrough: ["c"]
   hangup:
-    type: anthropic-compatible
+    dialects: [anthropic]
     base_url: `+hangup.URL+`
     keys: ["k"]
     passthrough: ["c"]
   oai:
-    type: openai
     base_url: `+oai.URL+`
     passthrough: ["m"]
 virtual_providers:
@@ -402,7 +395,6 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
     base_url: `+oai.URL+`
     passthrough: ["m"]
 `)

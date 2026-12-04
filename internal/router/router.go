@@ -1467,7 +1467,7 @@ func providerCompatibleWithDialect(p *config.ProviderConfig, reqDialect string, 
 	if requireNative {
 		return false
 	}
-	return dialect.CanTranslate(reqDialect, p.Dialect)
+	return dialect.CanTranslate(reqDialect, p.PrimaryDialect())
 }
 
 func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {

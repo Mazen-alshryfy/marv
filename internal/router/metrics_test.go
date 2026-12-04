@@ -33,20 +33,19 @@ circuit_breakers:
       slot_utilization_close: 0.5
 providers:
   la:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
   lb:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     gpu_pool: gpu0
     base_url: http://127.0.0.1:2
     passthrough: ["m2"]
   cloud:
-    type: openrouter
-    dialect: openai
+    dialects: [openai]
     base_url: http://127.0.0.1:3
 virtual_providers:
   v:
@@ -303,8 +302,8 @@ func TestStateCollectorDropsSeriesAfterReload(t *testing.T) {
 	// providers it was built with, so lb/m2 (a passthrough model) is still in it:
 	// the effective config, not the catalog, decides what a live provider is.
 	reloaded := strings.Replace(metricsTestYAML, `  lb:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     gpu_pool: gpu0
     base_url: http://127.0.0.1:2
@@ -354,15 +353,15 @@ func TestStateCollectorQueueFromFakeVLLM(t *testing.T) {
 	defer vllm.Close()
 
 	yaml := strings.Replace(metricsTestYAML, `  cloud:
-    type: openrouter`, `  vq:
-    type: vllm
-    dialect: openai
+    dialects: [openai]`, `  vq:
+    engine: vllm
+    dialects: [openai]
     local: true
     discover: true
     gpu_pool: gpu1
     base_url: `+vllm.URL+`
   cloud:
-    type: openrouter`, 1)
+    dialects: [openai]`, 1)
 	yaml = strings.Replace(yaml, `  pools:
 `, `  pools:
     gpu1:

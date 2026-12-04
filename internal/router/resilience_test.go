@@ -126,8 +126,7 @@ sessions:
   enabled: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: http://127.0.0.1:1
     keys: ["k"]
@@ -447,8 +446,8 @@ server:
   allow_anonymous: true
 providers:
   llama:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     gpu_pool: gpu0
     base_url: http://127.0.0.1:1
@@ -504,14 +503,14 @@ server:
   allow_anonymous: true
 providers:
   clfbox:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
     discover: false
   worker:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:2
     discover: false
@@ -604,8 +603,8 @@ circuit_breakers:
     cooldown: 30s
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: ` + srv.URL + `
     discover: true
@@ -693,14 +692,14 @@ server:
   allow_anonymous: true
 providers:
   la:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     gpu_pool: gpu0
     base_url: http://127.0.0.1:1
   lb:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     gpu_pool: gpu0
     base_url: http://127.0.0.1:2

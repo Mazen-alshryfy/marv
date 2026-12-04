@@ -75,8 +75,8 @@ server:
   allow_anonymous: true
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
     discover: false

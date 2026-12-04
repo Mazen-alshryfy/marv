@@ -72,7 +72,8 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 	var payload []byte
 	var err error
 
-	switch target.ProviderCfg.Dialect {
+	primaryDialect := target.ProviderCfg.PrimaryDialect()
+	switch primaryDialect {
 	case config.DialectTypeSafe:
 		url = target.ProviderCfg.BaseURL + typeSafeSystemOnePath
 		payload, err = json.Marshal(buildTypeSafeClassifierRequest(target.UpstreamModel, promptExcerpt, classes))
@@ -130,7 +131,7 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 	req.Header.Set("Content-Type", "application/json")
 	key, keyIdx := c.catalog.SelectKeyWithIndex(target.ProviderID)
 	if key != "" {
-		if target.ProviderCfg.Dialect == "anthropic" {
+		if primaryDialect == "anthropic" {
 			req.Header.Set("x-api-key", key)
 			req.Header.Set("anthropic-version", "2023-06-01")
 		} else {
@@ -177,7 +178,7 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 	}
 	c.catalog.RecordSuccess(target.ProviderID, target.UpstreamModel, keyIdx)
 
-	rawText, err := extractClassifierText(target.ProviderCfg.Dialect, body)
+	rawText, err := extractClassifierText(primaryDialect, body)
 	if err != nil {
 		// Server answered 200 OK; garbled/unparseable text must NOT trip model or provider breakers.
 		return "", &ClassifierError{Outcome: OutcomeNeutral, Err: err}

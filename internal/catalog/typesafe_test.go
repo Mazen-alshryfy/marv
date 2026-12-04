@@ -47,7 +47,7 @@ server:
   allow_anonymous: true
 providers:
   ts:
-    type: typesafe-compatible
+    dialects: [typesafe]
     base_url: `+srv.URL+`
     keys: ["k"]
 `), config.LoadOptions{})

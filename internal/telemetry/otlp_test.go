@@ -204,7 +204,6 @@ telemetry:
     enabled: true
 providers:
   p1:
-    type: openai
     base_url: http://127.0.0.1:8000
 `
 	if _, err := config.Load([]byte(badYAML), config.LoadOptions{}); err == nil {
@@ -223,7 +222,6 @@ telemetry:
       X-Scope-OrgID: lab
 providers:
   p1:
-    type: openai
     base_url: http://127.0.0.1:8000
 `
 	cfg, err := config.Load([]byte(goodYAML), config.LoadOptions{})
@@ -607,7 +605,6 @@ telemetry:
     endpoint: https://user:SECRET_PASS@tempo.example
 providers:
   p1:
-    type: openai
     base_url: http://127.0.0.1:8000
 `), config.LoadOptions{})
 	if err == nil || !strings.Contains(err.Error(), "userinfo") {

@@ -60,7 +60,7 @@ var (
 	)
 	providerQueueDesc = prometheus.NewDesc(
 		"marv_provider_queue_requests",
-		"Requests the provider reported on its last /metrics poll, by state: waiting (vllm:num_requests_waiting) or running (vllm:num_requests_running), including work marv did not send. Only providers whose queue depth marv polls (local vLLM) have this series.",
+		"Requests the provider reported on its last /metrics poll, by state: waiting (vllm:num_requests_waiting) or running (vllm:num_requests_running), including work marv did not send. Only providers whose queue depth marv polls (engine: vllm) have this series.",
 		[]string{"provider", "state"}, nil,
 	)
 	providerQueuePollDesc = prometheus.NewDesc(

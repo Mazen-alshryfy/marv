@@ -21,7 +21,6 @@ server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
     base_url: `+oai.URL+`
     passthrough: ["gpt-5.4-mini"]
 `)

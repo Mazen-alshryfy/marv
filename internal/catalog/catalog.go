@@ -836,9 +836,9 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		return
 	}
 
-	// Optional zero-cost local metadata probes for llama.cpp / strata.
+	// Optional zero-cost metadata and slot probes for llama.cpp (and compatible forks).
 	var slots SlotStats
-	if pr.cfg.Local && (pr.cfg.Type == "llamacpp" || pr.cfg.Type == "strata") {
+	if pr.cfg.Engine == config.EngineLlamaCpp {
 		if propsCaps, totalSlots := c.probeLlamaProps(ctx, pr); propsCaps != nil {
 			for _, dm := range discovered {
 				dm.capabilities = dm.capabilities.Merge(propsCaps)
@@ -869,12 +869,12 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	pr.mu.Unlock()
 }
 
-// refreshQueue polls live queue depth for local vLLM providers. It runs after the
+// refreshQueue polls live queue depth for vLLM providers. It runs after the
 // provider's discovery result has been published (see StartPolling and RefreshAll), so a
 // slow or hanging /metrics never delays a /v1/models status change. It is skipped while
 // the provider is unhealthy or backing off from a rate-limited probe.
 func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
-	if !pr.cfg.Local || pr.cfg.Type != "vllm" || pr.cfg.BaseURL == "" {
+	if pr.cfg.Engine != config.EngineVLLM || pr.cfg.BaseURL == "" {
 		return
 	}
 	pr.mu.RLock()
@@ -919,8 +919,9 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 	usedKeyIdx := -1
 
 	for page := 0; page < maxModelPages; page++ {
+		primaryDialect := pr.cfg.PrimaryDialect()
 		modelsURL := pr.cfg.BaseURL + "/v1/models"
-		if pr.cfg.Dialect == "anthropic" {
+		if primaryDialect == "anthropic" {
 			q := url.Values{}
 			q.Set("limit", "1000")
 			if afterID != "" {
@@ -935,7 +936,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		}
 		if key, idx := c.SelectKeyWithIndex(pr.id); key != "" {
 			usedKeyIdx = idx
-			if pr.cfg.Dialect == "anthropic" {
+			if primaryDialect == "anthropic" {
 				req.Header.Set("x-api-key", key)
 				req.Header.Set("anthropic-version", "2023-06-01")
 			} else {
@@ -969,7 +970,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		}
 
 		parse := parseModelsResponse
-		if pr.cfg.Dialect == config.DialectTypeSafe {
+		if primaryDialect == config.DialectTypeSafe {
 			parse = parseTypeSafeModelsResponse
 		}
 		pageModels, hasMore, lastID, err := parse(body)
@@ -980,7 +981,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 			all[k] = v
 		}
 
-		if pr.cfg.Dialect != "anthropic" || !hasMore || lastID == "" || lastID == afterID {
+		if primaryDialect != "anthropic" || !hasMore || lastID == "" || lastID == afterID {
 			break
 		}
 		afterID = lastID

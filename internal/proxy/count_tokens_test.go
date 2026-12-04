@@ -195,13 +195,12 @@ server:
   allow_anonymous: true
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
   dual:
-    type: vllm
+    engine: vllm
     dialects: [openai, anthropic]
     base_url: `+up.URL+`
     keys: ["k"]
@@ -290,13 +289,11 @@ circuit_breakers:
     cooldown: 30s
 providers:
   single:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
   dual:
-    type: openai
     dialects: [openai, anthropic]
     base_url: `+up.URL+`
     keys: ["k"]
@@ -386,14 +383,13 @@ server:
   admin_key: a
 providers:
   cloud:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     base_url: `+cloud.URL+`
     keys: ["k"]
     passthrough: ["m"]
   loc:
-    type: llamacpp
+    engine: llamacpp
     local: true
     dialects: [openai, anthropic]
     base_url: `+local.URL+`
@@ -461,8 +457,7 @@ server:
   admin_key: a
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m", "other"]
@@ -509,8 +504,7 @@ sessions:
   enabled: true
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["small", "big", "fallback", "clf"]
@@ -617,20 +611,17 @@ server:
   allow_anonymous: true
 providers:
   p1:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     base_url: `+up.URL+`
     keys: ["k-secret-one"]
     passthrough: ["m"]
   p2:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     base_url: `+up.URL+`
     keys: ["k-secret-two"]
     passthrough: ["m"]
   p3:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     base_url: `+up.URL+`
     keys: ["k-secret-three"]
     passthrough: ["m"]

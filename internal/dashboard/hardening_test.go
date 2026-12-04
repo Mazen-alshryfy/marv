@@ -364,7 +364,7 @@ func TestDashboardUIEscapesUpstreamStrings(t *testing.T) {
 		"id", "name", "status_reason", "avatar", "html_url", "login",
 		"target", "local_fallback", "signals", "examples", "when", "scope",
 		"reason", "virtual_model", "class_name", "match", "as",
-		"provider_type", "type", "dialect", "dialects", "catch_all",
+		"engine", "type", "dialect", "dialects", "catch_all",
 		"response_model_mode", "escalation_policy", "ttl", "allowed_models",
 		"passthrough",
 	}
@@ -501,7 +501,7 @@ func TestDashboardStateNeverSurfacesSecrets(t *testing.T) {
 	prov.Keys = []string{upstreamKey}
 	prov.BaseURL = fmt.Sprintf("http://user:%s@hidden.example.invalid:9/v1", urlPassword)
 	fx.cfg.Providers["urlcreds"] = &config.ProviderConfig{
-		Type: "openai-compatible", Dialect: "openai", Local: false,
+		Dialects: []string{"openai"}, Local: false,
 		BaseURL: "https://other:pw2@creds.example.invalid?debug=1",
 		Keys:    []string{"sk-other-secret"},
 	}
@@ -888,7 +888,7 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 			},
 			Providers: map[string]*config.ProviderConfig{
 				"remote": {
-					Type: "openai-compatible", Dialect: "openai", Dialects: []string{"openai"},
+					Dialects: []string{"openai"},
 					Local: false, BaseURL: srv.URL, Keys: []string{"k"},
 					Aliases: []config.AliasRule{{Match: "expected-model*", As: "expected"}},
 				},

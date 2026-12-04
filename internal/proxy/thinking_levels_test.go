@@ -49,8 +49,7 @@ server:
   response_model_mode: requested
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
@@ -160,8 +159,7 @@ server:
   response_model_mode: requested
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    dialects: [anthropic]
     local: false
     base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
@@ -172,8 +170,7 @@ providers:
           reasoning: true
           thinking_levels: [medium, xhigh]
   oai2:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + oaiUpstream.URL + `
     keys: ["oai-secret"]

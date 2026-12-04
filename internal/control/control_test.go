@@ -151,8 +151,7 @@ control_plane:
   rest_enabled: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + upSrv.URL + `
     keys: ["k"]
@@ -300,8 +299,8 @@ control_plane:
   mcp_enabled: false
 providers:
   p:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
 `
@@ -332,8 +331,8 @@ control_plane:
   rest_enabled: true
 providers:
   p:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: http://127.0.0.1:1
 `
@@ -451,8 +450,7 @@ control_plane:
   rest_enabled: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + upSrv.URL + `
     keys: ["k"]

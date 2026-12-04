@@ -99,7 +99,7 @@ func (s *Server) noteDeclaredDialectUnsupported(providerID string, p *config.Pro
 		s.noteResponsesUnsupported(providerID, upstreamURL, status)
 		return
 	}
-	if p == nil || p.Dialect == dialect {
+	if p == nil || p.PrimaryDialect() == dialect {
 		return
 	}
 	s.telemetry.RecordDeclaredDialectUnsupported(providerID, dialect, status)
@@ -439,7 +439,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		upstreamDialect := clientDialect
 		upstreamPath := endpointPath
 		if !cand.ProviderCfg.Speaks(clientDialect) {
-			upstreamDialect = cand.ProviderCfg.Dialect
+			upstreamDialect = cand.ProviderCfg.PrimaryDialect()
 			if !dialect.CanTranslate(clientDialect, upstreamDialect) {
 				lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) unsupported for %s", clientDialect, upstreamDialect, cand.CanonicalID)
 				lastNoTranslationErr = lastErr

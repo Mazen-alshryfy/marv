@@ -47,8 +47,8 @@ func newModelsTestServer(t *testing.T) *httptest.Server {
 version: 1
 providers:
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
+    dialects: [openai]
     local: true
     base_url: ` + localSrv.URL + `
     discover: true
@@ -59,8 +59,7 @@ providers:
           context_window: 32768
           max_output_tokens: 4096
   openrouter:
-    type: openrouter
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + cloudSrv.URL + `
     keys: ["or-secret"]
@@ -532,8 +531,8 @@ func TestListAndGetVirtualModelCapabilities(t *testing.T) {
 version: 1
 providers:
   local:
-    type: vllm
-    dialect: openai
+    engine: vllm
+    dialects: [openai]
     local: true
     base_url: ` + vllmSrv.URL + `
     discover: true
@@ -711,8 +710,7 @@ func TestListModelsAnnotatesServingTierVariants(t *testing.T) {
 version: 1
 providers:
   aggregator:
-    type: openai-compatible
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + cloudSrv.URL + `
     keys: ["agg-secret"]
@@ -877,8 +875,7 @@ func TestListAndGetLocalOnlyVariants(t *testing.T) {
 version: 1
 providers:
   loc:
-    type: openai-compatible
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + localSrv.URL + `
     discover: true
@@ -900,14 +897,12 @@ providers:
         capabilities:
           context_window: 99999
   loc-hidden:
-    type: openai-compatible
-    dialect: openai
+    dialects: [openai]
     local: true
     base_url: ` + hiddenLocalSrv.URL + `
     discover: false
   cloud:
-    type: openai-compatible
-    dialect: openai
+    dialects: [openai]
     local: false
     base_url: ` + cloudSrv.URL + `
     keys: ["cloud-secret"]

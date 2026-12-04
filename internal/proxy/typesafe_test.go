@@ -26,7 +26,7 @@ server:
   allow_anonymous: true
 providers:
   ts:
-    type: typesafe-compatible
+    dialects: [typesafe]
     base_url: `+ts.URL+`
     keys: ["k"]
     passthrough: ["jev-latest"]

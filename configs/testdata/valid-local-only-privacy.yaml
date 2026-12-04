@@ -8,17 +8,16 @@ telemetry:
 
 providers:
   cloud-openai:
-    type: openai
-    dialect: openai
+    dialects: [openai]
     local: false
+    base_url: https://api.openai.com
     keys:
       - ${env.OPENAI_API_KEY}
     passthrough:
       - "gpt-5*"
 
   local-box:
-    type: llamacpp
-    dialect: openai
+    engine: llamacpp
     dialects: [openai, anthropic]
     local: true
     base_url: http://local-box.lan:8095
