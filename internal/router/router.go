@@ -110,6 +110,7 @@ type RouteHop struct {
 	ClassifierChoice  string        `json:"classifier_choice,omitempty"`
 	ClassifierError   string        `json:"classifier_error,omitempty"`
 	ClassifierLatency time.Duration `json:"classifier_latency,omitempty"`
+	ClassifierStart   time.Time     `json:"-"` // when this hop's classifier loop began (trace span start)
 	UsedCatchAll      bool          `json:"used_catch_all,omitempty"`
 	ResponseModelMode string        `json:"response_model_mode,omitempty"`
 }
@@ -837,6 +838,7 @@ func (r *Router) resolveComplex(
 	}
 	totalLatency := time.Since(clfStart)
 	cancel()
+	hop.ClassifierStart = clfStart
 	hop.ClassifierLatency = totalLatency
 	dec.ClassifierLatency = totalLatency
 

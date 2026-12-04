@@ -125,6 +125,11 @@ func New(cfg *config.Config, logger *slog.Logger) (*Catalog, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// The table is compiled in, so a load error is a build defect: fail startup
+	// rather than silently treating every model as unknown.
+	if _, err := loadEmbeddedCapabilities(); err != nil {
+		return nil, err
+	}
 
 	httpClient := &http.Client{
 		Timeout: cfg.Server.Timeouts.HealthCheck.Duration,
@@ -1087,7 +1092,7 @@ func (c *Catalog) rebuildEntries() {
 			}
 			_, referenced := refModels[uid]
 			if exposed || referenced {
-				caps := resolveCaps(pr.cfg, uid, dm.capabilities)
+				caps := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
 				canon := id + "/" + uid
 				next[canon] = &ModelEntry{
 					ID:           canon,
@@ -1138,12 +1143,12 @@ func (c *Catalog) rebuildEntries() {
 					Exposed:      exposed,
 					Status:       status,
 					StatusReason: reason,
-					Capabilities: resolveCaps(pr.cfg, a.as, nil),
+					Capabilities: resolveCaps(pr.cfg, a.as, "", nil),
 					LastChecked:  pChecked,
 				}
 			case 1:
 				dm := hits[0]
-				caps := resolveCaps(pr.cfg, a.as, dm.capabilities)
+				caps := resolveCaps(pr.cfg, a.as, dm.upstreamID, dm.capabilities)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1168,7 +1173,7 @@ func (c *Catalog) rebuildEntries() {
 					Exposed:      exposed,
 					Status:       StatusAmbiguous,
 					StatusReason: fmt.Sprintf("alias %q collided across multiple models: %s", a.raw, strings.Join(names, ", ")),
-					Capabilities: resolveCaps(pr.cfg, a.as, hits[0].capabilities),
+					Capabilities: resolveCaps(pr.cfg, a.as, hits[0].upstreamID, hits[0].capabilities),
 					LastChecked:  pChecked,
 				}
 			}
@@ -1198,7 +1203,7 @@ func (c *Catalog) rebuildEntries() {
 				Exposed:      exposed,
 				Status:       status,
 				StatusReason: reason,
-				Capabilities: resolveCaps(pr.cfg, modelName, nil),
+				Capabilities: resolveCaps(pr.cfg, modelName, modelName, nil),
 				LastChecked:  pChecked,
 			}
 		}
@@ -1237,14 +1242,40 @@ func (c *Catalog) rebuildEntries() {
 	c.mu.Unlock()
 }
 
-func resolveCaps(pCfg *config.ProviderConfig, modelName string, discovered *config.Capabilities) *config.Capabilities {
-	merged := pCfg.DefaultCapabilities.Merge(discovered)
+// resolveCaps merges a model's capabilities (lowest -> highest): the embedded
+// table, provider default_capabilities, runtime discovery, per-model overrides.
+//
+// The embedded table is looked up by upstreamID only. modelName is the name the
+// model is exposed as, which for an alias is an arbitrary operator-chosen label
+// (often a familiar model name pointed at a different local model), so it says
+// nothing about what the model is; pass "" when the upstream is not known.
+//
+// The table's token limits are dropped as a set for local providers (the served
+// window is a deployment choice, not a property of the weights) and whenever a
+// higher layer sets any token limit, so limits from different sources never mix:
+// an operator's context_window must not be undercut by the table's max_input_tokens
+// or max_output_tokens.
+func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, discovered *config.Capabilities) *config.Capabilities {
+	var override *config.Capabilities
 	if pCfg.Models != nil {
-		if mCfg, ok := pCfg.Models[modelName]; ok && mCfg != nil && mCfg.Capabilities != nil {
-			merged = merged.Merge(mCfg.Capabilities)
+		if mCfg, ok := pCfg.Models[modelName]; ok && mCfg != nil {
+			override = mCfg.Capabilities
 		}
 	}
-	return merged
+
+	var embedded *config.Capabilities
+	if upstreamID != "" && pCfg.UseEmbeddedCapabilities() {
+		embedded = LookupEmbeddedCapabilities(upstreamID)
+	}
+	if embedded != nil && (pCfg.Local || hasTokenLimit(pCfg.DefaultCapabilities) || hasTokenLimit(discovered) || hasTokenLimit(override)) {
+		embedded.ContextWindow, embedded.MaxInputTokens, embedded.MaxOutputTokens = nil, nil, nil
+	}
+
+	return embedded.Merge(pCfg.DefaultCapabilities).Merge(discovered).Merge(override)
+}
+
+func hasTokenLimit(c *config.Capabilities) bool {
+	return c != nil && (c.ContextWindow != nil || c.MaxInputTokens != nil || c.MaxOutputTokens != nil)
 }
 
 func isGlobPattern(s string) bool {

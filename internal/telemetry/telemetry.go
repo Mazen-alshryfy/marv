@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -26,6 +27,10 @@ type PrunedClass struct {
 type DecisionRecord struct {
 	Timestamp         time.Time     `json:"timestamp"`
 	RequestID         string        `json:"request_id"`
+	TraceID           string        `json:"trace_id,omitempty"`
+	SpanID            string        `json:"span_id,omitempty"` // root span ID when OTLP export is on
+	ParentSpanID      string        `json:"-"`
+	TraceNotSampled   bool          `json:"-"` // caller's traceparent cleared the sampled flag
 	VirtualKeyID      string        `json:"virtual_key_id"`
 	RequestedModel    string        `json:"requested_model"`
 	RouteModel        string        `json:"route_model,omitempty"` // config-bounded identity used for metrics
@@ -51,7 +56,30 @@ type DecisionRecord struct {
 	RequestBodyDebug  string        `json:"request_body_debug,omitempty"`
 	ResponseBodyDebug string        `json:"response_body_debug,omitempty"`
 
+	// ClassifierHops has one entry per classifier run (nested virtual models each
+	// classify), with real start times for the OTLP classifier spans.
+	ClassifierHops []ClassifierHop `json:"-"`
+
 	approxBytes int64
+}
+
+// ClassifierHop is one classifier run within a request. Error is the raw log-only text
+// and is exported only as a ClassifierErrorType code.
+type ClassifierHop struct {
+	VirtualModel string
+	Model        string
+	Choice       string
+	Error        string
+	Start        time.Time
+	Latency      time.Duration
+}
+
+// TraceContext is the trace identity of one request.
+type TraceContext struct {
+	TraceID      string
+	ParentSpanID string
+	SpanID       string // marv's root span, when OTLP export is enabled
+	Sampled      bool
 }
 
 // RingBuffer stores recent DecisionRecords capped strictly by total byte budget.
@@ -105,6 +133,9 @@ func (rb *RingBuffer) SizeBytes() int64 {
 func estimateRecordBytes(r DecisionRecord) int64 {
 	n := 256 +
 		len(r.RequestID) +
+		len(r.TraceID) +
+		len(r.SpanID) +
+		len(r.ParentSpanID) +
 		len(r.VirtualKeyID) +
 		len(r.RequestedModel) +
 		len(r.RouteModel) +
@@ -123,6 +154,9 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 	for _, pc := range r.PrunedClasses {
 		n += len(pc.VirtualModel) + len(pc.Class) + len(pc.Reason) + 48
 	}
+	for _, h := range r.ClassifierHops {
+		n += len(h.VirtualModel) + len(h.Model) + len(h.Choice) + len(h.Error) + 64
+	}
 	return int64(n)
 }
 
@@ -140,6 +174,7 @@ type Collector struct {
 	pruneTotal *prometheus.CounterVec
 	dialectNS  *prometheus.CounterVec
 	countTok   *prometheus.CounterVec
+	otlp       *otlpExporter
 }
 
 func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
@@ -201,7 +236,12 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		Help: "POST /v1/messages/count_tokens requests by where the answer came from (upstream or marv's estimate) and why.",
 	}, []string{"source", "reason"})
 
-	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok)
+	otlpSpans := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "marv_otlp_spans_total",
+		Help: "Trace spans handled by the OTLP exporter, by outcome: exported, rejected (collector partial success), failed (export failed after retries or was abandoned at shutdown) or dropped (queue full, or recorded after shutdown began).",
+	}, []string{"outcome"})
+
+	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok, otlpSpans)
 
 	return &Collector{
 		cfg:        cfg,
@@ -216,7 +256,35 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		pruneTotal: pruneTotal,
 		dialectNS:  dialectNS,
 		countTok:   countTok,
+		otlp:       newOTLPExporter(cfg.OTLP, logger, otlpSpans),
 	}
+}
+
+// StartTrace extracts an incoming W3C traceparent header when present, or generates a new
+// trace ID when OTLP export is enabled so slog logs and Tempo traces share a trace_id.
+// marv ingests the caller's context but does not inject traceparent into upstream or
+// classifier requests. A caller that cleared the sampled flag gets its trace_id logged
+// but no spans exported (parent-based sampling); otherwise marv exports every request.
+func (c *Collector) StartTrace(traceparent string) TraceContext {
+	otlpOn := c != nil && c.otlp != nil
+	tc := TraceContext{Sampled: true}
+	if tid, pid, sampled, ok := ParseTraceparent(traceparent); ok {
+		tc.TraceID, tc.ParentSpanID, tc.Sampled = tid, pid, sampled
+	} else if otlpOn {
+		tc.TraceID = NewTraceID()
+	}
+	if otlpOn && tc.Sampled {
+		tc.SpanID = NewSpanID()
+	}
+	return tc
+}
+
+// Shutdown flushes any queued OTLP spans before process exit.
+func (c *Collector) Shutdown(ctx context.Context) error {
+	if c == nil || c.otlp == nil {
+		return nil
+	}
+	return c.otlp.Shutdown(ctx)
 }
 
 // RecordCountTokens counts one token-count request. source is "upstream", "estimated"
@@ -279,6 +347,9 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 
 func (c *Collector) RecordDecision(rec DecisionRecord) {
 	c.ring.Push(rec)
+	if c.otlp != nil {
+		c.otlp.EnqueueDecision(rec)
+	}
 
 	localStr := "false"
 	if rec.LocalOnly {
@@ -318,7 +389,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		c.pruneTotal.WithLabelValues(vm, reason).Inc()
 	}
 
-	c.logger.Info("routing_decision",
+	logAttrs := []any{
 		"request_id", rec.RequestID,
 		"virtual_key", rec.VirtualKeyID,
 		"requested_model", rec.RequestedModel,
@@ -339,7 +410,14 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"ttft_ms", rec.TTFTMs,
 		"duration_ms", rec.DurationMs,
 		"error", rec.Error,
-	)
+	}
+	if rec.TraceID != "" {
+		logAttrs = append(logAttrs, "trace_id", rec.TraceID)
+	}
+	if rec.SpanID != "" {
+		logAttrs = append(logAttrs, "span_id", rec.SpanID)
+	}
+	c.logger.Info("routing_decision", logAttrs...)
 }
 
 func (c *Collector) RecordFallback(fromModel, toModel, reason string) {
