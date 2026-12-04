@@ -391,15 +391,16 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	}
 
 	// 2b. Fail-closed modifier check (§2.7): if baseModel has a trailing `:suffix`
-	// and is NOT an explicitly known virtual or catalog model (so `ollama/llama3:8b`
-	// and `prov/model:local` still work when actually known), reject with 400 rather
-	// than letting a typo'd `:local-onyl` / `:lcoal-only` / `:local-only:` fall
-	// through to CEL rules or `routing.catch_all`.
+	// and is NOT an explicitly known virtual or catalog model (so `ollama/llama3:8b`,
+	// `prov/model:local` and exposed serving-tier variants like `openrouter/foo:free`
+	// still work when actually known), reject with 400 rather than letting a typo'd
+	// `:local-onyl` / `:lcoal-only` / `:local-only:` fall through to CEL rules or
+	// `routing.catch_all`.
 	_, isKnownVM := s.VirtualModels[baseModel]
 	isKnownExposed := r.catalog.IsKnownExposedModel(baseModel)
 	if !isKnownVM && !isKnownExposed {
 		if suffix, hasColon := config.HasTrailingColonSuffix(baseModel); hasColon {
-			return dec, fmt.Errorf("%w: unrecognized modifier suffix %q in %q (supported modifier: ':local-only')", config.ErrUnknownModifier, suffix, req.RequestedModel)
+			return dec, fmt.Errorf("%w: unrecognized modifier suffix %q in %q (':suffix' IDs must be an exposed model in /v1/models; supported modifier: ':local-only')", config.ErrUnknownModifier, suffix, req.RequestedModel)
 		}
 	}
 

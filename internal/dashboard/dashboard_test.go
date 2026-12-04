@@ -205,7 +205,7 @@ func loadFixture(t *testing.T) *config.Config {
 		t.Fatalf("load fixture config: %v", err)
 	}
 	// Point every provider at a live fake so health checks are deterministic.
-	cfg.Providers["llamacpp[yoshi]"].BaseURL = fakeProvider(t, `{"data":[{"id":"qwen3.8-vl-unsloth-ud"},{"id":"qwen3.8-flash-7b-instruct"},{"id":"extra-hidden-model"}]}`).URL
+	cfg.Providers["llamacpp[yoshi]"].BaseURL = fakeProvider(t, `{"data":[{"id":"qwen3.8-vl-unsloth-ud"},{"id":"qwen3.8-flash-7b-instruct"},{"id":"extra-hidden-model"},{"id":"bonsai-local"},{"id":"bonsai-local:fp8"}]}`).URL
 	cfg.Providers["vllm[iapetus]"].BaseURL = fakeProvider(t, `{"data":[{"id":"qwen3.8-7b","max_model_len":32768}]}`).URL
 	cfg.Providers["anthropic"].BaseURL = fakeProvider(t, `{"data":[{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5-5"}]}`).URL
 	cfg.Providers["openai"].BaseURL = fakeProvider(t, `{"data":[{"id":"gpt-5-mini"},{"id":"gpt-5-nano"},{"id":"gpt-5"}]}`).URL
@@ -217,9 +217,13 @@ func loadFixture(t *testing.T) *config.Config {
 		Dialect:  "openai",
 		Dialects: []string{"openai"},
 		Local:    false,
-		BaseURL:  fakeProvider(t, `{"data":[{"id":"phantom-a"},{"id":"phantom-b"},{"id":"aliased-shadow"}]}`).URL,
-		Keys:     []string{"k"},
-		Aliases:  []config.AliasRule{{Match: "aliased-shadow*", As: "shadow"}},
+		// "*tier-model" matches the base but NOT its ":free" variant, so the
+		// variant's dashboard Passthrough badge can only come from exposure
+		// inheritance.
+		Passthrough: []string{"*tier-model"},
+		BaseURL:     fakeProvider(t, `{"data":[{"id":"phantom-a"},{"id":"phantom-b"},{"id":"aliased-shadow"},{"id":"tier/tier-model"},{"id":"tier/tier-model:free"}]}`).URL,
+		Keys:        []string{"k"},
+		Aliases:     []config.AliasRule{{Match: "aliased-shadow*", As: "shadow"}},
 	}
 
 	// A referenced-only model on a provider that does not expose it downstream:
@@ -383,7 +387,7 @@ func TestDashboardStateSnapshot(t *testing.T) {
 		t.Fatalf("expected all providers healthy, got %+v", s.Overview)
 	}
 	llama := findProvider(t, s, "llamacpp[yoshi]")
-	if llama.DiscoveredCount != 3 || len(llama.Aliases) != 2 {
+	if llama.DiscoveredCount != 5 || len(llama.Aliases) != 2 {
 		t.Fatalf("llamacpp provider view wrong: %+v", llama)
 	}
 	if llama.Slots == nil || llama.Slots.Total != 2 || llama.Slots.Busy != 1 {
@@ -441,6 +445,18 @@ func TestDashboardStateSnapshot(t *testing.T) {
 	nano := findModel(t, s, "openai/gpt-5-nano")
 	if !nano.Visible || !nano.Passthrough || !nano.Referenced {
 		t.Fatalf("gpt-5-nano should be visible+passthrough+referenced, got %+v", nano)
+	}
+
+	// A remote variant exposed by inheriting its glob-named base's exposure wears
+	// the PASSTHROUGH badge (the wildcard glob is why it is listed); a LOCALLY
+	// discovered variant does NOT (local+discover lists everything, badge would lie).
+	tierVariant := findModel(t, s, "hiddenprov/tier/tier-model:free")
+	if !tierVariant.Visible || !tierVariant.Exposed || !tierVariant.Passthrough {
+		t.Fatalf("inherited remote variant should be visible+exposed+passthrough, got %+v", tierVariant)
+	}
+	bonsaiVariant := findModel(t, s, "llamacpp[yoshi]/bonsai-local:fp8")
+	if !bonsaiVariant.Visible || !bonsaiVariant.Exposed || bonsaiVariant.Passthrough {
+		t.Fatalf("locally discovered variant must not wear the PASSTHROUGH badge, got %+v", bonsaiVariant)
 	}
 
 	// Virtual models: LOCAL-CAPABLE semantics (a :local-only request keeps a
