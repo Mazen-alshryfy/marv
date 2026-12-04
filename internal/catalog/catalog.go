@@ -1,12 +1,15 @@
 package catalog
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -69,6 +72,13 @@ func (s SlotStats) Utilization() float64 {
 	return float64(s.Busy) / float64(s.Total)
 }
 
+// QueueStats captures live request queue depth for local servers (e.g. vLLM /metrics).
+type QueueStats struct {
+	Waiting   int
+	Running   int
+	UpdatedAt time.Time
+}
+
 type modelRuntimeHealth struct {
 	status       HealthStatus
 	reason       string
@@ -91,6 +101,8 @@ type providerRuntime struct {
 	discovered        map[string]*discoveredModel // raw upstream ID -> info
 	modelHealth       map[string]*modelRuntimeHealth
 	slots             SlotStats
+	queue             QueueStats
+	hasQueue          bool
 	keyIndex          uint64
 	keyBackoffUntil   []time.Time
 	keyQuarantined    []bool
@@ -203,6 +215,16 @@ func (c *Catalog) RefreshAll(ctx context.Context) {
 	c.mu.Lock()
 	c.ready = true
 	c.mu.Unlock()
+
+	// Queue-depth probes run only after discovery results are published.
+	for _, pr := range c.providers {
+		wg.Add(1)
+		go func(p *providerRuntime) {
+			defer wg.Done()
+			c.refreshQueue(ctx, p)
+		}(pr)
+	}
+	wg.Wait()
 }
 
 // StartPolling launches per-provider background periodic discovery & health checks
@@ -226,6 +248,7 @@ func (c *Catalog) StartPolling(ctx context.Context, defaultInterval time.Duratio
 				case <-ticker.C:
 					c.refreshProvider(ctx, p)
 					c.rebuildEntries()
+					c.refreshQueue(ctx, p)
 				}
 			}
 		}(pr, interval)
@@ -529,6 +552,34 @@ func (c *Catalog) SetProviderSlotsForTest(providerID string, stats SlotStats) {
 	pr.mu.Unlock()
 }
 
+// ProbeTimeout is the per-request timeout applied to discovery and metadata probes.
+func (c *Catalog) ProbeTimeout() time.Duration {
+	return c.client.Timeout
+}
+
+// ProviderQueue returns the latest polled queue depth for a local provider (e.g. vLLM /metrics), if known.
+func (c *Catalog) ProviderQueue(providerID string) (QueueStats, bool) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return QueueStats{}, false
+	}
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+	return pr.queue, pr.hasQueue
+}
+
+// SetProviderQueueForTest lets tests seed deterministic queue-depth statistics for a provider.
+func (c *Catalog) SetProviderQueueForTest(providerID string, stats QueueStats) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return
+	}
+	pr.mu.Lock()
+	pr.queue = stats
+	pr.hasQueue = true
+	pr.mu.Unlock()
+}
+
 // SelectKey returns the next healthy upstream API key for a provider (empty string for keyless).
 func (c *Catalog) SelectKey(providerID string) string {
 	k, _ := c.SelectKeyWithIndex(providerID)
@@ -780,7 +831,6 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 			slots = liveSlots
 		}
 	}
-
 	pr.mu.Lock()
 	pr.status = StatusHealthy
 	pr.statusReason = ""
@@ -796,6 +846,48 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		pr.slots = slots
 	}
 	pr.mu.Unlock()
+}
+
+// refreshQueue polls live queue depth for local vLLM providers. It runs after the
+// provider's discovery result has been published (see StartPolling and RefreshAll), so a
+// slow or hanging /metrics never delays a /v1/models status change. It is skipped while
+// the provider is unhealthy or backing off from a rate-limited probe.
+func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
+	if !pr.cfg.Local || pr.cfg.Type != "vllm" || pr.cfg.BaseURL == "" {
+		return
+	}
+	pr.mu.RLock()
+	skip := pr.status != StatusHealthy || time.Now().Before(pr.probeBackoffUntil)
+	pr.mu.RUnlock()
+	if skip {
+		return
+	}
+	if q, ok := c.probeVLLMMetrics(ctx, pr); ok {
+		pr.mu.Lock()
+		pr.queue = q
+		pr.hasQueue = true
+		pr.mu.Unlock()
+	}
+}
+
+// peekKey returns the key inference would use next (skipping keys in backoff) without
+// advancing the round-robin cursor, so metadata probes do not skew key rotation.
+func (c *Catalog) peekKey(pr *providerRuntime) string {
+	n := len(pr.cfg.Keys)
+	if n == 0 {
+		return ""
+	}
+	now := time.Now()
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+	start := int(pr.keyIndex % uint64(n))
+	for off := 0; off < n; off++ {
+		idx := (start + off) % n
+		if !now.Before(pr.keyBackoffUntil[idx]) {
+			return pr.cfg.Keys[idx]
+		}
+	}
+	return pr.cfg.Keys[start]
 }
 
 // fetchAllModels queries GET /v1/models (following pagination for Anthropic's
@@ -953,6 +1045,124 @@ func (c *Catalog) probeLlamaSlots(ctx context.Context, pr *providerRuntime) (Slo
 		}
 	}
 	return SlotStats{Total: len(rawSlots), Busy: busy, UpdatedAt: time.Now()}, len(rawSlots) > 0
+}
+
+// probeVLLMMetrics polls vLLM's zero-cost Prometheus /metrics endpoint for live queue depth
+// (`vllm:num_requests_waiting` and `vllm:num_requests_running`). Failures are ignored cleanly
+// so vLLM deployments that do not expose /metrics keep working without degradation.
+func (c *Catalog) probeVLLMMetrics(ctx context.Context, pr *providerRuntime) (QueueStats, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/metrics", nil)
+	if err != nil {
+		return QueueStats{}, false
+	}
+	if key := c.peekKey(pr); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return QueueStats{}, false
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return QueueStats{}, false
+	}
+	waiting, running, ok := parseVLLMMetrics(body)
+	if !ok {
+		return QueueStats{}, false
+	}
+	return QueueStats{
+		Waiting:   waiting,
+		Running:   running,
+		UpdatedAt: time.Now(),
+	}, true
+}
+
+// parseVLLMMetrics extracts and sums `vllm:num_requests_waiting` and `vllm:num_requests_running`
+// gauges from Prometheus text exposition format.
+func parseVLLMMetrics(body []byte) (waiting int, running int, ok bool) {
+	var waitingSum, runningSum float64
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	// Allow long label sets on Prometheus lines.
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		name, val, parsed := parsePromSampleLine(line)
+		if !parsed || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+			continue
+		}
+		switch name {
+		case "vllm:num_requests_waiting", "vllm_num_requests_waiting":
+			waitingSum += val
+			ok = true
+		case "vllm:num_requests_running", "vllm_num_requests_running":
+			runningSum += val
+		}
+	}
+	if !ok {
+		return 0, 0, false
+	}
+	return int(math.Round(waitingSum)), int(math.Round(runningSum)), true
+}
+
+func parsePromSampleLine(line string) (name string, val float64, ok bool) {
+	// Format: metric_name[{label="val",...}] <value> [timestamp]
+	i := 0
+	for i < len(line) && line[i] != '{' && line[i] != ' ' && line[i] != '\t' {
+		i++
+	}
+	if i == 0 || i >= len(line) {
+		return "", 0, false
+	}
+	name = line[:i]
+	rest := line[i:]
+	if rest[0] == '{' {
+		// Scan to matching '}' respecting quoted label values and escapes.
+		inQuote := false
+		escaped := false
+		closeIdx := -1
+		for j := 1; j < len(rest); j++ {
+			ch := rest[j]
+			if inQuote {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					inQuote = false
+				}
+				continue
+			}
+			if ch == '"' {
+				inQuote = true
+			} else if ch == '}' {
+				closeIdx = j
+				break
+			}
+		}
+		if closeIdx < 0 {
+			return "", 0, false
+		}
+		rest = rest[closeIdx+1:]
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return "", 0, false
+	}
+	f, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return name, f, true
 }
 
 func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {

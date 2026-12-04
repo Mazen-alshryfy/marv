@@ -25,9 +25,13 @@ func (c *Config) Clone() *Config {
 		out.Dashboard.AllowedOrgs = append([]string(nil), c.Dashboard.AllowedOrgs...)
 	}
 
+	out.CircuitBreakers.Default.QueueDepthOpen = cloneIntPtr(c.CircuitBreakers.Default.QueueDepthOpen)
+	out.CircuitBreakers.Default.QueueDepthClose = cloneIntPtr(c.CircuitBreakers.Default.QueueDepthClose)
 	if c.CircuitBreakers.Pools != nil {
 		out.CircuitBreakers.Pools = make(map[string]CircuitBreakerPolicy, len(c.CircuitBreakers.Pools))
 		for k, v := range c.CircuitBreakers.Pools {
+			v.QueueDepthOpen = cloneIntPtr(v.QueueDepthOpen)
+			v.QueueDepthClose = cloneIntPtr(v.QueueDepthClose)
 			out.CircuitBreakers.Pools[k] = v
 		}
 	}
