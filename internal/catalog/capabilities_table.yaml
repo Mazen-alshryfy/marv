@@ -36,6 +36,156 @@
 models:
   # --- Anthropic Claude ---
   # IDs: https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions
+  # From the 4.6 generation on, IDs are dateless pinned snapshots: no dated forms
+  # are published, so these rules are exact IDs. Each model page gives 1M context,
+  # 128K max output (synchronous Messages API), "Text and images -> text" input,
+  # and adaptive thinking; all are listed as supporting structured outputs at
+  # https://platform.claude.com/docs/en/build-with-claude/structured-outputs.
+  # Mythos models are verification-gated but documented with API IDs and the same
+  # limits as the matching Fable release, so they are included.
+  - match: "claude-fable-5-2"
+    source: https://platform.claude.com/docs/en/models/fable-5-2/overview
+    examples: ["claude-fable-5-2", "anthropic/claude-fable-5.2"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-fable-5-1"
+    source: https://platform.claude.com/docs/en/models/fable-5-1/overview
+    examples: ["claude-fable-5-1"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-fable-5"
+    source: https://platform.claude.com/docs/en/models/fable-5/overview
+    examples: ["claude-fable-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-mythos-5-2"
+    source: https://platform.claude.com/docs/en/models/mythos-5-2/overview
+    examples: ["claude-mythos-5-2"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-mythos-5-1"
+    source: https://platform.claude.com/docs/en/models/mythos-5-1/overview
+    examples: ["claude-mythos-5-1"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-mythos-5"
+    source: https://platform.claude.com/docs/en/models/mythos-5/overview
+    examples: ["claude-mythos-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-5-5"
+    source: https://platform.claude.com/docs/en/models/opus-5-5/overview
+    examples: ["claude-opus-5-5", "anthropic/claude-opus-5.5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-sonnet-5-5"
+    source: https://platform.claude.com/docs/en/models/sonnet-5-5/overview
+    examples: ["claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-haiku-5-5"
+    source: https://platform.claude.com/docs/en/models/haiku-5-5/overview
+    examples: ["claude-haiku-5-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-5"
+    source: https://platform.claude.com/docs/en/models/opus-5/overview
+    examples: ["claude-opus-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-sonnet-5"
+    source: https://platform.claude.com/docs/en/models/sonnet-5/overview
+    examples: ["claude-sonnet-5", "anthropic/claude-sonnet-5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-4-8"
+    source: https://platform.claude.com/docs/en/models/opus-4-8/overview
+    examples: ["claude-opus-4-8", "anthropic/claude-opus-4.8"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
+  - match: "claude-opus-4-7"
+    source: https://platform.claude.com/docs/en/models/opus-4-7/overview
+    examples: ["claude-opus-4-7"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1000000
+      max_output_tokens: 128000
+
   - match: "claude-opus-4-6"
     source: https://platform.claude.com/docs/en/about-claude/models/overview
     examples: ["claude-opus-4-6", "anthropic/claude-opus-4.6"]
@@ -228,6 +378,10 @@ models:
   # --- Google Gemini ---
   # Image, TTS and Live variants (gemini-2.5-flash-image, *-preview-tts,
   # *-native-audio-*) have other limits and no tools, and are not matched.
+  # gemini-2.5-pro and gemini-2.5-flash are deprecated and Google now routes API
+  # requests for them to gemini-3.8-flash / gemini-3.5-flash-lite (see each source
+  # page), so the documented 2.5 limits may not describe the model answering.
+  # A table limit can only cause a rejection, so these two rows carry flags only.
   - match: "gemini-2.5-pro"
     source: https://aistudio.google.com/docs/models/gemini-2.5-pro
     examples: ["gemini-2.5-pro", "google/gemini-2.5-pro"]
@@ -236,8 +390,6 @@ models:
       tools: true
       structured_outputs: true
       reasoning: true
-      context_window: 1048576
-      max_output_tokens: 65536
 
   - match: "gemini-2.5-flash"
     source: https://aistudio.google.com/docs/models/gemini-2.5-flash
@@ -247,8 +399,6 @@ models:
       tools: true
       structured_outputs: true
       reasoning: true
-      context_window: 1048576
-      max_output_tokens: 65536
 
   - match: "{gemini-2.0-flash,gemini-2.0-flash-001}"
     source: https://aistudio.google.com/docs/models/gemini-2.0-flash

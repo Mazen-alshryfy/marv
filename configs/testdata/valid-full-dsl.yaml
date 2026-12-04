@@ -111,6 +111,7 @@ providers:
     local: true
     base_url: http://iapetus.lab.home.arpa:8000
     discover: true
+    embedded_capabilities: false # fine-tunes served under their base model's name: don't apply the built-in table
     # Keyless provider + manual fallback defaults if /props unavailable
     default_capabilities:
       vision: false

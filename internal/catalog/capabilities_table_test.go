@@ -171,8 +171,13 @@ func TestEmbeddedCapabilitiesRuleExamplesSelectTheirRule(t *testing.T) {
 // limits or `false` values.
 func TestEmbeddedCapabilitiesNearMissesFailOpen(t *testing.T) {
 	for _, id := range []string{
-		"claude-opus-4-7", "claude-opus-4-8", "anthropic/claude-opus-4.8:batch", "claude-opus-5",
-		"claude-sonnet-4-7", "claude-sonnet-5", "anthropic/claude-3.7-sonnet:thinking",
+		// Not-yet-released neighbours of the current Claude lineup (dashed and dotted).
+		"claude-opus-4-9", "claude-opus-5-6", "anthropic/claude-opus-5.6", "claude-opus-6", "claude-opus-5-5-1",
+		"claude-sonnet-4-7", "claude-sonnet-5-6", "claude-sonnet-6", "anthropic/claude-sonnet-6",
+		"claude-haiku-5", "claude-haiku-5-6", "claude-haiku-6",
+		"claude-fable-5-3", "claude-fable-6", "anthropic/claude-fable-5.3",
+		"claude-mythos-5-3", "claude-mythos-6", "claude-mythos-preview",
+		"anthropic/claude-opus-4.8:batch", "anthropic/claude-opus-5.5:batch", "anthropic/claude-3.7-sonnet:thinking",
 		"gpt-4o-audio-preview", "gpt-4o-transcribe", "gpt-4o-mini-tts", "gpt-4o-mini-realtime-preview",
 		"gpt-4o-2024-05-13", "gpt-4.1-turbo", "o3-pro", "o1-mini", "o1-preview",
 		"gemini-2.5-flash-image", "gemini-2.5-flash-preview-tts", "gemini-2.5-flash-lite", "gemini-2.0-flash-lite",
@@ -337,7 +342,12 @@ func TestEmbeddedTableDoesNotRejectNewerModels(t *testing.T) {
 		id  string
 		req RequestCapabilities
 	}{
-		{"claude-opus-4-8", RequestCapabilities{RequestedMaxOutput: 64000, EstimatedInputTokens: 500000}},
+		{"claude-opus-5-6", RequestCapabilities{RequestedMaxOutput: 200000, EstimatedInputTokens: 900000}},
+		{"claude-sonnet-6", RequestCapabilities{RequestedMaxOutput: 200000, EstimatedInputTokens: 900000}},
+		{"claude-opus-4-8", RequestCapabilities{RequestedMaxOutput: 128000, EstimatedInputTokens: 500000}},
+		{"anthropic/claude-opus-5.5", RequestCapabilities{HasImages: true, RequestedMaxOutput: 128000, EstimatedInputTokens: 800000}},
+		{"claude-fable-5-2", RequestCapabilities{HasImages: true, RequestedMaxOutput: 128000, EstimatedInputTokens: 800000}},
+		{"gemini-2.5-pro", RequestCapabilities{RequestedMaxOutput: 100000, EstimatedInputTokens: 2000000}},
 		{"anthropic/claude-opus-4.6", RequestCapabilities{RequestedMaxOutput: 128000, EstimatedInputTokens: 500000}},
 		{"claude-sonnet-4-6", RequestCapabilities{RequestedMaxOutput: 128000, EstimatedInputTokens: 500000}},
 		{"moonshotai/kimi-k2.5", RequestCapabilities{HasImages: true, EstimatedInputTokens: 200000}},
@@ -349,6 +359,33 @@ func TestEmbeddedTableDoesNotRejectNewerModels(t *testing.T) {
 		c := resolveCaps(&config.ProviderConfig{}, tc.id, tc.id, nil)
 		if err := CheckCapabilities(c, tc.req); err != nil {
 			t.Errorf("%s: request rejected by embedded table: %v (caps %+v)", tc.id, err, c)
+		}
+	}
+}
+
+// Current Claude models carry the limits on their model pages (1M / 128K).
+func TestEmbeddedCapabilitiesCurrentClaudeLimits(t *testing.T) {
+	for _, id := range []string{
+		"claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5",
+		"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+		"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2",
+		"claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2",
+		"anthropic/claude-sonnet-5.5",
+	} {
+		c := LookupEmbeddedCapabilities(id)
+		if c == nil || c.ContextWindow == nil || *c.ContextWindow != 1000000 || c.MaxOutputTokens == nil || *c.MaxOutputTokens != 128000 ||
+			c.Vision == nil || !*c.Vision || c.Tools == nil || !*c.Tools {
+			t.Errorf("%s: want vision+tools, 1M context / 128K output, got %+v", id, c)
+		}
+		if err := CheckCapabilities(c, RequestCapabilities{RequestedMaxOutput: 128001}); err == nil {
+			t.Errorf("%s: 128001 max_tokens should exceed the documented 128K", id)
+		}
+	}
+	// Gemini 2.5 Pro/Flash are rerouted by Google: flags only, no limits.
+	for _, id := range []string{"gemini-2.5-pro", "gemini-2.5-flash"} {
+		c := LookupEmbeddedCapabilities(id)
+		if c == nil || c.ContextWindow != nil || c.MaxOutputTokens != nil || c.Vision == nil || !*c.Vision {
+			t.Errorf("%s: want vision flag and no token limits, got %+v", id, c)
 		}
 	}
 }

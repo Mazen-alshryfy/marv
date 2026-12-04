@@ -21,7 +21,7 @@ providers:
     type: anthropic
     dialect: anthropic
     keys: [sk-test]
-    passthrough: [claude-opus-4-8, claude-sonnet-4-5, claude-sonnet-4-6]
+    passthrough: [claude-opus-5-6, claude-sonnet-4-5, claude-sonnet-4-6]
 virtual_keys:
   tester:
     name: Tester
@@ -46,9 +46,10 @@ virtual_keys:
 		return err
 	}
 
-	// Not in the table: passes as it did before the table existed.
-	if err := route("cloud/claude-opus-4-8", catalog.RequestCapabilities{RequestedMaxOutput: 64000, EstimatedInputTokens: 500000}); err != nil {
-		t.Fatalf("claude-opus-4-8 (not in table) rejected: %v", err)
+	// Not in the table (a hypothetical future release): passes as it would
+	// without the table, whatever its limits turn out to be.
+	if err := route("cloud/claude-opus-5-6", catalog.RequestCapabilities{RequestedMaxOutput: 200000, EstimatedInputTokens: 900000}); err != nil {
+		t.Fatalf("claude-opus-5-6 (not in table) rejected: %v", err)
 	}
 	// In the table at its documented 1M / 128k.
 	if err := route("cloud/claude-sonnet-4-6", catalog.RequestCapabilities{RequestedMaxOutput: 64000, EstimatedInputTokens: 500000}); err != nil {
