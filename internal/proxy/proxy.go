@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -947,97 +948,88 @@ func errorPayload(body []byte, contentType string) []byte {
 	return bytes.Join(data, []byte("\n"))
 }
 
+// overflowCodes are structured error codes/types that unambiguously mean the request did
+// not fit the model's context window (OpenAI, llama.cpp).
+var overflowCodes = map[string]bool{
+	"context_length_exceeded":   true,
+	"context_window_exceeded":   true,
+	"exceed_context_size_error": true,
+}
+
+// overflowMessage matches context-overflow error messages. It is anchored at the start of
+// the message (after an optional `SomeError:` class prefix) so validation errors that echo
+// user input ("... 'input': ... prompt is too long ...") cannot match, and it covers only
+// the request not fitting the window (prompt, or prompt plus completion budget). Pure
+// parameter-limit errors such as `max_tokens is too large: N.`, `max_tokens must be <= the
+// maximum number of tokens` or `too many tokens in stop sequence` are ordinary client errors
+// and are relayed, not retried on another (possibly paid) model.
+var overflowMessage = regexp.MustCompile(`(?i)^\s*(?:[\w.]*(?:error|exception)\s*:\s*)?(?:` +
+	`this (?:model|endpoint)'s maximum context length is \d+` + // OpenAI, vLLM, OpenRouter
+	`|prompt is too long:` + // Anthropic
+	`|the decoder prompt \(length \d+\) is longer than the maximum model length` + // vLLM
+	`|(?:the )?request (?:\(\d+ tokens\) )?exceeds the available context size` + // llama.cpp
+	`|input is too long for (?:the )?(?:requested )?model` +
+	`|context (?:window|length) exceeded` +
+	`)`)
+
 // isContextOverflowError reports whether an upstream HTTP 400 body indicates that the
-// prompt (plus requested max output tokens) exceeded the model's context window. It is
-// intentionally specific so ordinary client 400s (invalid JSON, bad parameters, schema
-// errors) are relayed verbatim without falling back.
+// request exceeded the model's context window. It is intentionally narrow so ordinary
+// client 400s (invalid JSON, bad parameters, schema errors) are relayed verbatim without
+// falling back:
+//   - a JSON body is judged only on its structured code/type fields and its message
+//     fields (error.message, message, or a string detail); a JSON body of any other shape
+//     is never scanned as raw text, since that text may echo the user's prompt;
+//   - a non-JSON body is judged on its leading text, as a message.
 func isContextOverflowError(body []byte) bool {
+	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
 		return false
 	}
-	const maxInspect = 4096
-	sample := body
-	if len(sample) > maxInspect {
-		sample = sample[:maxInspect]
+	if !json.Valid(body) {
+		const maxInspect = 4096
+		if len(body) > maxInspect {
+			body = body[:maxInspect]
+		}
+		return overflowMessage.Match(body)
 	}
 
 	var env struct {
-		Error *struct {
-			Code    any    `json:"code"`
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error   json.RawMessage `json:"error"`
+		Code    any             `json:"code"`
+		Type    string          `json:"type"`
+		Message string          `json:"message"`
+		Detail  json.RawMessage `json:"detail"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		return false
+	}
+	isCode := func(code any, typ string) bool {
+		c, _ := code.(string)
+		return overflowCodes[strings.ToLower(strings.TrimSpace(c))] || overflowCodes[strings.ToLower(strings.TrimSpace(typ))]
+	}
+	if isCode(env.Code, env.Type) || overflowMessage.MatchString(env.Message) {
+		return true
+	}
+	var inner struct {
 		Code    any    `json:"code"`
 		Type    string `json:"type"`
 		Message string `json:"message"`
-		Detail  string `json:"detail"`
 	}
-	var msgBuilder strings.Builder
-	if json.Unmarshal(body, &env) == nil {
-		checkCodeType := func(code any, typ string) bool {
-			if s, ok := code.(string); ok {
-				switch strings.ToLower(strings.TrimSpace(s)) {
-				case "context_length_exceeded", "context_window_exceeded", "exceed_context_size_error":
-					return true
-				}
-			}
-			switch strings.ToLower(strings.TrimSpace(typ)) {
-			case "context_length_exceeded", "context_window_exceeded", "exceed_context_size_error":
+	if len(env.Error) > 0 {
+		var errStr string
+		if json.Unmarshal(env.Error, &errStr) == nil {
+			if overflowMessage.MatchString(errStr) {
 				return true
 			}
-			return false
-		}
-		if env.Error != nil {
-			if checkCodeType(env.Error.Code, env.Error.Type) {
+		} else if json.Unmarshal(env.Error, &inner) == nil {
+			if isCode(inner.Code, inner.Type) || overflowMessage.MatchString(inner.Message) {
 				return true
 			}
-			msgBuilder.WriteString(env.Error.Message)
-		}
-		if checkCodeType(env.Code, env.Type) {
-			return true
-		}
-		if env.Message != "" {
-			if msgBuilder.Len() > 0 {
-				msgBuilder.WriteByte(' ')
-			}
-			msgBuilder.WriteString(env.Message)
-		}
-		if env.Detail != "" {
-			if msgBuilder.Len() > 0 {
-				msgBuilder.WriteByte(' ')
-			}
-			msgBuilder.WriteString(env.Detail)
 		}
 	}
-
-	text := strings.ToLower(msgBuilder.String())
-	if text == "" {
-		text = strings.ToLower(string(sample))
-	}
-
-	// Well-known error phrases across OpenAI, Anthropic, vLLM, llama.cpp, OpenRouter, and Strata.
-	for _, pat := range []string{
-		"context_length_exceeded",
-		"exceed_context_size_error",
-		"maximum context length",
-		"exceeds the available context size",
-		"exceeds the context size",
-		"exceeds maximum context",
-		"exceeds the model's maximum context",
-		"prompt is too long",
-		"input is too long",
-		"exceed context limit",
-		"exceeds context limit",
-		"exceeds the context window",
-		"exceeds context window",
-		"context window exceeded",
-		"context length exceeded",
-		"maximum number of tokens",
-		"too many tokens",
-	} {
-		if strings.Contains(text, pat) {
-			return true
-		}
+	var detail string
+	if len(env.Detail) > 0 && json.Unmarshal(env.Detail, &detail) == nil && overflowMessage.MatchString(detail) {
+		return true
 	}
 	return false
 }

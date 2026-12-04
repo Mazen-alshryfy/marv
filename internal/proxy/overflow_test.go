@@ -31,6 +31,19 @@ func TestIsContextOverflowError(t *testing.T) {
 		{"missing_field_400", `{"type":"error","error":{"type":"invalid_request_error","message":"messages: Field required"}}`, false},
 		{"malformed_json_400", `{"error":{"message":"invalid JSON payload"}}`, false},
 		{"empty", ``, false},
+		{"vllm_decoder_prompt", `{"object":"error","message":"The decoder prompt (length 40000) is longer than the maximum model length of 32768. Make sure that ` + "`max_model_len`" + ` is no smaller than the number of text tokens.","type":"BadRequestError","code":400}`, true},
+		{"vllm_prompt_plus_completion", `{"object":"error","message":"This model's maximum context length is 32768 tokens. However, you requested 40000 tokens (30000 in the messages, 10000 in the completion). Please reduce the length of the messages or completion.","type":"BadRequestError","code":400}`, true},
+		{"llamacpp_new_wording", `{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"invalid_request_error"}}`, true},
+		{"openrouter_endpoint", `{"error":{"message":"This endpoint's maximum context length is 131072 tokens. However, you requested about 140000 tokens.","code":400}}`, true},
+		{"class_prefixed", `{"error":{"message":"litellm.BadRequestError: prompt is too long: 210000 tokens > 200000 maximum"}}`, true},
+		{"error_as_string", `{"error":"context length exceeded"}`, true},
+		// Review false positives: ordinary client errors must be relayed, not retried elsewhere.
+		{"stop_sequence_tokens", `{"error":{"type":"invalid_request_error","message":"Invalid 'stop': too many tokens in stop sequence"}}`, false},
+		{"max_tokens_cap", `{"error":{"type":"invalid_request_error","message":"max_tokens must be <= the maximum number of tokens"}}`, false},
+		{"output_budget_only", `{"object":"error","message":"max_tokens is too large: 100000. This model's maximum context length is 32768 tokens and your request has 120 input tokens (100000 > 32768 - 120).","type":"BadRequestError","code":400}`, false},
+		{"echoed_input", `{"error":{"type":"invalid_request_error","message":"1 validation error for ChatCompletionRequest: unexpected field, 'input': {'messages':[{'content':'why do I get prompt is too long?'}]}"}}`, false},
+		{"detail_array_echo", `{"detail":[{"type":"value_error","loc":["body"],"msg":"bad value","input":"too many tokens context length exceeded"}]}`, false},
+		{"detail_array_echo_prompt", `{"detail":[{"msg":"bad","input":"prompt is too long: please help"}]}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
