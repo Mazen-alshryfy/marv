@@ -33,6 +33,7 @@ type DecisionRecord struct {
 	TraceNotSampled   bool          `json:"-"` // caller's traceparent cleared the sampled flag
 	VirtualKeyID      string        `json:"virtual_key_id"`
 	RequestedModel    string        `json:"requested_model"`
+	Endpoint          string        `json:"endpoint,omitempty"`    // client-facing inference path, e.g. /v1/responses
 	RouteModel        string        `json:"route_model,omitempty"` // config-bounded identity used for metrics
 	UpstreamProvider  string        `json:"upstream_provider,omitempty"`
 	UpstreamModel     string        `json:"upstream_model,omitempty"`
@@ -140,6 +141,7 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 		len(r.ParentSpanID) +
 		len(r.VirtualKeyID) +
 		len(r.RequestedModel) +
+		len(r.Endpoint) +
 		len(r.RouteModel) +
 		len(r.UpstreamProvider) +
 		len(r.UpstreamModel) +
@@ -398,6 +400,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"request_id", rec.RequestID,
 		"virtual_key", rec.VirtualKeyID,
 		"requested_model", rec.RequestedModel,
+		"endpoint", rec.Endpoint,
 		"route_model", routeModel,
 		"upstream_provider", rec.UpstreamProvider,
 		"upstream_model", rec.UpstreamModel,
