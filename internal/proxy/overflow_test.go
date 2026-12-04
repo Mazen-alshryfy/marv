@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
@@ -347,5 +348,114 @@ func TestFallbackReasonIsPerCandidate(t *testing.T) {
 	}
 	if got["context_overflow"] != 1 || got["transport_error"] != 1 || len(got) != 2 {
 		t.Fatalf("expected one context_overflow and one transport_error fallback, got %v", got)
+	}
+}
+
+// Regression: a streaming request whose upstream answers with an SSE-framed overflow 400
+// and then holds the connection open must still fall back within the stream deadlines
+// (TTFT, or stream_idle when no TTFT is configured) instead of hanging on the body read.
+func TestStreamingOverflow400HeldOpenFallsBack(t *testing.T) {
+	for _, tc := range []struct{ name, timeouts string }{
+		{"ttft", "    ttft: 300ms\n"},
+		{"stream_idle_only", "    stream_idle: 300ms\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" {
+					w.Write([]byte(`{"data":[{"id":"small"}]}`))
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write([]byte("event: error\ndata: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}\n\n"))
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			defer a.Close()
+			b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" {
+					w.Write([]byte(`{"data":[{"id":"big"}]}`))
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Write([]byte("data: {\"id\":\"b\",\"model\":\"big\",\"choices\":[{\"delta\":{\"content\":\"big ok\"}}]}\n\ndata: [DONE]\n\n"))
+			}))
+			defer b.Close()
+			rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+  timeouts:
+` + tc.timeouts + `providers:
+  pA:
+    type: openai
+    dialect: openai
+    local: true
+    base_url: ` + a.URL + `
+    passthrough: ["small"]
+  pB:
+    type: openai
+    dialect: openai
+    local: true
+    base_url: ` + b.URL + `
+    passthrough: ["big"]
+virtual_providers:
+  virtual:
+    models:
+      r:
+        type: simple
+        route:
+          target: pA/small
+          fallbacks:
+            - target: pB/big
+              weight: 100
+`
+			cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			cat, err := catalog.New(cfg, nil)
+			if err != nil {
+				t.Fatalf("catalog: %v", err)
+			}
+			cat.RefreshAll(context.Background())
+			rt, err := router.New(cfg, cat, nil)
+			if err != nil {
+				t.Fatalf("router: %v", err)
+			}
+			srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+			defer srv.Close()
+
+			client := &http.Client{Timeout: 5 * time.Second}
+			started := time.Now()
+			resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"virtual/r","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			if err != nil {
+				t.Fatalf("request hung or failed after %s: %v", time.Since(started), err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Marv-Model") != "pB/big" || !strings.Contains(string(body), "big ok") {
+				t.Fatalf("expected fallback stream from pB/big, got %d model=%q body=%s", resp.StatusCode, resp.Header.Get("X-Marv-Model"), body)
+			}
+			if el := time.Since(started); el > 3*time.Second {
+				t.Fatalf("fallback took %s; the 400 body read was not bounded", el)
+			}
+		})
+	}
+}
+
+func TestErrorPayloadExtractsFirstSSEEvent(t *testing.T) {
+	body := []byte("event: error\r\ndata: {\"type\":\"error\",\r\ndata: \"error\":{\"type\":\"invalid_request_error\"}}\r\n\r\ndata: later\n\n")
+	got := string(errorPayload(body, "text/event-stream; charset=utf-8"))
+	if got != "{\"type\":\"error\",\n\"error\":{\"type\":\"invalid_request_error\"}}" {
+		t.Fatalf("unexpected payload %q", got)
+	}
+	if string(errorPayload([]byte(`{"a":1}`), "application/json")) != `{"a":1}` {
+		t.Fatalf("non-SSE body must pass through")
 	}
 }

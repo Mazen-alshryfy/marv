@@ -630,7 +630,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// Non-SSE response: stop streaming TTFT timer (if any) and read with strict error + size-cap verification.
 			// Nothing has been written downstream yet, so a deadline that fired just as headers
 			// arrived is still a clean pre-commit timeout.
-			if stopTTFTTimer() {
+			//
+			// 400s (which may be SSE-framed on streaming requests) are the exception: their body
+			// decides whether to fall back, so it is read with the TTFT deadline still armed and,
+			// for streams, bounded by stream_idle as well. A streaming attempt context has no
+			// timeout of its own, so without these an upstream that sends a 400 and holds the
+			// connection open would hang the request.
+			is400 := upResp.StatusCode == http.StatusBadRequest
+			if !is400 && stopTTFTTimer() {
 				upResp.Body.Close()
 				attemptCancel()
 				candOutcome = router.OutcomeModelError
@@ -639,9 +646,26 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				retryErr = lastErr
 				break
 			}
+			var idleTimer *time.Timer
+			if is400 && ins.Stream && s.streamIdleTTL > 0 {
+				idleTimer = time.AfterFunc(s.streamIdleTTL, attemptCancel)
+			}
 			// Non-SSE response: read with strict error + size-cap verification BEFORE writing status 200!
 			respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, maxResponseBodyBytes+1))
 			upResp.Body.Close()
+			if is400 {
+				idleFired := idleTimer != nil && !idleTimer.Stop()
+				ttftFired := stopTTFTTimer()
+				if readErr != nil && (idleFired || ttftFired) && r.Context().Err() == nil {
+					// Pre-commit: nothing written yet, so fall back like any first-token timeout.
+					attemptCancel()
+					candOutcome = router.OutcomeModelError
+					candFailReason = "ttft_timeout"
+					lastErr = errTTFTTimeout
+					retryErr = lastErr
+					break
+				}
+			}
 			attemptCancel()
 
 			if readErr != nil || len(respBody) > maxResponseBodyBytes {
@@ -669,7 +693,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 			// Context-overflow 400s (spec §2.3 / §2.6) trigger pre-first-byte fallback to the
 			// next candidate without penalizing model health, API keys, or circuit breakers.
-			if upResp.StatusCode == http.StatusBadRequest && isContextOverflowError(respBody) {
+			if is400 && isContextOverflowError(errorPayload(respBody, upResp.Header.Get("Content-Type"))) {
 				overflowBody = respBody
 				overflowHeaders = upResp.Header.Clone()
 				candStatus = upResp.StatusCode
@@ -896,6 +920,31 @@ func fallbackReason(status int, err error) string {
 		return "transport_error"
 	}
 	return "fallback"
+}
+
+// errorPayload returns the part of an upstream error body to classify: for an SSE-framed
+// body (a streaming request's 400), the data of its first event; otherwise the body itself.
+func errorPayload(body []byte, contentType string) []byte {
+	if !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		return body
+	}
+	var data [][]byte
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		line = bytes.TrimRight(line, "\r")
+		if len(line) == 0 {
+			if len(data) > 0 {
+				break
+			}
+			continue
+		}
+		if v, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			data = append(data, bytes.TrimPrefix(v, []byte(" ")))
+		}
+	}
+	if len(data) == 0 {
+		return body
+	}
+	return bytes.Join(data, []byte("\n"))
 }
 
 // isContextOverflowError reports whether an upstream HTTP 400 body indicates that the
