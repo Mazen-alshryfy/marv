@@ -446,6 +446,9 @@ func (cb *CircuitBreaker) evaluateQueueLocked(providerID string, pCfg *config.Pr
 }
 
 // QueueSaturated reports whether a provider's polled request queue is latched saturated.
+// Unlike slot saturation this does not gate Allow/Acquire: a batching server such as vLLM
+// still accepts work when queued, so the router only demotes saturated candidates behind
+// every other candidate and still uses them when nothing else is eligible.
 func (cb *CircuitBreaker) QueueSaturated(providerID string, pCfg *config.ProviderConfig) (bool, string) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
@@ -476,9 +479,8 @@ func (cb *CircuitBreaker) checkAllowedLocked(canonicalID, providerID string, pCf
 	if sat, reason := cb.evaluateSlotsLocked(providerID, pCfg, pol, now, false); sat {
 		return false, reason, 0
 	}
-	if sat, reason := cb.evaluateQueueLocked(providerID, pCfg, now); sat {
-		return false, reason, 0
-	}
+	// Queue saturation is deliberately NOT checked here: it is a routing preference applied
+	// by Router.demoteQueueSaturated, never a reason to refuse a request outright.
 
 	for _, key := range cb.scopeKeys(canonicalID, providerID, pCfg) {
 		e := cb.getOrCreateLocked(key)
