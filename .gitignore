@@ -35,3 +35,4 @@ go.work.sum
 
 # Build/package outputs of scripts/ (test logs, packaged charts)
 artifacts/
+.pi/

@@ -153,6 +153,67 @@ func TestTypoedLocalOnlyModifiersFailClosedBeforeCatchAll(t *testing.T) {
 	}
 }
 
+func TestServingTierVariantsRouteAsFirstClassModels(t *testing.T) {
+	rawYAML := `
+version: 1
+providers:
+  aggregator:
+    dialect: openai
+    local: false
+    base_url: https://aggregator.example.com
+  localgg:
+    type: llamacpp
+    dialect: openai
+    local: true
+    base_url: http://127.0.0.1:9090
+virtual_keys:
+  k1: { name: k1, key: s1 }
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	// As if discovery had surfaced these exposed variants downstream.
+	cat.SetModelHealthForTest("aggregator/google/gemini-2.5-pro:free", catalog.StatusHealthy, nil)
+	cat.SetModelHealthForTest("aggregator/ollama-ish/llama3:8b", catalog.StatusHealthy, nil)
+	cat.SetModelHealthForTest("localgg/model-a:fp8", catalog.StatusHealthy, nil)
+	rt, err := New(cfg, cat, &stubClassifier{returnClass: "x"})
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	key := cfg.VirtualKeys["k1"].Key
+
+	// An exposed ":free" variant routes as a plain passthrough target ...
+	for _, model := range []string{
+		"aggregator/google/gemini-2.5-pro:free",
+		"aggregator/ollama-ish/llama3:8b",
+		// ... and composes with the :local-only modifier (stripped before the
+		// fail-closed check runs against the remaining known ID).
+		"localgg/model-a:fp8:local-only",
+	} {
+		dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: model})
+		if err != nil {
+			t.Fatalf("expected %q to route, got err=%v", model, err)
+		}
+		if dec.UsedTopCatchAll || len(dec.Candidates) == 0 || dec.Candidates[0].CanonicalID != strings.TrimSuffix(model, ":local-only") {
+			t.Fatalf("unexpected decision for %q: %+v", model, dec)
+		}
+	}
+
+	// A ":suffix" ID that no provider lists and nothing references still fails closed.
+	for _, bad := range []string{
+		"aggregator/google/gemini-2.5-pro:nitro",
+		"aggregator/nope/nope:whatever:local-only",
+	} {
+		dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: bad})
+		if !errors.Is(err, config.ErrUnknownModifier) {
+			t.Fatalf("PRIVACY LEAK: %q expected ErrUnknownModifier, got dec=%+v err=%v", bad, dec, err)
+		}
+	}
+}
+
 func TestLazyComplexVirtualFallbackResolution(t *testing.T) {
 	rawYAML := `
 version: 1

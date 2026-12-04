@@ -482,3 +482,88 @@ func TestGetModel(t *testing.T) {
 		assertAnthropicNullables(t, tc.wantID, body)
 	}
 }
+
+func TestListModelsAnnotatesServingTierVariants(t *testing.T) {
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[
+				{"id":"google/gemini-2.5-pro"},
+				{"id":"google/gemini-2.5-pro:free"}
+			]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(cloudSrv.Close)
+
+	rawYAML := `
+version: 1
+providers:
+  aggregator:
+    type: openai-compatible
+    dialect: openai
+    local: false
+    base_url: ` + cloudSrv.URL + `
+    keys: ["agg-secret"]
+    passthrough:
+      - "google/*"
+virtual_keys:
+  open:
+    name: Open
+    key: vk-open
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	srv := New(rt, cat, telemetry.New(cfg.Telemetry, nil))
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	t.Cleanup(dataSrv.Close)
+
+	req, err := http.NewRequest(http.MethodGet, dataSrv.URL+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer vk-open")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var page modelsPage
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+
+	wantVariantOf := map[string]string{
+		"aggregator/google/gemini-2.5-pro":      "",
+		"aggregator/google/gemini-2.5-pro:free": "aggregator/google/gemini-2.5-pro",
+	}
+	got := map[string]*string{}
+	for _, raw := range page.Data {
+		var m modelObject
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		want, ok := wantVariantOf[m.ID]
+		if !ok {
+			t.Fatalf("unexpected model %q in listing", m.ID)
+		}
+		got[m.ID] = &want
+		if m.MarvVariantOf != want {
+			t.Fatalf("model %q: marv_variant_of = %q, want %q", m.ID, m.MarvVariantOf, want)
+		}
+	}
+	if len(got) != len(wantVariantOf) {
+		t.Fatalf("expected %d models, got IDs %v", len(wantVariantOf), page.ids(t))
+	}
+}

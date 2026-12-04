@@ -320,3 +320,107 @@ func TestFailOpenCapabilityChecks(t *testing.T) {
 		t.Fatalf("expected requested max_tokens > max_output_tokens to fail")
 	}
 }
+
+func TestServingTierVariantExposureAndAnnotation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[
+			{"id":"google/gemini-2.5-pro"},
+			{"id":"google/gemini-2.5-pro:free"},
+			{"id":"meta-llama/llama-3.1-8b-instruct"},
+			{"id":"orphan/model:beta"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	rawYAML := `
+version: 1
+providers:
+  aggregator:
+    dialect: openai
+    local: false
+    base_url: ` + srv.URL + `
+    passthrough:
+      - "*-2.5-pro"
+virtual_keys:
+  k1: { name: test, key: vk-1 }
+virtual_providers:
+  virtual:
+    models:
+      check:
+        type: simple
+        route:
+          target: aggregator/google/gemini-2.5-pro:free
+          fallbacks:
+            - target: aggregator/meta-llama/llama-3.1-8b-instruct
+              weight: 50
+            - target: aggregator/meta-llama/llama-3.1-8b-instruct:free
+              weight: 50
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	base, ok := cat.Get("aggregator/google/gemini-2.5-pro")
+	if !ok || !base.Exposed || base.VariantOf != "" {
+		t.Fatalf("unexpected base entry: %+v", base)
+	}
+
+	// The ":free" variant inherits its base's exposure from the "*-2.5-pro" glob
+	// (which matches the base exactly and NOT the variant) and is annotated.
+	variant, ok := cat.Get("aggregator/google/gemini-2.5-pro:free")
+	if !ok || !variant.Exposed || variant.UpstreamID != "google/gemini-2.5-pro:free" {
+		t.Fatalf("expected exposed variant entry, got %+v", variant)
+	}
+	if variant.VariantOf != "aggregator/google/gemini-2.5-pro" {
+		t.Fatalf("expected variant annotation, got %q", variant.VariantOf)
+	}
+
+	// A variant whose base was never discovered and that nothing references is
+	// not listed at all (discovery alone never exposes remote providers).
+	if e, ok := cat.Get("aggregator/orphan/model:beta"); ok {
+		t.Fatalf("expected orphan variant to stay unlisted, got %+v", e)
+	}
+
+	// Routing-referenced (non-globbed, non-exposed) IDs are still tracked, and a
+	// referenced variant keeps its link to the tracked base.
+	plain, ok := cat.Get("aggregator/meta-llama/llama-3.1-8b-instruct")
+	if !ok || plain.Exposed {
+		t.Fatalf("expected non-globbed model to stay unexposed, got %+v", plain)
+	}
+	refVariant, ok := cat.Get("aggregator/meta-llama/llama-3.1-8b-instruct:free")
+	if !ok || refVariant.Exposed {
+		t.Fatalf("expected referenced variant tracked but unexposed, got %+v", refVariant)
+	}
+	if refVariant.VariantOf != "aggregator/meta-llama/llama-3.1-8b-instruct" {
+		t.Fatalf("expected referenced variant annotation, got %q", refVariant.VariantOf)
+	}
+
+	// Routing-referencing the variant enrolls it (health-check tracked) without
+	// exposing it downstream beyond its own rules; here it is already exposed.
+	if !containsRef(cfg.ReferencedRealModels(), "aggregator/google/gemini-2.5-pro:free") {
+		t.Fatalf("route target with :free suffix missing from ReferencedRealModels: %+v", cfg.ReferencedRealModels())
+	}
+
+	exposedIDs := map[string]bool{}
+	for _, e := range cat.ListExposed() {
+		exposedIDs[e.ID] = true
+	}
+	if !exposedIDs["aggregator/google/gemini-2.5-pro:free"] {
+		t.Fatalf("variant missing from ListExposed: %v", exposedIDs)
+	}
+}
+
+func containsRef(refs []config.ModelRef, want string) bool {
+	for _, r := range refs {
+		if r.String() == want {
+			return true
+		}
+	}
+	return false
+}

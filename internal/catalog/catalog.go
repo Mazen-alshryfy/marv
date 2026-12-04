@@ -45,9 +45,10 @@ const (
 
 // ModelEntry represents the live discovered/configured state of a real or virtual model.
 type ModelEntry struct {
-	ID           string               `json:"id"`          // Canonical `<provider>/<model>`
-	Provider     string               `json:"provider"`    // Real or virtual provider ID
-	UpstreamID   string               `json:"upstream_id"` // Raw upstream model ID (may differ when aliased)
+	ID           string               `json:"id"`                        // Canonical `<provider>/<model>`
+	Provider     string               `json:"provider"`                  // Real or virtual provider ID
+	UpstreamID   string               `json:"upstream_id"`               // Raw upstream model ID (may differ when aliased)
+	VariantOf    string               `json:"marv_variant_of,omitempty"` // Canonical ID of this model's base, when it is a serving-tier variant (`base:tier`, e.g. OpenRouter's `:free`)
 	Local        bool                 `json:"local"`
 	Virtual      bool                 `json:"virtual"`
 	Exposed      bool                 `json:"exposed"` // Visible in downstream /v1/models
@@ -1278,6 +1279,11 @@ func (c *Catalog) rebuildEntries() {
 
 		// Track alias collisions on this provider: aliasName -> matched upstream IDs.
 		aliasHits := make(map[string][]*discoveredModel)
+		// Precompute per-upstream-ID alias match and configured exposure so that a
+		// serving-tier variant ("base:tier", e.g. OpenRouter's "google/gemini-2.5-pro:free")
+		// can inherit its base model's exposure instead of needing its own glob hit.
+		uidAlias := make(map[string]string, len(discovered))
+		uidExposed := make(map[string]bool, len(discovered))
 		// Sort upstream IDs so processing is deterministic.
 		upstreamIDs := make([]string, 0, len(discovered))
 		for uid := range discovered {
@@ -1286,26 +1292,38 @@ func (c *Catalog) rebuildEntries() {
 		sort.Strings(upstreamIDs)
 
 		for _, uid := range upstreamIDs {
-			dm := discovered[uid]
-			matchedAlias := ""
 			for _, a := range pr.aliases {
 				if a.pattern.Match(uid) {
-					matchedAlias = a.as
+					uidAlias[uid] = a.as
 					break // ordered first-match-wins
 				}
 			}
+			exp := pr.cfg.Local && pr.cfg.Discover && uidAlias[uid] == ""
+			if !exp && len(pr.passthroughGlobs) > 0 {
+				for _, g := range pr.passthroughGlobs {
+					if g.Match(uid) {
+						exp = true
+						break
+					}
+				}
+			}
+			uidExposed[uid] = exp
+		}
+
+		for _, uid := range upstreamIDs {
+			dm := discovered[uid]
+			matchedAlias := uidAlias[uid]
 			if matchedAlias != "" {
 				aliasHits[matchedAlias] = append(aliasHits[matchedAlias], dm)
 			}
 
-			// Determine if raw upstream model should be exposed downstream.
-			exposed := pr.cfg.Local && pr.cfg.Discover && matchedAlias == ""
-			if !exposed && len(pr.passthroughGlobs) > 0 {
-				for _, g := range pr.passthroughGlobs {
-					if g.Match(uid) {
-						exposed = true
-						break
-					}
+			// Determine if raw upstream model should be exposed downstream. A known
+			// variant of an exposed base inherits that exposure; aliased IDs never do
+			// (their exposure is governed by the alias rules below).
+			exposed := uidExposed[uid]
+			if !exposed && matchedAlias == "" {
+				if base, isVariant := variantBase(discovered, uid); isVariant && uidExposed[base] {
+					exposed = true
 				}
 			}
 			_, referenced := refModels[uid]
@@ -1444,6 +1462,27 @@ func (c *Catalog) rebuildEntries() {
 		}
 	}
 
+	// Annotate every entry whose upstream ID names a serving-tier variant
+	// ("<model>:<suffix>" with the colon inside the final path segment) whose base
+	// is another catalog entry, giving /v1/models clients an explicit link back to
+	// the base model. Covers discovered, aliased, passthrough-listed and
+	// routing-referenced IDs uniformly.
+	for canon, e := range next {
+		if e.Virtual || e.VariantOf != "" {
+			continue
+		}
+		slash := strings.LastIndexByte(e.UpstreamID, '/')
+		colon := strings.LastIndexByte(e.UpstreamID, ':')
+		if colon <= slash || colon == len(e.UpstreamID)-1 {
+			continue
+		}
+		if baseCanon := e.Provider + "/" + e.UpstreamID[:colon]; baseCanon != canon {
+			if _, ok := next[baseCanon]; ok {
+				e.VariantOf = baseCanon
+			}
+		}
+	}
+
 	// Register virtual models as exposed entries.
 	if cfg := c.cfg.Load(); cfg != nil {
 		for vpName, vp := range cfg.VirtualProviders {
@@ -1466,6 +1505,27 @@ func (c *Catalog) rebuildEntries() {
 	c.mu.Lock()
 	c.models = next
 	c.mu.Unlock()
+}
+
+// variantBase reports base when uid names a serving-tier variant "<base>:<suffix>"
+// (e.g. OpenRouter's "google/gemini-2.5-pro:free") whose base is itself a model
+// discovered on the same provider. The colon must sit inside the final path
+// segment, so org-style slashes in the model ID are never split and bare model
+// tags without a discovered base (e.g. ollama's "llama3:8b") are not variants.
+func variantBase(discovered map[string]*discoveredModel, uid string) (string, bool) {
+	slash := strings.LastIndexByte(uid, '/')
+	colon := strings.LastIndexByte(uid, ':')
+	if colon <= slash || colon == len(uid)-1 {
+		return "", false
+	}
+	base := uid[:colon]
+	if base == "" {
+		return "", false
+	}
+	if _, ok := discovered[base]; ok {
+		return base, true
+	}
+	return "", false
 }
 
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded

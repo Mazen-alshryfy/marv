@@ -56,6 +56,9 @@ type modelObject struct {
 	// marv annotations.
 	MarvStatus       catalog.HealthStatus `json:"marv_status"`
 	MarvStatusReason string               `json:"marv_status_reason,omitempty"`
+	// MarvVariantOf links a serving-tier variant (e.g. OpenRouter's ":free") back
+	// to its base model's canonical ID; absent for non-variant models.
+	MarvVariantOf    string               `json:"marv_variant_of,omitempty"`
 	MarvLocal        bool                 `json:"marv_local"`
 	MarvVirtual      bool                 `json:"marv_virtual"`
 	MarvCapabilities *config.Capabilities `json:"marv_capabilities,omitempty"`
@@ -102,6 +105,7 @@ func newModelObject(e *catalog.ModelEntry) modelObject {
 		MaxTokens:        maxOutput,
 		MarvStatus:       e.Status,
 		MarvStatusReason: e.StatusReason,
+		MarvVariantOf:    e.VariantOf,
 		MarvLocal:        e.Local,
 		MarvVirtual:      e.Virtual,
 		MarvCapabilities: e.Capabilities,
