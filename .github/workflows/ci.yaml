@@ -112,6 +112,12 @@ jobs:
               # not meet the publishing path on main as its first execution
               # -- the same green-by-skip case the `code` filter rules out.
               - '.github/workflows/_chart.yaml'
+              # The keyring _chart.yaml installs its helm from. It is the
+              # whole trust root of that install, and only `lint` would
+              # notice it at all -- actionlint/shellcheck never read it --
+              # so a rotation PR without this line could merge a truncated
+              # or binary keyring green and fail first on main, publishing.
+              - '.github/helm-release-keyring.asc'
             workflows:
               - '.github/**'
               - 'scripts/**'

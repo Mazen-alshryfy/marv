@@ -176,6 +176,9 @@ jobs:
       # amd64 only, matching the repo's platform policy.
       # ------------------------------------------------------------------
       - name: Install helm
+        # bash, explicitly: the step's version check uses `[[ =~ ]]`, and
+        # the repo's rule is never to rely on a runner's default shell.
+        shell: bash
         env:
           HELM_VERSION: ${{ inputs.helm-version }}
         run: |
@@ -187,9 +190,12 @@ jobs:
           # The deleted version guard used to validate the format for free;
           # do it explicitly, so a wrong shape (a leading `v`, an empty
           # string, anything path- or URL-shaped) fails here with a named
-          # reason instead of as an opaque 404 from three URLs and a weird
-          # local filename.
-          if ! printf '%s' "${HELM_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # reason instead of as an opaque 404 from two URLs and a weird
+          # local filename. `[[ =~ ]]` rather than `printf | grep -Eq`: the
+          # whole value must match (grep matches ANY line of a multi-line
+          # value), and there is no pipeline to trip the pipefail/SC2337
+          # rule this file's own version check cites.
+          if [[ ! "${HELM_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::helm-version must be a bare X.Y.Z semver (no leading v); got '${HELM_VERSION}'"
             exit 1
           fi
@@ -220,21 +226,28 @@ jobs:
           mkdir -m 0700 "${gnupg}"
           gpg --homedir "${gnupg}" --batch --quiet \
             --import .github/helm-release-keyring.asc
-          status="$(mktemp)"
+          # Both logs live inside ${tmp}, so the cleanup below is the only
+          # cleanup and a failure can show both: stderr matters when gpg
+          # dies before emitting any [GNUPG:] status line (unreadable or
+          # corrupt keyring or file), where the status log alone is empty.
+          status="${tmp}/gpg-status"
+          gpg_stderr="${tmp}/gpg-stderr"
           rc=0
           gpg --homedir "${gnupg}" --batch --status-fd 1 --verify -- \
               "${tmp}/${tarball}.asc" "${tmp}/${tarball}" \
-            >"${status}" 2>/dev/null || rc=$?
+            >"${status}" 2>"${gpg_stderr}" || rc=$?
           if [ "${rc}" -ne 0 ] \
               || ! grep -q '^\[GNUPG:\] GOODSIG' "${status}" \
               || ! grep -q '^\[GNUPG:\] VALIDSIG ' "${status}" \
               || grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|REVKEYSIG|EXPKEYSIG|EXPSIG)' "${status}"; then
-            echo "::error::helm signature verification failed for ${tarball} (gpg rc=${rc}; [GNUPG:] status log follows)"
+            echo "::error::helm signature verification failed for ${tarball} (gpg rc=${rc})"
+            echo "--- [GNUPG:] status log:"
             cat "${status}"
+            echo "--- gpg stderr:"
+            cat "${gpg_stderr}"
             exit 1
           fi
           echo "Signature verified. Signing key: $(sed -n 's/^\[GNUPG:\] VALIDSIG \([0-9A-F]\{40\}\) .*/\1/p' "${status}" | head -1)"
-          rm -f "${status}"
           mkdir -p "${HOME}/.local/bin"
           tar -xzf "${tmp}/${tarball}" -C "${tmp}"
           install -m 0755 "${tmp}/linux-${arch}/helm" "${HOME}/.local/bin/helm"

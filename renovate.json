@@ -152,7 +152,7 @@
     {
       "customType": "regex",
       "description": [
-        "helm's version: the `helm-version` input's `default:` in _chart.yaml, which is what every caller installs (none passes the input). Indentation-anchored so the match cannot run past the end of that input's block into another `default:`. Looked up as GitHub releases of helm/helm (tags are `vX.Y.Z`; get.helm.sh serves the same releases) and moved freely by Renovate: with the GPG verification the step's guard and hand-copied checksum are gone, the default is the only helm version string outside the vendored keyring's provenance comment, and no checksum exists for a bump to outlive."
+        "helm's version: the `helm-version` input's `default:` in _chart.yaml, which is what every caller installs (none passes the input). Indentation-anchored so the match cannot run past the end of that input's block into another `default:`. Looked up as GitHub releases of helm/helm (tags are `vX.Y.Z`; get.helm.sh serves the same releases) and moved freely by Renovate: with the GPG verification the step's guard and hand-copied checksum are gone, the default is the only helm version string in the file, and no checksum exists for a bump to outlive. The vendored keyring is raw `gpg --export --armor` output with no in-file provenance — its source is the re-export command in the `Install helm` step comment and docs/CI.md."
       ],
       "managerFilePatterns": ["/^\\.github/workflows/_chart\\.yaml$/"],
       "matchStrings": ["\\n {6}helm-version:\\n(?: {8}.*\\n)*? {8}default: (?<currentValue>\\d+\\.\\d+\\.\\d+)\\n"],
