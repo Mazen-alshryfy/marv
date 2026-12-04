@@ -128,18 +128,63 @@ affordances guarded by the `preflight` job:
 ## Pins
 
 Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
-`nonroot`) are digest-pinned in both the workflows and the Dockerfile —
-Renovate's `docker` manager bumps them. `helm` (4.2.4) is version+sha256 pinned with a matching-version guard; the
+`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` (4.2.4) is version+sha256 pinned with a matching-version guard; the
 refresh command is in the step comment. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
 and version-pinned in `mise.toml`; `scripts/lint.sh` refuses to run
-without it (actionlint otherwise skips `run:` scripts silently) and also
-fails unless every golang `image:`/`FROM` carries one identical digest.
+without it (actionlint otherwise skips `run:` scripts silently). It also
+fails unless every golang `image:`/`FROM` carries one identical digest; unless
+go.mod's `go` directive, `mise.toml`'s `go` and the running toolchain's
+`go env GOVERSION` (in CI, the lint job's golang image) are one version; and
+unless `mise.toml`'s shellcheck matches the `lint` job's `SHELLCHECK_VERSION`.
 `actionlint` (v1.7.12) and `govulncheck` are
 version-pinned in the scripts CI calls; govulncheck additionally
 pins an x/tools bump because x/vuln v1.1.4's bundled one panics on go1.27
 stdlib — rationale in the script, verification via the Go module checksum
 database. No arm64 pins exist — adding them is a deliberate change, not an
-accident.
+accident. `go` is exact in both places it is a version rather than an image:
+go.mod's directive and `mise.toml`'s tool pin, so a workstation cannot build
+with a toolchain no CI job runs — and `scripts/lint.sh` checks that, since
+the image reference (`1.27-bookworm@sha256:…`) does not show its patch release.
+
+## Dependency updates (Renovate)
+
+`renovate.json` in the repo root is the whole configuration, and the Renovate
+that reads it is the self-hosted one in mwpastore/homelab — so the repo still
+needs a `RenovateJob` there (`k8s/gitops/renovate/job/renovatejob.yaml`,
+`discoveryFilters: [mwpastore/marv]`, the same `requireConfig: "required"` the
+other jobs use) before anything scans marv. Managers are allow-listed: `gomod`,
+`github-actions`, `dockerfile`, `mise`, plus three `custom.regex` pins for the
+versions the scripts carry. `helm-values` is off on purpose —
+`charts/marv/values.yaml`'s `image.tag` is empty by design and filled from
+`.Chart.AppVersion`, which CI stamps per build.
+
+Measured on renovate:45.14.1 with a local `--dry-run` (full lookups): the
+`dockerfile` manager takes the Dockerfile `FROM`s, while the three workflow
+`container:` `image:` lines belong to the `github-actions` manager as depType
+`container`. Hence the Actions group matches depTypes (`action`, `uses-with`)
+rather than the manager — otherwise a toolchain bump would be split across two
+PRs and `scripts/lint.sh`'s lockstep check would fail the one that lands second.
+Tested by pinning all four references to an older `golang:1.26-bookworm`, and
+go.mod's directive and mise's `go` to 1.26.0, in a scratch copy: one branch
+(`renovate/golang-toolchain`) carrying all six updates. The directive needs
+`rangeStrategy: "bump"` for that — Renovate reads `go 1.26.0` as a minimum
+(`^1.26.0`) and by default leaves it alone for any release in range.
+
+| Pin | Moved by | Notes |
+|---|---|---|
+| go.mod direct requires | Renovate, group `go modules` | minor/patch; a major is its own PR (import path moves). `// indirect` requires are left disabled (Renovate's default for them) and move with the direct ones; `gomodTidy` runs after every update |
+| action SHAs + `# vX.Y.Z` | Renovate, group `GitHub Actions` | `helpers:pinGitHubActionDigests` adds a SHA to any that lack one |
+| `golang` tag+digest (4 sites), `go` directive (go.mod) + `go` (mise.toml) | Renovate, group `golang toolchain` | one PR, because lint.sh refuses a split; the image's patch release and the two version strings come from different lookups, so lint.sh may hold the PR red until a later run brings the other half |
+| distroless `nonroot`, BuildKit `# syntax` | Renovate, group `base images` | distroless moves by digest only — `nonroot` is not a version |
+| `actionlint`, `govulncheck`, `x/tools` in `scripts/` | Renovate, group `CI tool pins` | looked up and fetched through the module proxy, so the checksum DB verifies them; `minimumReleaseAge: 3 days`, like the Actions group, since the PR's own CI runs the new release |
+| `helm` 4.2.4 + sha256, `shellcheck` 0.11.0 + sha256 | **hand** | Renovate cannot recompute a tarball digest; shellcheck is pinned twice (mise.toml + the `lint` job), the `mise` manager sees only one, and lint.sh fails if they disagree |
+
+Nothing is automerged, and the whole config is scheduled `on monday` (UTC) —
+every group, a lone module major, anything else — with `prHourlyLimit: 0` so
+one Monday run can open all of them (the default of 2 per hour would not). So
+the job must run on Mondays (a schedule outside its run window never fires), and it
+wants `dockerMaxPages: 10` like homelab's: hub.docker.com answers 403 on page 11
+of `library/golang`'s tag list, and digest lookups succeed under that cap.
 
 ## Deliberately left out
 
@@ -154,8 +199,8 @@ accident.
 
 - Ruleset on `main`: require the `CI` check; admin-update-only to match
   homelab.
-- Renovate config (`docker`, `go`, `github-actions` managers) — the suite's
-  comments already assume it reads `runs-on` and the digest pins.
+- The marv `RenovateJob` in mwpastore/homelab, so `renovate.json` actually gets
+  read (see Dependency updates).
 - A `version` var in `cmd/marv` + Dockerfile `ARG APP_VERSION` ldflags stamp
   so the binary can self-report its build — until then `_container.yaml`
   passes no build-args.
