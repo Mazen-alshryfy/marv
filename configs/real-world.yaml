@@ -50,15 +50,15 @@ providers:
     passthrough:
       - claude-*-5-5
 
+  # TypeSafe is not a chat API: `type: typesafe` selects its own dialect (GET /v1/models
+  # listing `models[].name`, and POST /v1/systemone answering choice questions). marv uses
+  # it only as a classifier; an OpenAI or Anthropic request is never routed to it, so it
+  # needs no `passthrough`. base_url defaults to https://api.typesafe.ai.
   typesafe:
-    type: openai-compatible
-    dialect: openai
+    type: typesafe
     local: false
-    base_url: https://api.typesafe.ai
     keys:
       - ${env.TYPESAFE_API_KEY}
-    passthrough:
-      - jev-latest
 
   "strata[yoshi]":
     type: strata
@@ -149,11 +149,10 @@ virtual_providers:
     models:
       system-1:
         type: simple
-        route: &route_system_1
-          target: typesafe/jev-latest
-          # Activates under `:local-only` when the primary (non-local) is pruned;
-          # without a local_fallback (or if unhealthy), `:local-only` fails closed.
-          local_fallback: llamacpp[iapetus]/ternary-bonsai-2.5-27b
+        # A fast local chat model. (TypeSafe's "system one" model cannot serve this route:
+        # it is not a chat API, see the provider above.)
+        route:
+          target: llamacpp[iapetus]/ternary-bonsai-2.5-27b
 
       reviewer:
         type: simple
@@ -189,9 +188,12 @@ virtual_providers:
 
       coder:
         type: complex
-        # Splatting `&route_system_1` gives `virtual/coder` the same classifier
-        # (`typesafe/jev-latest`) AND its `:local-only` fallback (`llamacpp[iapetus]/...`).
-        classifier: *route_system_1
+        # The classifier is called in its own provider's dialect, whatever the client speaks.
+        classifier:
+          target: typesafe/jev-latest
+          # Activates under `:local-only` when the primary (non-local) is pruned;
+          # without a local_fallback (or if unhealthy), `:local-only` fails closed.
+          local_fallback: llamacpp[iapetus]/ternary-bonsai-2.5-27b
         catch_all: *route_medium
         classes:
           - name: small

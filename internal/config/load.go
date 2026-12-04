@@ -195,6 +195,8 @@ func applyDefaults(cfg *Config) {
 				p.Dialect = p.Dialects[0]
 			case p.Type == "anthropic":
 				p.Dialect = "anthropic"
+			case p.Type == DialectTypeSafe:
+				p.Dialect = DialectTypeSafe
 			default:
 				p.Dialect = "openai"
 			}
@@ -210,6 +212,8 @@ func applyDefaults(cfg *Config) {
 				p.BaseURL = "https://api.openai.com"
 			case "openrouter":
 				p.BaseURL = "https://openrouter.ai/api"
+			case DialectTypeSafe:
+				p.BaseURL = "https://api.typesafe.ai"
 			}
 		}
 		p.BaseURL = NormalizeBaseURL(p.BaseURL)

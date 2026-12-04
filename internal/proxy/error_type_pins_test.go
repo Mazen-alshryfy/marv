@@ -22,6 +22,7 @@ var errorTextSources = []string{
 	"responses.go",
 	"../router/router.go",
 	"../router/classifier.go",
+	"../router/classifier_typesafe.go",
 }
 
 // errorTextPin is how one error message literal is classified: "proxy" (ErrorType),
@@ -101,6 +102,9 @@ var errorTextPins = map[string]errorTextPin{
 	"decode openai classifier response: %w":     {"classifier", "classifier_bad_response"},
 	"empty openai classifier response":          {"classifier", "classifier_bad_response"},
 	"classifier returned unrecognized class %q": {"classifier", "classifier_unrecognized_class"},
+	// classifier_typesafe.go
+	"decode typesafe classifier response: %w": {"classifier", "classifier_bad_response"},
+	"empty typesafe classifier response":      {"classifier", "classifier_bad_response"},
 }
 
 var fmtVerb = regexp.MustCompile(`%[-+# 0]*[0-9]*(\.[0-9]+)?[a-zA-Z]`)

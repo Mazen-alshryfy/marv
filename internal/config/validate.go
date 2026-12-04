@@ -78,13 +78,18 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("provider %q must not be empty", id))
 			continue
 		}
-		if p.Dialect != "openai" && p.Dialect != "anthropic" {
-			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai' or 'anthropic')", id, p.Dialect))
+		if !knownDialect(p.Dialect) {
+			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai', 'anthropic' or 'typesafe')", id, p.Dialect))
 		}
 		seenDialects := make(map[string]bool, len(p.Dialects))
 		for _, d := range p.Dialects {
-			if d != "openai" && d != "anthropic" {
-				errs = append(errs, fmt.Errorf("provider %q: unsupported entry %q in dialects (expected 'openai' or 'anthropic')", id, d))
+			if !knownDialect(d) {
+				errs = append(errs, fmt.Errorf("provider %q: unsupported entry %q in dialects (expected 'openai', 'anthropic' or 'typesafe')", id, d))
+			}
+			if d == DialectTypeSafe && len(p.Dialects) > 1 {
+				// A TypeSafe server serves no chat API, and marv cannot translate to or
+				// from its dialect, so it is never one of several.
+				errs = append(errs, fmt.Errorf("provider %q: dialect 'typesafe' cannot be combined with other dialects (got %v)", id, p.Dialects))
 			}
 			if seenDialects[d] {
 				errs = append(errs, fmt.Errorf("provider %q: duplicate entry %q in dialects", id, d))
@@ -606,4 +611,9 @@ func validateQueueDepth(path string, def CircuitBreakerPolicy, pool *CircuitBrea
 		errs = append(errs, fmt.Errorf("%s: effective queue_depth_close (%d) must be < queue_depth_open (%d); unset values default to queue_depth_open %d and queue_depth_close = open/2", path, closeAt, open, DefaultQueueDepthOpen))
 	}
 	return errs
+}
+
+// knownDialect reports whether d is a wire dialect marv can speak to an upstream.
+func knownDialect(d string) bool {
+	return d == "openai" || d == "anthropic" || d == DialectTypeSafe
 }

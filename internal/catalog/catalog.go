@@ -951,7 +951,11 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 			return nil, usedKeyIdx, 0, fmt.Errorf("read /v1/models: %w", err)
 		}
 
-		pageModels, hasMore, lastID, err := parseModelsResponse(body)
+		parse := parseModelsResponse
+		if pr.cfg.Dialect == config.DialectTypeSafe {
+			parse = parseTypeSafeModelsResponse
+		}
+		pageModels, hasMore, lastID, err := parse(body)
 		if err != nil {
 			return nil, usedKeyIdx, 0, fmt.Errorf("parse /v1/models: %w", err)
 		}

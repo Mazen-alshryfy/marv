@@ -76,7 +76,7 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("route system-1: %v", err)
 	}
-	if dec.MatchedRule != "route-system-1" || dec.Candidates[0].CanonicalID != "typesafe/jev-latest" {
+	if dec.MatchedRule != "route-system-1" || dec.Candidates[0].CanonicalID != "llamacpp[iapetus]/ternary-bonsai-2.5-27b" {
 		t.Fatalf("unexpected system-1 decision: %+v %+v", dec, dec.Candidates)
 	}
 

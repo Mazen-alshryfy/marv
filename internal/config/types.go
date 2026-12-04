@@ -199,7 +199,7 @@ func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (
 
 type ProviderConfig struct {
 	Type string `yaml:"type"`
-	// Dialect is the provider's primary wire dialect ("openai" | "anthropic"): the one used
+	// Dialect is the provider's primary wire dialect ("openai" | "anthropic" | "typesafe"): the one used
 	// for discovery, health checks and classifier calls.
 	Dialect string `yaml:"dialect"`
 	// Dialects lists every dialect the provider serves natively, primary first. A request
@@ -552,6 +552,12 @@ func (p *ProviderConfig) Speaks(dialect string) bool {
 	}
 	return false
 }
+
+// DialectTypeSafe is TypeSafe's wire format: GET /v1/models listing {models:[{name}]} and
+// POST /v1/systemone, which answers named questions about a piece of content. It is not a
+// chat API and marv has no translation to or from it, so the router never sends an OpenAI
+// or Anthropic request to a provider of this dialect; marv uses it for classification.
+const DialectTypeSafe = "typesafe"
 
 // Upstream auth header styles accepted in dialect_auth.
 const (
