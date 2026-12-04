@@ -141,6 +141,25 @@ func newLocalOnlyModelObject(e *catalog.ModelEntry) modelObject {
 	return obj
 }
 
+// entryVisible reports whether catalog entry e is listed for auth: exposed,
+// on the key's allow-list, and (when healthyOnly) healthy. Literal
+// `:local-only` entries are never listed: `:local-only` is a reserved
+// downstream modifier stripped unconditionally by
+// config.ParseRequestedModel before catalog lookup, so such an entry is
+// unreachable through the normal request path and advertising it would make
+// the listing and router disagree. Shared by the list and single-model paths
+// so the two cannot drift; exposure is re-checked here (harmlessly redundant
+// for ListExposed) so the predicate is self-contained for catalog.Get too.
+func entryVisible(e *catalog.ModelEntry, auth *router.AuthResult, healthyOnly bool) bool {
+	if strings.HasSuffix(e.ID, localOnlySuffix) {
+		return false
+	}
+	if !e.Exposed || !auth.AllowsModel(e.ID) {
+		return false
+	}
+	return !healthyOnly || e.Status == catalog.StatusHealthy
+}
+
 // isLocalOnlyEligible reports whether an exposed catalog entry can serve
 // `:local-only` requests: any local real model, or any virtual model that still
 // has a statically reachable local candidate after `:local-only` pruning.
@@ -164,17 +183,7 @@ func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []mode
 	snap := auth.Snapshot()
 	data := make([]modelObject, 0, len(entries))
 	for _, e := range entries {
-		// `:local-only` is a reserved downstream modifier stripped
-		// unconditionally by config.ParseRequestedModel before catalog lookup,
-		// so a literal catalog entry ending in `:local-only` is unreachable via
-		// the normal request path and must not be advertised in /v1/models.
-		if strings.HasSuffix(e.ID, localOnlySuffix) {
-			continue
-		}
-		if !auth.AllowsModel(e.ID) {
-			continue
-		}
-		if healthyOnly && e.Status != catalog.StatusHealthy {
+		if !entryVisible(e, auth, healthyOnly) {
 			continue
 		}
 		data = append(data, modelObjectForKey(e, auth))
@@ -197,13 +206,13 @@ func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []mode
 func (s *Server) visibleModel(auth *router.AuthResult, id string) (modelObject, bool) {
 	if baseID, ok := strings.CutSuffix(id, localOnlySuffix); ok {
 		e, found := s.catalog.Get(baseID)
-		if !found || !e.Exposed || !auth.AllowsModel(e.ID) || !isLocalOnlyEligible(e, auth.Snapshot()) {
+		if !found || !entryVisible(e, auth, false) || !isLocalOnlyEligible(e, auth.Snapshot()) {
 			return modelObject{}, false
 		}
 		return newLocalOnlyModelObject(e), true
 	}
 	e, found := s.catalog.Get(id)
-	if !found || !e.Exposed || !auth.AllowsModel(e.ID) {
+	if !found || !entryVisible(e, auth, false) {
 		return modelObject{}, false
 	}
 	return modelObjectForKey(e, auth), true
