@@ -32,8 +32,12 @@ type SessionPin struct {
 	TargetID       string    `json:"target_id"`
 	VirtualModelID string    `json:"virtual_model_id,omitempty"`
 	ClassName      string    `json:"class_name,omitempty"`
-	ClassIndex     int       `json:"class_index"` // high-water mark index within complex model classes (-1 if N/A)
+	ClassIndex     int       `json:"class_index"` // index within complex model classes (-1 if N/A)
 	UpdatedAt      time.Time `json:"updated_at"`
+	// Floors maps each complex virtual model the session has been classified in to the
+	// class it last reached there; high_water_mark never classifies below it. It is carried
+	// across turns served by a catch_all, and is never mutated once stored (copy-on-write).
+	Floors map[string]string `json:"floors,omitempty"`
 }
 
 // SessionStore abstracts sticky-session state (in-memory LRU+TTL in v1; pluggable later).
