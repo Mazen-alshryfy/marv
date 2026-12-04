@@ -193,6 +193,7 @@ func cloneVirtualModel(vm *VirtualModel) *VirtualModel {
 		return nil
 	}
 	vc := *vm
+	vc.Capabilities = cloneCapabilities(vm.Capabilities)
 	vc.Route = cloneRouteSpec(vm.Route)
 	vc.Classifier = cloneRouteSpec(vm.Classifier)
 	vc.CatchAll = cloneRouteSpec(vm.CatchAll)

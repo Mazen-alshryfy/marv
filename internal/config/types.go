@@ -388,12 +388,70 @@ type VirtualProvider struct {
 }
 
 type VirtualModel struct {
-	Type              string        `yaml:"type"` // "simple" | "complex"
-	ResponseModelMode string        `yaml:"response_model_mode"`
-	Route             *RouteSpec    `yaml:"route"`
-	Classifier        *RouteSpec    `yaml:"classifier"`
-	CatchAll          *RouteSpec    `yaml:"catch_all"`
-	Classes           []ClassConfig `yaml:"classes"`
+	Type              string `yaml:"type"` // "simple" | "complex"
+	ResponseModelMode string `yaml:"response_model_mode"`
+	// CapabilitiesFrom designates the target whose capabilities this virtual
+	// model inherits for /v1/models and dashboard reporting (routing always
+	// capability-checks each concrete target fail-open, never the virtual model).
+	// Accepts a class name or "catch_all" (complex models only), or a canonical
+	// "<provider>/<model>" reference (real or virtual). Defaults to route.target
+	// for simple models and classes[0].route.target for complex models.
+	CapabilitiesFrom string `yaml:"capabilities_from"`
+	// Capabilities optionally defines or overrides individual capability fields
+	// on top of the inherited target's capabilities (non-nil fields win,
+	// attributed to model_config provenance).
+	Capabilities *Capabilities `yaml:"capabilities"`
+	Route        *RouteSpec    `yaml:"route"`
+	Classifier   *RouteSpec    `yaml:"classifier"`
+	CatchAll     *RouteSpec    `yaml:"catch_all"`
+	Classes      []ClassConfig `yaml:"classes"`
+}
+
+// ResolveCapabilitiesTarget returns the immediate canonical `<provider>/<model>`
+// target from which vm inherits capabilities, or "" if none can be resolved.
+//
+// Resolution order:
+//   - When CapabilitiesFrom is empty: route.target (simple) or
+//     classes[0].route.target (complex).
+//   - When CapabilitiesFrom is set on a complex model: "catch_all" resolves to
+//     catch_all.target, and a matching class name resolves to that class's
+//     route.target.
+//   - Otherwise CapabilitiesFrom is treated as a canonical `<provider>/<model>`
+//     reference (real or virtual).
+func (vm *VirtualModel) ResolveCapabilitiesTarget() string {
+	if vm == nil {
+		return ""
+	}
+	if vm.CapabilitiesFrom == "" {
+		switch vm.Type {
+		case "simple":
+			if vm.Route != nil {
+				return vm.Route.Target
+			}
+		case "complex":
+			if len(vm.Classes) > 0 && vm.Classes[0].Route != nil {
+				return vm.Classes[0].Route.Target
+			}
+		}
+		return ""
+	}
+	if vm.Type == "complex" {
+		if vm.CapabilitiesFrom == "catch_all" {
+			if vm.CatchAll != nil {
+				return vm.CatchAll.Target
+			}
+			return ""
+		}
+		for _, cls := range vm.Classes {
+			if cls.Name == vm.CapabilitiesFrom {
+				if cls.Route != nil {
+					return cls.Route.Target
+				}
+				return ""
+			}
+		}
+	}
+	return vm.CapabilitiesFrom
 }
 
 type RouteSpec struct {
@@ -543,13 +601,20 @@ func (c *Config) ReferencedRealModels() []ModelRef {
 	add(c.Routing.CatchAll)
 
 	for _, vp := range c.VirtualProviders {
+		if vp == nil {
+			continue
+		}
 		for _, vm := range vp.Models {
+			if vm == nil {
+				continue
+			}
 			addRoute(vm.Route)
 			addRoute(vm.Classifier)
 			addRoute(vm.CatchAll)
 			for _, cls := range vm.Classes {
 				addRoute(cls.Route)
 			}
+			add(vm.ResolveCapabilitiesTarget())
 		}
 	}
 

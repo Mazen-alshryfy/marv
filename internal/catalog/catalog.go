@@ -59,6 +59,11 @@ type ModelEntry struct {
 	// CapSources records which layer set each known capability field (see
 	// resolveCaps). Operator-facing only: never serialize it to clients.
 	CapSources config.CapabilityProvenance `json:"capability_sources,omitempty"`
+
+	// CapabilitiesFrom is the canonical `<provider>/<model>` target from which a
+	// virtual model inherits capabilities (empty for real models). Operator-facing
+	// only: never serialize it to /v1/models clients.
+	CapabilitiesFrom string `json:"capabilities_from,omitempty"`
 }
 
 // SlotStats captures live slot utilization for local servers (e.g. llama.cpp /slots).
@@ -779,6 +784,9 @@ func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus,
 	if caps != nil {
 		e.Capabilities = caps
 		e.CapSources = nil
+		if !e.Virtual && cfg != nil {
+			resolveVirtualEntries(cfg, c.models)
+		}
 	}
 	c.ready = true
 }
@@ -1444,28 +1452,154 @@ func (c *Catalog) rebuildEntries() {
 		}
 	}
 
-	// Register virtual models as exposed entries.
+	// Register virtual models as exposed entries, inheriting capabilities and
+	// provenance from their resolved capabilities target (with any explicit
+	// virtual-model capabilities block layered on top).
 	if cfg := c.cfg.Load(); cfg != nil {
-		for vpName, vp := range cfg.VirtualProviders {
-			if vp == nil {
-				continue
-			}
-			for mName := range vp.Models {
-				canon := vpName + "/" + mName
-				next[canon] = &ModelEntry{
-					ID:       canon,
-					Provider: vpName,
-					Virtual:  true,
-					Exposed:  true,
-					Status:   StatusHealthy,
-				}
-			}
-		}
+		resolveVirtualEntries(cfg, next)
 	}
 
 	c.mu.Lock()
 	c.models = next
 	c.mu.Unlock()
+}
+
+// resolveVirtualEntries populates (or refreshes) virtual model entries in
+// models after all real model entries are present. Virtual models form a DAG
+// (enforced by config.Validate); a visiting guard prevents infinite recursion
+// even on unvalidated configs.
+func resolveVirtualEntries(cfg *config.Config, models map[string]*ModelEntry) {
+	type vmSpec struct {
+		provider string
+		vm       *config.VirtualModel
+	}
+	vmByID := make(map[string]vmSpec)
+	vmIDs := make([]string, 0)
+	for vpName, vp := range cfg.VirtualProviders {
+		if vp == nil {
+			continue
+		}
+		for mName, vm := range vp.Models {
+			canon := vpName + "/" + mName
+			vmByID[canon] = vmSpec{provider: vpName, vm: vm}
+			vmIDs = append(vmIDs, canon)
+		}
+	}
+	sort.Strings(vmIDs)
+
+	// Clear existing virtual entries so re-resolution (e.g. after test overrides)
+	// recomputes chained virtual models cleanly rather than reading stale entries.
+	for _, canon := range vmIDs {
+		delete(models, canon)
+	}
+
+	visiting := make(map[string]bool, len(vmIDs))
+	var resolve func(canon string) *ModelEntry
+	resolve = func(canon string) *ModelEntry {
+		if existing, ok := models[canon]; ok {
+			return existing
+		}
+		spec, ok := vmByID[canon]
+		if !ok {
+			return nil
+		}
+		entry := &ModelEntry{
+			ID:       canon,
+			Provider: spec.provider,
+			Virtual:  true,
+			Exposed:  true,
+			Status:   StatusHealthy,
+		}
+		if visiting[canon] {
+			return entry
+		}
+		visiting[canon] = true
+		defer delete(visiting, canon)
+
+		var targetEntry *ModelEntry
+		targetID := spec.vm.ResolveCapabilitiesTarget()
+		if targetID != "" && targetID != canon {
+			if te, ok := models[targetID]; ok {
+				targetEntry = te
+			} else if _, isVM := vmByID[targetID]; isVM {
+				targetEntry = resolve(targetID)
+			}
+		}
+		if targetEntry != nil {
+			entry.CapabilitiesFrom = targetID
+		}
+		entry.Capabilities, entry.CapSources = resolveVirtualCaps(targetEntry, spec.vm)
+		models[canon] = entry
+		return entry
+	}
+
+	for _, canon := range vmIDs {
+		resolve(canon)
+	}
+}
+
+// resolveVirtualCaps merges a virtual model's inherited target capabilities with
+// its own optional capabilities override. Inherited fields keep their original
+// per-field provenance (discovery, embedded_table, provider_default,
+// model_config); fields set directly on the virtual model win and are attributed
+// to SourceModelConfig. If the override sets any token limit, inherited
+// embedded-table token limits are dropped as a set so table limits never mix
+// with operator limits. Returns (nil, nil) when no capability field is known.
+func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Capabilities, config.CapabilityProvenance) {
+	var base *config.Capabilities
+	var prov config.CapabilityProvenance
+	if target != nil && target.Capabilities != nil {
+		base = target.Capabilities.Merge(nil)
+		if len(target.CapSources) > 0 {
+			prov = make(config.CapabilityProvenance, len(target.CapSources))
+			for k, v := range target.CapSources {
+				prov[k] = v
+			}
+		}
+	}
+
+	var override *config.Capabilities
+	if vm != nil {
+		override = vm.Capabilities
+	}
+
+	if base != nil && hasTokenLimit(override) {
+		if prov["context_window"].Kind == config.SourceEmbeddedTable {
+			base.ContextWindow = nil
+			delete(prov, "context_window")
+		}
+		if prov["max_input_tokens"].Kind == config.SourceEmbeddedTable {
+			base.MaxInputTokens = nil
+			delete(prov, "max_input_tokens")
+		}
+		if prov["max_output_tokens"].Kind == config.SourceEmbeddedTable {
+			base.MaxOutputTokens = nil
+			delete(prov, "max_output_tokens")
+		}
+		// If the virtual model overrides context_window without setting
+		// max_input_tokens, drop a stale inherited max_input_tokens that now
+		// exceeds the overridden window or merely mirrored the inherited window
+		// (e.g. llama.cpp / vLLM discovery sets both to n_ctx / max_model_len),
+		// so /v1/models max_input_tokens reflects the overridden window.
+		if override.ContextWindow != nil && override.MaxInputTokens == nil && base.MaxInputTokens != nil {
+			if *base.MaxInputTokens > *override.ContextWindow ||
+				(base.ContextWindow != nil && *base.MaxInputTokens == *base.ContextWindow) {
+				base.MaxInputTokens = nil
+				delete(prov, "max_input_tokens")
+			}
+		}
+	}
+
+	if override != nil {
+		base, prov = base.MergeTraced(prov, override, config.CapabilitySource{Kind: config.SourceModelConfig})
+	}
+	if base == nil || len(base.SetFields()) == 0 {
+		return nil, nil
+	}
+	if len(prov) == 0 {
+		prov = nil
+	}
+	return base, prov
 }
 
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded

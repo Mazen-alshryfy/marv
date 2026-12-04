@@ -314,9 +314,13 @@ func Validate(cfg *Config) error {
 		if vm.ResponseModelMode != "" && vm.ResponseModelMode != "requested" && vm.ResponseModelMode != "upstream" {
 			errs = append(errs, fmt.Errorf("virtual model %q: response_model_mode must be 'requested' or 'upstream'", fullID))
 		}
+		errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("virtual model %q: capabilities", fullID), vm.Capabilities)...)
 		switch vm.Type {
 		case "simple":
 			validateRoute(fullID+".route", vm.Route, false)
+			if vm.CapabilitiesFrom != "" {
+				validateCapabilitiesFrom(fullID, vm, nil, cfg.Providers, vmIndex, &errs)
+			}
 		case "complex":
 			if vm.Classifier == nil || vm.Classifier.Target == "" {
 				errs = append(errs, fmt.Errorf("virtual model %q: complex model requires classifier.target", fullID))
@@ -353,6 +357,9 @@ func Validate(cfg *Config) error {
 				}
 				validateRoute(cCtx+".route", cls.Route, false)
 			}
+			if vm.CapabilitiesFrom != "" {
+				validateCapabilitiesFrom(fullID, vm, seenClassNames, cfg.Providers, vmIndex, &errs)
+			}
 		default:
 			errs = append(errs, fmt.Errorf("virtual model %q: invalid type %q (expected 'simple' or 'complex')", fullID, vm.Type))
 		}
@@ -360,6 +367,9 @@ func Validate(cfg *Config) error {
 
 	// Static DFS cycle detection & max nesting depth over virtual model DAG.
 	if err := validateDAG(vmIndex, cfg.Server.MaxNestingDepth); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateCapabilitiesCycles(vmIndex); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -653,6 +663,93 @@ func validateQueueDepth(path string, def CircuitBreakerPolicy, pool *CircuitBrea
 		errs = append(errs, fmt.Errorf("%s: effective queue_depth_close (%d) must be < queue_depth_open (%d); unset values default to queue_depth_open %d and queue_depth_close = open/2", path, closeAt, open, DefaultQueueDepthOpen))
 	}
 	return errs
+}
+
+// validateCapabilitiesFrom checks VirtualModel.CapabilitiesFrom. Complex models
+// accept "catch_all", any declared class name, or a canonical `<provider>/<model>`
+// target (real or another virtual model). Simple models accept a canonical
+// `<provider>/<model>` target. Self-references are rejected; indirect cycles are
+// caught by validateCapabilitiesCycles.
+func validateCapabilitiesFrom(
+	fullID string,
+	vm *VirtualModel,
+	classNames map[string]struct{},
+	providers map[string]*ProviderConfig,
+	vmIndex map[string]*VirtualModel,
+	errs *[]error,
+) {
+	raw := vm.CapabilitiesFrom
+	if strings.TrimSpace(raw) == "" {
+		*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from must not be whitespace", fullID))
+		return
+	}
+	if vm.Type == "complex" {
+		if raw == "catch_all" {
+			return
+		}
+		if _, ok := classNames[raw]; ok {
+			return
+		}
+	}
+	ref, err := ParseModelRef(raw)
+	if err != nil {
+		if vm.Type == "complex" {
+			*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from %q must be a class name, \"catch_all\", or a valid <provider>/<model> reference", fullID, raw))
+		} else {
+			*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from %q must be a valid <provider>/<model> reference", fullID, raw))
+		}
+		return
+	}
+	if ref.String() == fullID {
+		*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from cannot reference itself", fullID))
+		return
+	}
+	if _, isReal := providers[ref.Provider]; isReal {
+		return
+	}
+	if _, isVirtual := vmIndex[ref.String()]; isVirtual {
+		return
+	}
+	*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from references unknown provider or virtual model %q", fullID, raw))
+}
+
+// validateCapabilitiesCycles detects cycles in the virtual model capability
+// inheritance graph (formed via default targets and/or explicit capabilities_from).
+func validateCapabilitiesCycles(vmIndex map[string]*VirtualModel) error {
+	// 0 = unvisited, 1 = on recursion stack, 2 = acyclic
+	state := make(map[string]int, len(vmIndex))
+
+	var dfs func(node string, path []string) error
+	dfs = func(node string, path []string) error {
+		if state[node] == 1 {
+			cycle := append(append([]string(nil), path...), node)
+			return fmt.Errorf("capability inheritance cycle detected: %s", strings.Join(cycle, " -> "))
+		}
+		if state[node] == 2 {
+			return nil
+		}
+		state[node] = 1
+		path = append(path, node)
+		if vm := vmIndex[node]; vm != nil {
+			next := vm.ResolveCapabilitiesTarget()
+			if _, isVM := vmIndex[next]; isVM {
+				if err := dfs(next, path); err != nil {
+					return err
+				}
+			}
+		}
+		state[node] = 2
+		return nil
+	}
+
+	for id := range vmIndex {
+		if state[id] == 0 {
+			if err := dfs(id, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // knownDialect reports whether d is a wire dialect marv can speak to an upstream.

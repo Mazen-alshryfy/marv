@@ -51,6 +51,28 @@ func TestDashboardCapabilityProvenance(t *testing.T) {
 		t.Fatalf("vllm sources = %+v", vllm.CapabilitySources)
 	}
 
+	// Virtual model inherits target's capabilities + provenance, carries
+	// capabilities_from on both ModelView and VirtualModelView, and stays out
+	// of capability_gaps.
+	vfast := findModel(t, s, "virtual/fast")
+	if vfast.CapabilitiesFrom != "vllm[iapetus]/qwen3.8-7b" {
+		t.Fatalf("virtual/fast capabilities_from = %q, want vllm[iapetus]/qwen3.8-7b", vfast.CapabilitiesFrom)
+	}
+	if vfast.Capabilities == nil || vfast.Capabilities.ContextWindow == nil || *vfast.Capabilities.ContextWindow != 32768 {
+		t.Fatalf("virtual/fast capabilities = %+v", vfast.Capabilities)
+	}
+	if vfast.CapabilitySources["context_window"].Kind != config.SourceDiscovery ||
+		vfast.CapabilitySources["max_output_tokens"].Kind != config.SourceProviderDefault {
+		t.Fatalf("virtual/fast sources = %+v", vfast.CapabilitySources)
+	}
+	if findGap(t, s, "virtual/fast") != nil {
+		t.Fatalf("virtual models must not appear in capability_gaps")
+	}
+	vmFast := findVM(t, s, "virtual/fast")
+	if vmFast.CapabilitiesFrom != "vllm[iapetus]/qwen3.8-7b" {
+		t.Fatalf("VirtualModelView.CapabilitiesFrom = %q, want vllm[iapetus]/qwen3.8-7b", vmFast.CapabilitiesFrom)
+	}
+
 	raw, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)

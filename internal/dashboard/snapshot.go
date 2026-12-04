@@ -461,6 +461,7 @@ func modelViewFromEntry(e *catalog.ModelEntry, referenced map[string]struct{}, p
 		LastChecked:  timePtr(e.LastChecked),
 
 		CapabilitySources: e.CapSources,
+		CapabilitiesFrom:  e.CapabilitiesFrom,
 	}
 }
 
@@ -550,6 +551,7 @@ func buildVirtualModels(snap *router.Snapshot, overridden map[string]bool) ([]Vi
 			Type:              k.vm.Type,
 			ResponseModelMode: k.vm.ResponseModelMode,
 			LocalCapable:      lc,
+			CapabilitiesFrom:  k.vm.ResolveCapabilitiesTarget(),
 			Summary:           make([]string, 0),
 		}
 		switch k.vm.Type {

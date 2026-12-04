@@ -225,13 +225,15 @@ func assertPage(t *testing.T, label string, p modelsPage, wantIDs []string, want
 
 // Expected Anthropic token limits as raw JSON, per model. alpha sets all
 // three limits (max_input_tokens wins over context_window), qwen4-max only
-// context_window (the fallback for max_input_tokens), the rest nothing.
+// context_window (the fallback for max_input_tokens), virtual/medium and
+// virtual/large inherit from their targets, the rest nothing.
 var wantTokenLimits = map[string][2]string{
 	"llamacpp[yoshi]/alpha":            {"30000", "4096"},
 	"llamacpp[yoshi]/bravo":            {"null", "null"},
 	"openrouter/qwen/qwen4-max":        {"131072", "null"},
 	"openrouter/qwen/not-listed-model": {"null", "null"},
-	"virtual/medium":                   {"null", "null"},
+	"virtual/large":                    {"131072", "null"},
+	"virtual/medium":                   {"30000", "4096"},
 }
 
 // assertAnthropicNullables checks the ModelInfo keys that are always present
@@ -480,5 +482,164 @@ func TestGetModel(t *testing.T) {
 			t.Errorf("%s: body %s", tc.path, body)
 		}
 		assertAnthropicNullables(t, tc.wantID, body)
+	}
+}
+
+func TestListAndGetVirtualModelCapabilities(t *testing.T) {
+	vllmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"small-model","max_model_len":65536},{"id":"large-model","max_model_len":262144},{"id":"opaque"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(vllmSrv.Close)
+
+	rawYAML := `
+version: 1
+providers:
+  local:
+    type: vllm
+    dialect: openai
+    local: true
+    base_url: ` + vllmSrv.URL + `
+    discover: true
+    embedded_capabilities: false
+    models:
+      small-model:
+        capabilities:
+          max_output_tokens: 8192
+      large-model:
+        capabilities:
+          max_output_tokens: 32768
+virtual_keys:
+  virtual-only:
+    name: Virtual only
+    key: vk-virtual
+    allowed_models: ["virtual/*"]
+virtual_providers:
+  virtual:
+    models:
+      coder:
+        type: complex
+        capabilities_from: large
+        classifier: { target: local/opaque }
+        catch_all: { target: local/small-model }
+        classes:
+          - name: small
+            signals: ["short"]
+            examples: ["hi"]
+            route: { target: local/small-model }
+          - name: large
+            signals: ["deep"]
+            examples: ["design"]
+            route: { target: local/large-model }
+      coder_default:
+        type: complex
+        classifier: { target: local/opaque }
+        catch_all: { target: local/large-model }
+        classes:
+          - name: small
+            signals: ["short"]
+            examples: ["hi"]
+            route: { target: local/small-model }
+          - name: large
+            signals: ["deep"]
+            examples: ["design"]
+            route: { target: local/large-model }
+      coder_override:
+        type: complex
+        capabilities_from: large
+        capabilities:
+          context_window: 131072
+        classifier: { target: local/opaque }
+        catch_all: { target: local/small-model }
+        classes:
+          - name: small
+            signals: ["short"]
+            examples: ["hi"]
+            route: { target: local/small-model }
+          - name: large
+            signals: ["deep"]
+            examples: ["design"]
+            route: { target: local/large-model }
+      opaque_vm:
+        type: simple
+        route: { target: local/opaque }
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	srv := New(rt, cat, telemetry.New(cfg.Telemetry, nil))
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	t.Cleanup(dataSrv.Close)
+
+	check := func(id string, body []byte, wantIn, wantOut string, wantHasCaps bool) {
+		t.Helper()
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("%s: decode: %v", id, err)
+		}
+		if got := string(m["max_input_tokens"]); got != wantIn {
+			t.Errorf("%s: max_input_tokens = %s, want %s", id, got, wantIn)
+		}
+		if got := string(m["max_tokens"]); got != wantOut {
+			t.Errorf("%s: max_tokens = %s, want %s", id, got, wantOut)
+		}
+		_, hasCaps := m["marv_capabilities"]
+		if hasCaps != wantHasCaps {
+			t.Errorf("%s: marv_capabilities present=%v, want %v (body=%s)", id, hasCaps, wantHasCaps, body)
+		}
+		// Never leak operator-only provenance or backing target IDs to /v1/models clients.
+		for _, forbidden := range []string{"capabilities_from", "marv_capabilities_from", "capability_sources"} {
+			if _, leaked := m[forbidden]; leaked {
+				t.Errorf("%s: leaked operator field %q in /v1/models response", id, forbidden)
+			}
+		}
+	}
+
+	// Verify both GET /v1/models and GET /v1/models/{id}.
+	p := listModels(t, dataSrv.URL, "vk-virtual", "")
+	byID := make(map[string]json.RawMessage, len(p.Data))
+	for _, raw := range p.Data {
+		var hdr struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &hdr)
+		byID[hdr.ID] = raw
+	}
+
+	expectations := []struct {
+		id          string
+		wantIn      string
+		wantOut     string
+		wantHasCaps bool
+	}{
+		{"virtual/coder", "262144", "32768", true},
+		{"virtual/coder_default", "65536", "8192", true},
+		{"virtual/coder_override", "131072", "32768", true},
+		{"virtual/opaque_vm", "null", "null", false},
+	}
+	for _, exp := range expectations {
+		if raw, ok := byID[exp.id]; !ok {
+			t.Fatalf("missing %s from GET /v1/models", exp.id)
+		} else {
+			check(exp.id+" (list)", raw, exp.wantIn, exp.wantOut, exp.wantHasCaps)
+		}
+		code, body := getJSON(t, dataSrv.URL+"/v1/models/"+exp.id, bearer("vk-virtual"))
+		if code != http.StatusOK {
+			t.Fatalf("GET /v1/models/%s: status %d body %s", exp.id, code, body)
+		}
+		check(exp.id+" (get)", body, exp.wantIn, exp.wantOut, exp.wantHasCaps)
 	}
 }
