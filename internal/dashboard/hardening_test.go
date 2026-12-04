@@ -838,12 +838,12 @@ func TestDashboardMetricsStatusZeroAndNoAliasDoubleCounting(t *testing.T) {
 func TestDashboardSnapshotEdgeCases(t *testing.T) {
 	t.Run("missingCapabilities handles nil caps without panicking", func(t *testing.T) {
 		gaps := missingCapabilities("openai", nil)
-		if len(gaps) != 7 {
-			t.Fatalf("expected 7 missing attrs for nil caps, got %d: %+v", len(gaps), gaps)
+		if len(gaps) != 8 {
+			t.Fatalf("expected 8 missing attrs for nil caps, got %d: %+v", len(gaps), gaps)
 		}
 		llamaGaps := missingCapabilities("llamacpp", nil)
-		if len(llamaGaps) != 7 {
-			t.Fatalf("expected 7 missing attrs for llamacpp nil caps, got %d", len(llamaGaps))
+		if len(llamaGaps) != 8 {
+			t.Fatalf("expected 8 missing attrs for llamacpp nil caps, got %d", len(llamaGaps))
 		}
 	})
 

@@ -11,6 +11,7 @@ import (
 
 	"cel.dev/cel-go/cel"
 	"github.com/gobwas/glob"
+	"github.com/mwpastore/marv/internal/thinking"
 )
 
 // Validate performs full static validation on a decoded Config, including:
@@ -77,6 +78,13 @@ func Validate(cfg *Config) error {
 		if p == nil {
 			errs = append(errs, fmt.Errorf("provider %q must not be empty", id))
 			continue
+		}
+		errs = append(errs, validateCapabilityLevels(fmt.Sprintf("provider %q: default_capabilities", id), p.DefaultCapabilities)...)
+		for m, mv := range p.Models {
+			if mv == nil {
+				continue
+			}
+			errs = append(errs, validateCapabilityLevels(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
 		}
 		if to, ok := renamedProviderTypes[p.Type]; ok {
 			errs = append(errs, fmt.Errorf("provider %q: type %q was renamed to %q", id, p.Type, to))
@@ -373,6 +381,21 @@ const (
 // All checks fail closed: an enabled dashboard requires an explicit public
 // origin, GitHub OAuth credentials, a high-entropy session-encryption secret,
 // bounded session_ttl, and at least one explicit allow-list entry.
+// validateCapabilityLevels rejects thinking_levels entries that are not
+// canonical thinking-level names (see internal/thinking for the scale).
+func validateCapabilityLevels(path string, caps *Capabilities) []error {
+	if caps == nil || caps.ThinkingLevels == nil {
+		return nil
+	}
+	if _, err := thinking.Normalize(caps.ThinkingLevels); err != nil {
+		return []error{fmt.Errorf("%s: %w", path, err)}
+	}
+	if len(caps.ThinkingLevels) == 0 {
+		return []error{fmt.Errorf("%s: thinking_levels must not be empty (omit it to leave the level set unknown)", path)}
+	}
+	return nil
+}
+
 func validateDashboard(d DashboardConfig, hasPlaceholderEnv bool) error {
 	var errs []error
 

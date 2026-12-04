@@ -10,7 +10,7 @@ func TestCapabilitiesSetFields(t *testing.T) {
 	if got := (*Capabilities)(nil).SetFields(); got != nil {
 		t.Fatalf("nil caps: want no fields, got %v", got)
 	}
-	all := &Capabilities{Vision: &b, Tools: &b, StructuredOutputs: &b, Reasoning: &b, ContextWindow: &n, MaxInputTokens: &n, MaxOutputTokens: &n}
+	all := &Capabilities{Vision: &b, Tools: &b, StructuredOutputs: &b, Reasoning: &b, ThinkingLevels: []string{"low"}, ContextWindow: &n, MaxInputTokens: &n, MaxOutputTokens: &n}
 	if got := all.SetFields(); !reflect.DeepEqual(got, CapabilityFields) {
 		t.Fatalf("all set: want %v, got %v", CapabilityFields, got)
 	}

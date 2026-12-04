@@ -170,6 +170,7 @@ func cloneCapabilities(c *Capabilities) *Capabilities {
 		Tools:             cloneBoolPtr(c.Tools),
 		StructuredOutputs: cloneBoolPtr(c.StructuredOutputs),
 		Reasoning:         cloneBoolPtr(c.Reasoning),
+		ThinkingLevels:    append([]string(nil), c.ThinkingLevels...),
 		ContextWindow:     cloneIntPtr(c.ContextWindow),
 		MaxInputTokens:    cloneIntPtr(c.MaxInputTokens),
 		MaxOutputTokens:   cloneIntPtr(c.MaxOutputTokens),

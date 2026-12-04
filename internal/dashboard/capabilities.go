@@ -4,7 +4,7 @@ import "github.com/mwpastore/marv/internal/config"
 
 // missingCapabilities lists the nil (unknown) capability attributes for a model
 // with each attribute classified as auto-discoverable for the provider type or
-// manual-config-only. A nil caps pointer reports all 7 attributes as missing.
+// manual-config-only. A nil caps pointer reports all 8 attributes as missing.
 func missingCapabilities(providerType string, caps *config.Capabilities) []AttrGap {
 	checks := []struct {
 		name    string
@@ -14,6 +14,7 @@ func missingCapabilities(providerType string, caps *config.Capabilities) []AttrG
 		{"tools", caps == nil || caps.Tools == nil},
 		{"structured_outputs", caps == nil || caps.StructuredOutputs == nil},
 		{"reasoning", caps == nil || caps.Reasoning == nil},
+		{"thinking_levels", caps == nil || caps.ThinkingLevels == nil},
 		{"context_window", caps == nil || caps.ContextWindow == nil},
 		{"max_input_tokens", caps == nil || caps.MaxInputTokens == nil},
 		{"max_output_tokens", caps == nil || caps.MaxOutputTokens == nil},

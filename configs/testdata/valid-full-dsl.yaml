@@ -73,6 +73,7 @@ providers:
           tools: true
           structured_outputs: true
           reasoning: true
+          thinking_levels: [low, medium, high]
           context_window: 200000
           max_input_tokens: 180000
           max_output_tokens: 32000

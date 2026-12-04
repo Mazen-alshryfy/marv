@@ -29,7 +29,7 @@ func TestDashboardCapabilityProvenance(t *testing.T) {
 	if len(gap.TableAttrs) != 6 || gap.TableAttrs[0].Name != "vision" || gap.TableAttrs[0].Rule != "claude-sonnet-5-5" || gap.TableAttrs[0].URL == "" {
 		t.Fatalf("sonnet table attrs = %+v", gap.TableAttrs)
 	}
-	if len(gap.MissingAttrs) != 1 || gap.MissingAttrs[0].Name != "max_input_tokens" {
+	if len(gap.MissingAttrs) != 2 || gap.MissingAttrs[0].Name != "thinking_levels" || gap.MissingAttrs[1].Name != "max_input_tokens" {
 		t.Fatalf("sonnet missing attrs = %+v", gap.MissingAttrs)
 	}
 
