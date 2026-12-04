@@ -1,12 +1,15 @@
 package catalog
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -62,6 +65,13 @@ type SlotStats struct {
 	UpdatedAt time.Time
 }
 
+// QueueStats captures live request queue depth for local servers (e.g. vLLM /metrics).
+type QueueStats struct {
+	Waiting   int
+	Running   int
+	UpdatedAt time.Time
+}
+
 func (s SlotStats) Utilization() float64 {
 	if s.Total <= 0 {
 		return 0
@@ -91,6 +101,8 @@ type providerRuntime struct {
 	discovered        map[string]*discoveredModel // raw upstream ID -> info
 	modelHealth       map[string]*modelRuntimeHealth
 	slots             SlotStats
+	queue             QueueStats
+	hasQueue          bool
 	keyIndex          uint64
 	keyBackoffUntil   []time.Time
 	keyQuarantined    []bool
@@ -524,6 +536,29 @@ func (c *Catalog) SetProviderSlotsForTest(providerID string, stats SlotStats) {
 	pr.mu.Unlock()
 }
 
+// ProviderQueue returns the latest polled queue depth for a local provider (e.g. vLLM /metrics), if known.
+func (c *Catalog) ProviderQueue(providerID string) (QueueStats, bool) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return QueueStats{}, false
+	}
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+	return pr.queue, pr.hasQueue
+}
+
+// SetProviderQueueForTest lets tests seed deterministic queue-depth statistics for a provider.
+func (c *Catalog) SetProviderQueueForTest(providerID string, stats QueueStats) {
+	pr, ok := c.providers[providerID]
+	if !ok {
+		return
+	}
+	pr.mu.Lock()
+	pr.queue = stats
+	pr.hasQueue = true
+	pr.mu.Unlock()
+}
+
 // SelectKey returns the next healthy upstream API key for a provider (empty string for keyless).
 func (c *Catalog) SelectKey(providerID string) string {
 	k, _ := c.SelectKeyWithIndex(providerID)
@@ -759,8 +794,10 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		return
 	}
 
-	// Optional zero-cost local metadata probes for llama.cpp / strata.
+	// Optional zero-cost local metadata probes for llama.cpp / strata and vLLM.
 	var slots SlotStats
+	var queue QueueStats
+	hasQueue := false
 	if pr.cfg.Local && (pr.cfg.Type == "llamacpp" || pr.cfg.Type == "strata") {
 		if propsCaps, totalSlots := c.probeLlamaProps(ctx, pr); propsCaps != nil {
 			for _, dm := range discovered {
@@ -773,6 +810,12 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		}
 		if liveSlots, ok := c.probeLlamaSlots(ctx, pr); ok {
 			slots = liveSlots
+		}
+	}
+	if pr.cfg.Local && pr.cfg.Type == "vllm" {
+		if qStats, ok := c.probeVLLMMetrics(ctx, pr); ok {
+			queue = qStats
+			hasQueue = true
 		}
 	}
 
@@ -789,6 +832,10 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	}
 	if slots.Total > 0 {
 		pr.slots = slots
+	}
+	if hasQueue {
+		pr.queue = queue
+		pr.hasQueue = true
 	}
 	pr.mu.Unlock()
 }
@@ -948,6 +995,124 @@ func (c *Catalog) probeLlamaSlots(ctx context.Context, pr *providerRuntime) (Slo
 		}
 	}
 	return SlotStats{Total: len(rawSlots), Busy: busy, UpdatedAt: time.Now()}, len(rawSlots) > 0
+}
+
+// probeVLLMMetrics polls vLLM's zero-cost Prometheus /metrics endpoint for live queue depth
+// (`vllm:num_requests_waiting` and `vllm:num_requests_running`). Failures are ignored cleanly
+// so vLLM deployments that do not expose /metrics keep working without degradation.
+func (c *Catalog) probeVLLMMetrics(ctx context.Context, pr *providerRuntime) (QueueStats, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/metrics", nil)
+	if err != nil {
+		return QueueStats{}, false
+	}
+	if key := c.SelectKey(pr.id); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return QueueStats{}, false
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return QueueStats{}, false
+	}
+	waiting, running, ok := parseVLLMMetrics(body)
+	if !ok {
+		return QueueStats{}, false
+	}
+	return QueueStats{
+		Waiting:   waiting,
+		Running:   running,
+		UpdatedAt: time.Now(),
+	}, true
+}
+
+// parseVLLMMetrics extracts and sums `vllm:num_requests_waiting` and `vllm:num_requests_running`
+// gauges from Prometheus text exposition format.
+func parseVLLMMetrics(body []byte) (waiting int, running int, ok bool) {
+	var waitingSum, runningSum float64
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	// Allow long label sets on Prometheus lines.
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		name, val, parsed := parsePromSampleLine(line)
+		if !parsed || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+			continue
+		}
+		switch name {
+		case "vllm:num_requests_waiting", "vllm_num_requests_waiting":
+			waitingSum += val
+			ok = true
+		case "vllm:num_requests_running", "vllm_num_requests_running":
+			runningSum += val
+		}
+	}
+	if !ok {
+		return 0, 0, false
+	}
+	return int(math.Round(waitingSum)), int(math.Round(runningSum)), true
+}
+
+func parsePromSampleLine(line string) (name string, val float64, ok bool) {
+	// Format: metric_name[{label="val",...}] <value> [timestamp]
+	i := 0
+	for i < len(line) && line[i] != '{' && line[i] != ' ' && line[i] != '\t' {
+		i++
+	}
+	if i == 0 || i >= len(line) {
+		return "", 0, false
+	}
+	name = line[:i]
+	rest := line[i:]
+	if rest[0] == '{' {
+		// Scan to matching '}' respecting quoted label values and escapes.
+		inQuote := false
+		escaped := false
+		closeIdx := -1
+		for j := 1; j < len(rest); j++ {
+			ch := rest[j]
+			if inQuote {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					inQuote = false
+				}
+				continue
+			}
+			if ch == '"' {
+				inQuote = true
+			} else if ch == '}' {
+				closeIdx = j
+				break
+			}
+		}
+		if closeIdx < 0 {
+			return "", 0, false
+		}
+		rest = rest[closeIdx+1:]
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return "", 0, false
+	}
+	f, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return name, f, true
 }
 
 func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {

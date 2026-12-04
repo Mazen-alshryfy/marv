@@ -44,6 +44,10 @@ func Validate(cfg *Config) error {
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
 	}
+	errs = append(errs, validateCircuitBreakerPolicy("circuit_breakers.default", cfg.CircuitBreakers.Default)...)
+	for poolName, pol := range cfg.CircuitBreakers.Pools {
+		errs = append(errs, validateCircuitBreakerPolicy(fmt.Sprintf("circuit_breakers.pools.%s", poolName), pol)...)
+	}
 	if len(cfg.VirtualKeys) == 0 && !cfg.Server.AllowAnonymous {
 		errs = append(errs, fmt.Errorf("no virtual_keys configured; define at least one virtual_key or set server.allow_anonymous: true to explicitly allow unauthenticated access"))
 	}
@@ -563,4 +567,20 @@ func validateDAG(vmIndex map[string]*VirtualModel, maxDepth int) error {
 		}
 	}
 	return nil
+}
+
+func validateCircuitBreakerPolicy(path string, p CircuitBreakerPolicy) []error {
+	var errs []error
+	if p.QueueDepthOpen < 0 {
+		errs = append(errs, fmt.Errorf("%s.queue_depth_open must be >= 0, got %d", path, p.QueueDepthOpen))
+	}
+	if p.QueueDepthClose != nil {
+		if *p.QueueDepthClose < 0 {
+			errs = append(errs, fmt.Errorf("%s.queue_depth_close must be >= 0, got %d", path, *p.QueueDepthClose))
+		}
+		if p.QueueDepthOpen > 0 && *p.QueueDepthClose > p.QueueDepthOpen {
+			errs = append(errs, fmt.Errorf("%s.queue_depth_close (%d) must be <= queue_depth_open (%d)", path, *p.QueueDepthClose, p.QueueDepthOpen))
+		}
+	}
+	return errs
 }

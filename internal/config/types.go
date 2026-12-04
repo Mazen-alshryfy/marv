@@ -138,6 +138,8 @@ type CircuitBreakerPolicy struct {
 	TTFTPer1kTokens      Duration `yaml:"ttft_per_1k_tokens"`
 	SlotUtilizationOpen  float64  `yaml:"slot_utilization_open"`
 	SlotUtilizationClose float64  `yaml:"slot_utilization_close"`
+	QueueDepthOpen       int      `yaml:"queue_depth_open"`
+	QueueDepthClose      *int     `yaml:"queue_depth_close"`
 	ConsecutiveErrors    int      `yaml:"consecutive_errors"`
 	Cooldown             Duration `yaml:"cooldown"`
 }

@@ -37,6 +37,7 @@ const (
 var (
 	errStreamIdleTimeout = errors.New("upstream SSE stream idle timeout exceeded")
 	errTTFTTimeout       = errors.New("upstream time-to-first-token timeout exceeded")
+	errContextOverflow   = errors.New("upstream context window exceeded")
 	errModelKeyNotFound  = errors.New("top-level model field not found")
 	errDuplicateJSONKey  = errors.New("duplicate top-level JSON key")
 )
@@ -523,7 +524,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
-			isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
+			isSSE := upResp.StatusCode != http.StatusBadRequest &&
+				strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 			if isSSE {
 				// Hold downstream commit until the first SSE `data:` line arrives within the pre-commit
 				// TTFT deadline so a stalled first token can still fall back cleanly instead of writing
@@ -620,14 +622,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				lastErr = errTTFTTimeout
 				break
 			}
-			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
-				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
-				s.router.CommitSessionPin(dec, cand.CanonicalID)
-			}
-			rec.UpstreamProvider = cand.ProviderID
-			rec.UpstreamModel = cand.UpstreamModel
-			rec.StatusCode = upResp.StatusCode
-
 			// Non-SSE response: read with strict error + size-cap verification BEFORE writing status 200!
 			respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, maxResponseBodyBytes+1))
 			upResp.Body.Close()
@@ -655,6 +649,26 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
 				return
 			}
+
+			// Context-overflow 400s (spec §2.3 / §2.6) trigger pre-first-byte fallback to the
+			// next candidate without penalizing model health, API keys, or circuit breakers.
+			if upResp.StatusCode == http.StatusBadRequest && isContextOverflowError(respBody) {
+				lastRespStatus = upResp.StatusCode
+				lastRespBody = respBody
+				lastRespHeaders = upResp.Header.Clone()
+				lastErr = errContextOverflow
+				candOutcome = router.OutcomeNeutral
+				candFailReason = ""
+				break
+			}
+
+			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+				s.router.CommitSessionPin(dec, cand.CanonicalID)
+			}
+			rec.UpstreamProvider = cand.ProviderID
+			rec.UpstreamModel = cand.UpstreamModel
+			rec.StatusCode = upResp.StatusCode
 			// Non-streaming total latency is not first-token latency; pass 0 for TTFT breaker evaluation.
 			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
 			releaseBreaker(0, router.OutcomeSuccess, "")
@@ -835,6 +849,9 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 }
 
 func fallbackReason(status int, err error) string {
+	if errors.Is(err, errContextOverflow) {
+		return "context_overflow"
+	}
 	if status > 0 {
 		return strconv.Itoa(status)
 	}
@@ -845,6 +862,101 @@ func fallbackReason(status int, err error) string {
 		return "transport_error"
 	}
 	return "fallback"
+}
+
+// isContextOverflowError reports whether an upstream HTTP 400 body indicates that the
+// prompt (plus requested max output tokens) exceeded the model's context window. It is
+// intentionally specific so ordinary client 400s (invalid JSON, bad parameters, schema
+// errors) are relayed verbatim without falling back.
+func isContextOverflowError(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	const maxInspect = 4096
+	sample := body
+	if len(sample) > maxInspect {
+		sample = sample[:maxInspect]
+	}
+
+	var env struct {
+		Error *struct {
+			Code    any    `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Code    any    `json:"code"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	var msgBuilder strings.Builder
+	if json.Unmarshal(body, &env) == nil {
+		checkCodeType := func(code any, typ string) bool {
+			if s, ok := code.(string); ok {
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "context_length_exceeded", "context_window_exceeded", "exceed_context_size_error":
+					return true
+				}
+			}
+			switch strings.ToLower(strings.TrimSpace(typ)) {
+			case "context_length_exceeded", "context_window_exceeded", "exceed_context_size_error":
+				return true
+			}
+			return false
+		}
+		if env.Error != nil {
+			if checkCodeType(env.Error.Code, env.Error.Type) {
+				return true
+			}
+			msgBuilder.WriteString(env.Error.Message)
+		}
+		if checkCodeType(env.Code, env.Type) {
+			return true
+		}
+		if env.Message != "" {
+			if msgBuilder.Len() > 0 {
+				msgBuilder.WriteByte(' ')
+			}
+			msgBuilder.WriteString(env.Message)
+		}
+		if env.Detail != "" {
+			if msgBuilder.Len() > 0 {
+				msgBuilder.WriteByte(' ')
+			}
+			msgBuilder.WriteString(env.Detail)
+		}
+	}
+
+	text := strings.ToLower(msgBuilder.String())
+	if text == "" {
+		text = strings.ToLower(string(sample))
+	}
+
+	// Well-known error phrases across OpenAI, Anthropic, vLLM, llama.cpp, OpenRouter, and Strata.
+	for _, pat := range []string{
+		"context_length_exceeded",
+		"exceed_context_size_error",
+		"maximum context length",
+		"exceeds the available context size",
+		"exceeds the context size",
+		"exceeds maximum context",
+		"exceeds the model's maximum context",
+		"prompt is too long",
+		"input is too long",
+		"exceed context limit",
+		"exceeds context limit",
+		"exceeds the context window",
+		"exceeds context window",
+		"context window exceeded",
+		"context length exceeded",
+		"maximum number of tokens",
+		"too many tokens",
+	} {
+		if strings.Contains(text, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 // ttftDeadline cancels an upstream attempt if no first event arrives in time. Stop reports
