@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"slices"
@@ -34,15 +35,19 @@ type capabilitySupport struct {
 }
 
 // lenientInt decodes an optionally published JSON number without ever failing
-// the enclosing decode: integral values (including exponent notation like 1e6)
-// come through as n > 0, while strings, nulls, objects and non-integral
-// floats leave zero, which callers treat as "not stated".
+// the enclosing decode: integral values in (0, MaxInt32] (including exponent
+// notation like 1e6) come through as n, while strings, nulls, objects,
+// non-integral floats and anything beyond MaxInt32 leave zero, which callers
+// treat as "not stated". The upper bound is not cosmetic: no token limit
+// reaches 2^31, and casting an out-of-range float to int is
+// implementation-defined, so the bound makes "never produces garbage" true by
+// construction on every platform.
 type lenientInt int
 
 func (l *lenientInt) UnmarshalJSON(data []byte) error {
 	var f float64
 	if err := json.Unmarshal(data, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) &&
-		f > 0 && f == math.Trunc(f) {
+		f > 0 && f <= math.MaxInt32 && f == math.Trunc(f) {
 		*l = lenientInt(f)
 	} else {
 		*l = 0
@@ -50,13 +55,16 @@ func (l *lenientInt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// tryDecodeLenient decodes raw JSON into v, tolerating absence and any shape
-// mismatch by leaving v untouched and returning false.
+// tryDecodeLenient decodes raw JSON into v, tolerating absence, an explicit
+// JSON null (which unmarshals into structs as a successful no-op, and would
+// otherwise read as "stated") and any shape mismatch by leaving v untouched
+// and returning false.
 func tryDecodeLenient(raw []byte, v any) bool {
-	if len(raw) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return false
 	}
-	return json.Unmarshal(raw, v) == nil
+	return json.Unmarshal(trimmed, v) == nil
 }
 
 // anthropicModelCapabilitiesWire mirrors the subset of Anthropic's
@@ -153,7 +161,11 @@ type openRouterReasoning struct {
 //   - Anthropic capabilities.image_input / structured_outputs / thinking
 //     .supported -> Vision / StructuredOutputs / Reasoning; capabilities.effort
 //     per-level flags (gated on effort.supported) -> ThinkingLevels;
-//   - OpenRouter top-level context_length -> ContextWindow ONLY.
+//   - OpenRouter top-level context_length -> ContextWindow ONLY. The window
+//     and input maximum always come from ONE stated source, resolved in the
+//     fixed order max_model_len > Anthropic max_input_tokens > OpenRouter
+//     context_length (first stated wins; the pair is set together or not at
+//     all), so one entry never mixes two sources into one limit pair.
 //     top_provider.max_completion_tokens is deliberately NOT mapped: it
 //     describes a single endpoint whose fan-out marv does not see, and 124 of
 //     474 live entries carry a value synthesized as exactly 0.9 x the window —
@@ -180,19 +192,36 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 	caps := &config.Capabilities{}
 	stated := false
 
-	if item.MaxModelLen > 0 {
+	// Window + input maximum: exactly one stated source, fixed precedence
+	// (PR #72 review): a local server's served window (max_model_len) outranks
+	// Anthropic's stated input window, which outranks a generic
+	// context_length — on hosts without max_model_len a bare context_length
+	// often means the TRAINED context rather than the served window.
+	switch {
+	case item.MaxModelLen > 0:
 		n := item.MaxModelLen
 		caps.ContextWindow = &n
 		caps.MaxInputTokens = &n
 		stated = true
+	default:
+		var maxIn lenientInt
+		var anthropicInOK bool
+		if tryDecodeLenient(item.MaxInputTokens, &maxIn) && maxIn > 0 {
+			anthropicInOK = true
+		}
+		if anthropicInOK {
+			n := int(maxIn)
+			caps.ContextWindow = &n
+			caps.MaxInputTokens = &n
+			stated = true
+		} else if item.ContextLength > 0 {
+			n := int(item.ContextLength)
+			caps.ContextWindow = &n
+			stated = true
+		}
 	}
-	var maxIn lenientInt
-	if tryDecodeLenient(item.MaxInputTokens, &maxIn) && maxIn > 0 {
-		n := int(maxIn)
-		caps.ContextWindow = &n
-		caps.MaxInputTokens = &n
-		stated = true
-	}
+	// Output cap is its own concept and maps independently of the window
+	// source.
 	var maxOut lenientInt
 	if tryDecodeLenient(item.MaxTokens, &maxOut) && maxOut > 0 {
 		n := int(maxOut)
@@ -248,12 +277,7 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 
 	// top_provider is deliberately unread: its max_completion_tokens is
 	// endpoint-scoped and often synthesized, and reading its context_length
-	// would mix sources with the model-wide figure below (see doc comment).
-	if item.ContextLength > 0 {
-		n := int(item.ContextLength)
-		caps.ContextWindow = &n
-		stated = true
-	}
+	// would mix sources with the model-wide figure above (see doc comment).
 	if len(item.Architecture) > 0 {
 		var arch openRouterArchitecture
 		if tryDecodeLenient(item.Architecture, &arch) && len(arch.InputModalities) > 0 {
@@ -284,16 +308,22 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 			}
 		}
 	}
+	// The reasoning object alone does NOT assert support (mere presence is not
+	// a positive statement — {"mandatory":false} or {"supported":false} would
+	// flip it optimistic against a table/config false). Only the one
+	// genuinely positive sub-statement implies it: a non-empty
+	// supported_efforts, which is also exactly the case where levels would
+	// otherwise be set with reasoning unknown.
 	if len(item.Reasoning) > 0 {
 		var reasoning openRouterReasoning
 		if tryDecodeLenient(item.Reasoning, &reasoning) {
-			if caps.Reasoning == nil {
-				v := true
-				caps.Reasoning = &v
-			}
-			stated = true
 			if levels := canonicalThinkingLevels(reasoning.SupportedEfforts); len(levels) > 0 {
+				if caps.Reasoning == nil {
+					v := true
+					caps.Reasoning = &v
+				}
 				caps.ThinkingLevels = levels
+				stated = true
 			}
 		}
 	}

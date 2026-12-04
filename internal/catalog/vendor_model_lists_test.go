@@ -100,6 +100,11 @@ func TestParseModelsResponseForeignShapesDegradeFieldOnly(t *testing.T) {
 		`{"data":[{"id":"m","architecture":"transformer"}]}`,
 		`{"data":[{"id":"m","context_length":"32768"}]}`,
 		`{"data":[{"id":"m","supported_parameters":"tools"}]}`,
+		`{"data":[{"id":"m","reasoning":null}]}`,
+		`{"data":[{"id":"m","reasoning":{}}]}`,
+		`{"data":[{"id":"m","reasoning":{"supported":false},"capabilities":{"image_input":{"supported":true}}}]}`,
+		`{"data":[{"id":"m","max_tokens":1e300}]}`,
+		`{"data":[{"id":"m","max_input_tokens":2147483648}]}`,
 		`{"data":[{"id":"m","reasoning":true}]}`,
 		`{"data":[{"id":"m","top_provider":"none"},{"id":"n","context_length":100}]}`,
 		`{"data":[{"id":"m","capabilities":{"image_input":"yes","thinking":{"supported":"maybe"},"effort":7}}]}`,
@@ -224,6 +229,102 @@ func TestParseOpenRouterModelsResponseMapping(t *testing.T) {
 	// A bare entry with nothing stated maps to no capabilities at all.
 	if models["bare/entry"].capabilities != nil {
 		t.Fatalf("expected nil capabilities for bare entry, got %+v", models["bare/entry"].capabilities)
+	}
+}
+
+// A reasoning OBJECT present does not assert support: mere presence is not a
+// positive statement ({"mandatory":false} appears on OpenRouter models with no
+// reasoning parameter today). Only non-empty supported_efforts implies it.
+func TestReasoningObjectAloneDoesNotAssertSupport(t *testing.T) {
+	for name, body := range map[string]string{
+		"null":       `{"data":[{"id":"m","reasoning":null}]}`,
+		"empty":      `{"data":[{"id":"m","reasoning":{}}]}`,
+		"says-false": `{"data":[{"id":"m","reasoning":{"supported":false},"mandatory":false}]}`,
+		"no-efforts": `{"data":[{"id":"m","reasoning":{"default_enabled":true}}]}`,
+	} {
+		models, _, _, err := parseModelsResponse([]byte(body))
+		if err != nil {
+			t.Fatalf("%s: parse: %v", name, err)
+		}
+		caps := models["m"].capabilities
+		if caps != nil && (caps.Reasoning != nil || caps.ThinkingLevels != nil) {
+			t.Errorf("%s: reasoning asserted without a positive statement: %+v", name, caps)
+		}
+	}
+
+	// The one positive sub-statement DOES imply support, together with its levels.
+	models, _, _, err := parseModelsResponse([]byte(
+		`{"data":[{"id":"m","reasoning":{"supported_efforts":["high","medium"]}}]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	caps := models["m"].capabilities
+	if caps == nil || caps.Reasoning == nil || !*caps.Reasoning {
+		t.Fatalf("supported_efforts must imply reasoning, got %+v", caps)
+	}
+	if got := strings.Join(caps.ThinkingLevels, ","); got != "medium,high" {
+		t.Errorf("levels = %q, want medium,high", got)
+	}
+}
+
+// Window + input maximum come from exactly one source per entry, in the fixed
+// order max_model_len > Anthropic max_input_tokens > OpenRouter context_length
+// (PR #72 review). The reviewer's exact repro pairs must resolve the served /
+// stated figure, never mix two sources into one pair.
+func TestWindowPrecedenceSingleSource(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		window      int
+		inputTokens *int
+	}{
+		{"vllm beats anthropic input",
+			`{"data":[{"id":"m","max_model_len":32768,"max_input_tokens":200000}]}`,
+			32768, ptr(32768)},
+		{"vllm beats context_length",
+			`{"data":[{"id":"m","max_model_len":32768,"context_length":131072}]}`,
+			32768, ptr(32768)},
+		{"anthropic input beats context_length",
+			`{"data":[{"id":"m","max_input_tokens":200000,"context_length":131072}]}`,
+			200000, ptr(200000)},
+		{"context_length alone states window only",
+			`{"data":[{"id":"m","context_length":131072}]}`,
+			131072, nil},
+	}
+	for _, tc := range cases {
+		models, _, _, err := parseModelsResponse([]byte(tc.body))
+		if err != nil {
+			t.Fatalf("%s: parse: %v", tc.name, err)
+		}
+		caps := models["m"].capabilities
+		if caps == nil || caps.ContextWindow == nil || *caps.ContextWindow != tc.window {
+			t.Errorf("%s: window = %+v, want %d", tc.name, caps, tc.window)
+			continue
+		}
+		if tc.inputTokens == nil {
+			if caps.MaxInputTokens != nil {
+				t.Errorf("%s: input maximum must stay unstated, got %d", tc.name, *caps.MaxInputTokens)
+			}
+		} else if caps.MaxInputTokens == nil || *caps.MaxInputTokens != *tc.inputTokens {
+			t.Errorf("%s: input maximum = %+v, want %d", tc.name, caps.MaxInputTokens, *tc.inputTokens)
+		}
+	}
+}
+
+// Out-of-range numbers are rejected by construction, not by platform luck.
+func TestLenientIntUpperBound(t *testing.T) {
+	for _, body := range [...]string{
+		`{"data":[{"id":"m","max_tokens":1e300}]}`,
+		`{"data":[{"id":"m","max_input_tokens":2147483648}]}`,
+		`{"data":[{"id":"m","context_length":9.3e18}]}`,
+	} {
+		models, _, _, err := parseModelsResponse([]byte(body))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if caps := models["m"].capabilities; caps != nil {
+			t.Errorf("%s: out-of-range number mapped: %+v", body, caps)
+		}
 	}
 }
 
