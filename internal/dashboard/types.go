@@ -136,6 +136,11 @@ type ModelView struct {
 	Capabilities *config.Capabilities `json:"capabilities,omitempty"`
 	MissingAttrs []AttrGap            `json:"missing_attrs,omitempty"`
 	Metrics      *ModelMetrics        `json:"metrics,omitempty"`
+
+	// CapabilitySources says which layer set each known capability: the
+	// embedded table (with its rule and source URL), provider
+	// default_capabilities, discovery, or per-model config.
+	CapabilitySources config.CapabilityProvenance `json:"capability_sources,omitempty"`
 }
 
 // AttrGap is a capability attribute that is unknown (nil) for a model and may
@@ -233,6 +238,17 @@ type ModelCapabilityGap struct {
 	Provider     string    `json:"provider"`
 	ProviderType string    `json:"provider_type"`
 	MissingAttrs []AttrGap `json:"missing_attrs"`
+	// TableAttrs are attributes known only because marv's embedded capability
+	// table filled them: nothing in config or discovery set them.
+	TableAttrs []TableAttr `json:"table_attrs,omitempty"`
+}
+
+// TableAttr is a capability attribute whose value came from the embedded
+// capability table, with the rule that matched and its source URL.
+type TableAttr struct {
+	Name string `json:"name"`
+	Rule string `json:"rule"`
+	URL  string `json:"url,omitempty"`
 }
 
 // ModelMetrics aggregates live Prometheus counters/histograms for one upstream model.

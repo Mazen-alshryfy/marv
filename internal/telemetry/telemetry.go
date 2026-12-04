@@ -64,6 +64,10 @@ type DecisionRecord struct {
 	// classify), with real start times for the OTLP classifier spans.
 	ClassifierHops []ClassifierHop `json:"-"`
 
+	// CapabilityRejections lists targets dropped by a capability check and where
+	// the failing value came from (embedded table rule and source URL, config, discovery).
+	CapabilityRejections []CapabilityRejection `json:"capability_rejections,omitempty"`
+
 	approxBytes int64
 }
 
@@ -165,6 +169,7 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 	for _, h := range r.ClassifierHops {
 		n += len(h.VirtualModel) + len(h.Model) + len(h.Choice) + len(h.Error) + 64
 	}
+	n += capabilityRejectionsBytes(r.CapabilityRejections)
 	return int64(n)
 }
 
@@ -426,6 +431,9 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"ttft_ms", rec.TTFTMs,
 		"duration_ms", rec.DurationMs,
 		"error", rec.Error,
+	}
+	if len(rec.CapabilityRejections) > 0 {
+		logAttrs = append(logAttrs, "capability_rejections", rec.CapabilityRejections)
 	}
 	if rec.TraceID != "" {
 		logAttrs = append(logAttrs, "trace_id", rec.TraceID)

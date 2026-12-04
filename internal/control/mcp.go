@@ -51,6 +51,8 @@ type DecisionSummary struct {
 	TTFTMs           int64                   `json:"ttft_ms,omitempty"`
 	DurationMs       int64                   `json:"duration_ms"`
 	Error            string                  `json:"error,omitempty"`
+
+	CapabilityRejections []telemetry.CapabilityRejection `json:"capability_rejections,omitempty"`
 }
 
 func sanitizeDecisions(records []telemetry.DecisionRecord) []DecisionSummary {
@@ -79,6 +81,8 @@ func sanitizeDecisions(records []telemetry.DecisionRecord) []DecisionSummary {
 			TTFTMs:           r.TTFTMs,
 			DurationMs:       r.DurationMs,
 			Error:            r.Error,
+
+			CapabilityRejections: r.CapabilityRejections,
 		}
 	}
 	return out

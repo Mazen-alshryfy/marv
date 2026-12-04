@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,6 +55,10 @@ type ModelEntry struct {
 	StatusReason string               `json:"status_reason,omitempty"`
 	Capabilities *config.Capabilities `json:"capabilities,omitempty"`
 	LastChecked  time.Time            `json:"last_checked,omitempty"`
+
+	// CapSources records which layer set each known capability field (see
+	// resolveCaps). Operator-facing only: never serialize it to clients.
+	CapSources config.CapabilityProvenance `json:"capability_sources,omitempty"`
 }
 
 // SlotStats captures live slot utilization for local servers (e.g. llama.cpp /slots).
@@ -775,6 +778,7 @@ func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus,
 	}
 	if caps != nil {
 		e.Capabilities = caps
+		e.CapSources = nil
 	}
 	c.ready = true
 }
@@ -1302,7 +1306,7 @@ func (c *Catalog) rebuildEntries() {
 			}
 			_, referenced := refModels[uid]
 			if exposed || referenced {
-				caps := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
+				caps, capSrc := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
 				canon := id + "/" + uid
 				next[canon] = &ModelEntry{
 					ID:           canon,
@@ -1313,6 +1317,7 @@ func (c *Catalog) rebuildEntries() {
 					Status:       pStatus,
 					StatusReason: pReason,
 					Capabilities: caps,
+					CapSources:   capSrc,
 					LastChecked:  pChecked,
 				}
 			}
@@ -1336,6 +1341,7 @@ func (c *Catalog) rebuildEntries() {
 
 			switch len(hits) {
 			case 0:
+				caps, capSrc := resolveCaps(pr.cfg, a.as, "", nil)
 				status := StatusUnhealthy
 				reason := fmt.Sprintf("no upstream model matched alias %q", a.raw)
 				if pStatus == StatusUnknown {
@@ -1353,12 +1359,13 @@ func (c *Catalog) rebuildEntries() {
 					Exposed:      exposed,
 					Status:       status,
 					StatusReason: reason,
-					Capabilities: resolveCaps(pr.cfg, a.as, "", nil),
+					Capabilities: caps,
+					CapSources:   capSrc,
 					LastChecked:  pChecked,
 				}
 			case 1:
 				dm := hits[0]
-				caps := resolveCaps(pr.cfg, a.as, dm.upstreamID, dm.capabilities)
+				caps, capSrc := resolveCaps(pr.cfg, a.as, dm.upstreamID, dm.capabilities)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1368,6 +1375,7 @@ func (c *Catalog) rebuildEntries() {
 					Status:       pStatus,
 					StatusReason: pReason,
 					Capabilities: caps,
+					CapSources:   capSrc,
 					LastChecked:  pChecked,
 				}
 			default:
@@ -1375,6 +1383,7 @@ func (c *Catalog) rebuildEntries() {
 				for i, h := range hits {
 					names[i] = h.upstreamID
 				}
+				caps, capSrc := resolveCaps(pr.cfg, a.as, hits[0].upstreamID, hits[0].capabilities)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1383,7 +1392,8 @@ func (c *Catalog) rebuildEntries() {
 					Exposed:      exposed,
 					Status:       StatusAmbiguous,
 					StatusReason: fmt.Sprintf("alias %q collided across multiple models: %s", a.raw, strings.Join(names, ", ")),
-					Capabilities: resolveCaps(pr.cfg, a.as, hits[0].upstreamID, hits[0].capabilities),
+					Capabilities: caps,
+					CapSources:   capSrc,
 					LastChecked:  pChecked,
 				}
 			}
@@ -1405,6 +1415,7 @@ func (c *Catalog) rebuildEntries() {
 				status = StatusUnhealthy
 				reason = fmt.Sprintf("model %q not listed in provider /v1/models", modelName)
 			}
+			caps, capSrc := resolveCaps(pr.cfg, modelName, modelName, nil)
 			next[canon] = &ModelEntry{
 				ID:           canon,
 				Provider:     id,
@@ -1413,7 +1424,8 @@ func (c *Catalog) rebuildEntries() {
 				Exposed:      exposed,
 				Status:       status,
 				StatusReason: reason,
-				Capabilities: resolveCaps(pr.cfg, modelName, modelName, nil),
+				Capabilities: caps,
+				CapSources:   capSrc,
 				LastChecked:  pChecked,
 			}
 		}
@@ -1465,7 +1477,9 @@ func (c *Catalog) rebuildEntries() {
 // higher layer sets any token limit, so limits from different sources never mix:
 // an operator's context_window must not be undercut by the table's max_input_tokens
 // or max_output_tokens.
-func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, discovered *config.Capabilities) *config.Capabilities {
+//
+// The second result records, per known field, which of those layers set it.
+func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, discovered *config.Capabilities) (*config.Capabilities, config.CapabilityProvenance) {
 	var override *config.Capabilities
 	if pCfg.Models != nil {
 		if mCfg, ok := pCfg.Models[modelName]; ok && mCfg != nil {
@@ -1474,14 +1488,19 @@ func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, disc
 	}
 
 	var embedded *config.Capabilities
+	var tableSrc config.CapabilitySource
 	if upstreamID != "" && pCfg.UseEmbeddedCapabilities() {
-		embedded = LookupEmbeddedCapabilities(upstreamID)
+		embedded, tableSrc = lookupEmbeddedCapabilities(upstreamID)
 	}
 	if embedded != nil && (pCfg.Local || hasTokenLimit(pCfg.DefaultCapabilities) || hasTokenLimit(discovered) || hasTokenLimit(override)) {
 		embedded.ContextWindow, embedded.MaxInputTokens, embedded.MaxOutputTokens = nil, nil, nil
 	}
 
-	return embedded.Merge(pCfg.DefaultCapabilities).Merge(discovered).Merge(override)
+	caps, prov := (*config.Capabilities)(nil).MergeTraced(nil, embedded, tableSrc)
+	caps, prov = caps.MergeTraced(prov, pCfg.DefaultCapabilities, config.CapabilitySource{Kind: config.SourceProviderDefault})
+	caps, prov = caps.MergeTraced(prov, discovered, config.CapabilitySource{Kind: config.SourceDiscovery})
+	caps, prov = caps.MergeTraced(prov, override, config.CapabilitySource{Kind: config.SourceModelConfig})
+	return caps, prov
 }
 
 func hasTokenLimit(c *config.Capabilities) bool {
@@ -1490,38 +1509,6 @@ func hasTokenLimit(c *config.Capabilities) bool {
 
 func isGlobPattern(s string) bool {
 	return strings.ContainsAny(s, "*?[]{}")
-}
-
-// CheckCapabilities evaluates fail-open capability compatibility per spec v0.3:
-// returns an error ONLY when a capability or token limit is KNOWN (non-nil) to be insufficient.
-func CheckCapabilities(caps *config.Capabilities, reqNeeds RequestCapabilities) error {
-	if caps == nil {
-		return nil // fail-open when completely unknown
-	}
-	if reqNeeds.HasImages && caps.Vision != nil && !*caps.Vision {
-		return errors.New("model does not support vision")
-	}
-	if reqNeeds.HasTools && caps.Tools != nil && !*caps.Tools {
-		return errors.New("model does not support tool calling")
-	}
-	if reqNeeds.HasStructuredOutput && caps.StructuredOutputs != nil && !*caps.StructuredOutputs {
-		return errors.New("model does not support structured outputs")
-	}
-	if reqNeeds.RequestedMaxOutput > 0 && caps.MaxOutputTokens != nil && reqNeeds.RequestedMaxOutput > *caps.MaxOutputTokens {
-		return fmt.Errorf("requested max_tokens (%d) exceed max_output_tokens (%d)", reqNeeds.RequestedMaxOutput, *caps.MaxOutputTokens)
-	}
-	if reqNeeds.EstimatedInputTokens > 0 {
-		if caps.MaxInputTokens != nil && reqNeeds.EstimatedInputTokens > *caps.MaxInputTokens {
-			return fmt.Errorf("estimated input tokens (%d) exceed max_input_tokens (%d)", reqNeeds.EstimatedInputTokens, *caps.MaxInputTokens)
-		}
-		if caps.ContextWindow != nil {
-			total := reqNeeds.EstimatedInputTokens + reqNeeds.RequestedMaxOutput
-			if total > *caps.ContextWindow {
-				return fmt.Errorf("estimated total tokens (%d) exceed context_window (%d)", total, *caps.ContextWindow)
-			}
-		}
-	}
-	return nil
 }
 
 // RequestCapabilities describes the inferred capability needs of an incoming request.
