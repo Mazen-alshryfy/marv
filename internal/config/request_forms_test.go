@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -81,6 +82,21 @@ func TestCapabilitiesHostedToolsEmptyIsSet(t *testing.T) {
 	if merged.HostedTools == nil || len(*merged.HostedTools) != 0 {
 		t.Fatalf("empty override must win: %v", merged.HostedTools)
 	}
+	// A set value always has a non-nil slice behind it, however it was built, so it
+	// marshals as [] (none supported) and never as null.
+	var nilSlice []string
+	for name, c := range map[string]*Capabilities{
+		"merge base":     (&Capabilities{HostedTools: &nilSlice}).Merge(nil),
+		"merge override": (&Capabilities{}).Merge(&Capabilities{HostedTools: &nilSlice}),
+		"clone":          cloneCapabilities(&Capabilities{HostedTools: &nilSlice}),
+	} {
+		if c.HostedTools == nil || *c.HostedTools == nil {
+			t.Fatalf("%s: hosted_tools lost its set-but-empty value", name)
+		}
+		if b, err := json.Marshal(c); err != nil || string(b) != `{"hosted_tools":[]}` {
+			t.Fatalf("%s: marshals as %s (%v), want {\"hosted_tools\":[]}", name, b, err)
+		}
+	}
 	kept := base.Merge(nil)
 	(*kept.HostedTools)[0] = "changed"
 	if (*base.HostedTools)[0] != "mcp" {
@@ -124,6 +140,12 @@ func TestSupportsHostedTool(t *testing.T) {
 	} {
 		if got := SupportsHostedTool(set, typ); got != want {
 			t.Errorf("SupportsHostedTool(%q) = %v, want %v", typ, got, want)
+		}
+	}
+	// An empty entry (possible only in an unvalidated set) matches nothing.
+	for _, typ := range []string{"", "_x", "mcp"} {
+		if SupportsHostedTool([]string{""}, typ) {
+			t.Errorf("an empty entry must not match %q", typ)
 		}
 	}
 	if SupportsHostedTool(nil, "mcp") {

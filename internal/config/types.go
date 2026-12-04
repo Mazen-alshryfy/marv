@@ -289,8 +289,9 @@ type Capabilities struct {
 	// budget_tokens) or "none" (no thinking configuration is ever sent).
 	ThinkingForm string `yaml:"thinking_form,omitempty" json:"thinking_form,omitempty"`
 	// SamplingParams says whether the upstream accepts non-default temperature
-	// and top_p. False drops both from requests translated to the Anthropic
-	// dialect.
+	// and top_p. False drops both from every translated request, to either
+	// dialect. Only Anthropic upstreams have a model-name rule to override:
+	// unset, an OpenAI-dialect upstream is sent both unchanged.
 	SamplingParams *bool `yaml:"sampling_params,omitempty" json:"sampling_params,omitempty"`
 	// OutputLimitField is the output-limit field an OpenAI-dialect upstream
 	// takes on /v1/chat/completions: "max_tokens" or "max_completion_tokens".
@@ -326,6 +327,9 @@ const (
 // itself and any spelling that extends it with an underscore.
 func SupportsHostedTool(tools []string, toolType string) bool {
 	for _, t := range tools {
+		if t == "" {
+			continue
+		}
 		if toolType == t || (len(toolType) > len(t) && strings.HasPrefix(toolType, t) && toolType[len(t)] == '_') {
 			return true
 		}
@@ -337,10 +341,10 @@ func cloneStringsPtr(p *[]string) *[]string {
 	if p == nil {
 		return nil
 	}
-	var v []string
-	if *p != nil {
-		v = append([]string{}, (*p)...)
-	}
+	// Always a non-nil slice: a set-but-empty hosted_tools must marshal as []
+	// (none supported), never as null.
+	v := make([]string, len(*p))
+	copy(v, *p)
 	return &v
 }
 

@@ -93,31 +93,54 @@ type anthropicEffortStates struct {
 }
 
 // anthropicThinkingStates mirrors the thinking capability: an overall support
-// gate plus the thinking type configurations the model accepts.
+// gate plus the thinking type configurations the model accepts. Every member
+// stays raw and is decoded on its own, so a foreign value under one of them
+// degrades only what that member states.
 type anthropicThinkingStates struct {
-	Supported *bool `json:"supported"`
-	Types     *struct {
-		Adaptive *capabilitySupport `json:"adaptive"`
-		Enabled  *capabilitySupport `json:"enabled"`
-	} `json:"types"`
+	Supported json.RawMessage `json:"supported"`
+	Types     json.RawMessage `json:"types"`
+}
+
+type anthropicThinkingTypes struct {
+	Adaptive json.RawMessage `json:"adaptive"`
+	Enabled  json.RawMessage `json:"enabled"`
+}
+
+// supported returns the overall gate, or nil when it is absent or not a bool.
+func (t anthropicThinkingStates) supported() *bool {
+	var v bool
+	if !tryDecodeLenient(t.Supported, &v) {
+		return nil
+	}
+	return &v
 }
 
 // form maps the stated thinking types onto Capabilities.ThinkingForm, or ""
-// when the answer is not fully stated. Adaptive wins when the model accepts
-// it (a model that accepts both has the manual budget deprecated); "manual"
-// and "none" need adaptive stated false, and "none" needs enabled stated
-// false too, so a missing member never turns thinking off.
+// when the answer is not fully stated. The overall gate comes first, as it
+// does for effort: thinking stated unsupported is "none" whatever the types
+// say. Otherwise adaptive wins when the model accepts it (a model that
+// accepts both has the manual budget deprecated); "manual" and "none" need
+// adaptive stated false, and "none" needs enabled stated false too, so a
+// missing or malformed member never turns thinking off.
 func (t anthropicThinkingStates) form() string {
-	if t.Types == nil || t.Types.Adaptive == nil || t.Types.Adaptive.Supported == nil {
+	if s := t.supported(); s != nil && !*s {
+		return config.ThinkingFormNone
+	}
+	var types anthropicThinkingTypes
+	if !tryDecodeLenient(t.Types, &types) {
 		return ""
 	}
-	if *t.Types.Adaptive.Supported {
+	var adaptive, enabled capabilitySupport
+	if !tryDecodeLenient(types.Adaptive, &adaptive) || adaptive.Supported == nil {
+		return ""
+	}
+	if *adaptive.Supported {
 		return config.ThinkingFormAdaptive
 	}
-	if t.Types.Enabled == nil || t.Types.Enabled.Supported == nil {
+	if !tryDecodeLenient(types.Enabled, &enabled) || enabled.Supported == nil {
 		return ""
 	}
-	if *t.Types.Enabled.Supported {
+	if *enabled.Supported {
 		return config.ThinkingFormManual
 	}
 	return config.ThinkingFormNone
@@ -287,9 +310,8 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 			}
 			var th anthropicThinkingStates
 			if tryDecodeLenient(wire.Thinking, &th) {
-				if th.Supported != nil {
-					v := *th.Supported
-					caps.Reasoning = &v
+				if v := th.supported(); v != nil {
+					caps.Reasoning = v
 					stated = true
 				}
 				if form := th.form(); form != "" {

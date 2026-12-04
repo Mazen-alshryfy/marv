@@ -100,8 +100,10 @@ type RequestOptions struct {
 	//
 	// ThinkingForm is "adaptive", "manual" or "none" for an Anthropic upstream.
 	ThinkingForm string
-	// SamplingParams says whether an Anthropic upstream accepts non-default
-	// temperature and top_p.
+	// SamplingParams says whether the upstream accepts non-default temperature
+	// and top_p. False drops both in either direction; true keeps them; nil
+	// leaves an Anthropic upstream to the model-name rule and passes them
+	// through to an OpenAI upstream.
 	SamplingParams *bool
 	// OutputLimitField is "max_tokens" or "max_completion_tokens" for an
 	// OpenAI upstream.

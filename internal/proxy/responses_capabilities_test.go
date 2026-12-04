@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mwpastore/marv/internal/catalog"
@@ -187,6 +188,7 @@ func TestHostedToolsCapabilityPrunes(t *testing.T) {
 // Declared request forms reach cross-dialect translation from the catalog: an upstream
 // model ID the name rules cannot read (a deployment name) gets the declared forms.
 func TestDeclaredRequestFormsDriveTranslation(t *testing.T) {
+	var mu sync.Mutex
 	var lastBody string
 	upstream := func(reply string) *httptest.Server {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -195,7 +197,9 @@ func TestDeclaredRequestFormsDriveTranslation(t *testing.T) {
 				return
 			}
 			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
 			lastBody = string(b)
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(reply))
 		}))
@@ -248,6 +252,11 @@ providers:
 	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
 	defer srv.Close()
 
+	sentBody := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastBody
+	}
 	post := func(path, body string) map[string]any {
 		t.Helper()
 		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(body))
@@ -260,29 +269,29 @@ providers:
 			t.Fatalf("%s: expected 200, got %d: %s", path, resp.StatusCode, b)
 		}
 		var sent map[string]any
-		if err := json.Unmarshal([]byte(lastBody), &sent); err != nil {
-			t.Fatalf("upstream body: %v (%s)", err, lastBody)
+		if err := json.Unmarshal([]byte(sentBody()), &sent); err != nil {
+			t.Fatalf("upstream body: %v (%s)", err, sentBody())
 		}
 		return sent
 	}
 
 	sent := post("/v1/chat/completions", `{"model":"anth/prod-7","reasoning_effort":"high","temperature":0.2,"messages":[{"role":"user","content":"hi"}]}`)
 	if th, _ := sent["thinking"].(map[string]any); th == nil || th["type"] != "adaptive" {
-		t.Fatalf("declared thinking_form: adaptive not applied: %s", lastBody)
+		t.Fatalf("declared thinking_form: adaptive not applied: %s", sentBody())
 	}
 	sent = post("/v1/chat/completions", `{"model":"anth/prod-7","temperature":0.2,"top_p":0.9,"messages":[{"role":"user","content":"hi"}]}`)
 	if _, ok := sent["temperature"]; ok {
-		t.Fatalf("provider default sampling_params: false not applied: %s", lastBody)
+		t.Fatalf("provider default sampling_params: false not applied: %s", sentBody())
 	}
 	if _, ok := sent["top_p"]; ok {
-		t.Fatalf("provider default sampling_params: false not applied: %s", lastBody)
+		t.Fatalf("provider default sampling_params: false not applied: %s", sentBody())
 	}
 
 	sent = post("/v1/messages", `{"model":"oai/prod-7","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
 	if _, ok := sent["max_tokens"]; ok {
-		t.Fatalf("declared output_limit_field not applied: %s", lastBody)
+		t.Fatalf("declared output_limit_field not applied: %s", sentBody())
 	}
 	if got, _ := sent["max_completion_tokens"].(float64); got != 64 {
-		t.Fatalf("declared output_limit_field not applied: %s", lastBody)
+		t.Fatalf("declared output_limit_field not applied: %s", sentBody())
 	}
 }

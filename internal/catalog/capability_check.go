@@ -73,7 +73,7 @@ func CheckCapabilitiesWithSources(caps *config.Capabilities, sources config.Capa
 	if reqNeeds.ResponsesAPI && caps.ResponsesAPI != nil && !*caps.ResponsesAPI {
 		return fail("responses_api", "model is not served through the OpenAI Responses API")
 	}
-	if caps.HostedTools != nil {
+	if reqNeeds.ResponsesAPI && caps.HostedTools != nil {
 		for _, t := range reqNeeds.HostedTools {
 			if !config.SupportsHostedTool(*caps.HostedTools, t) {
 				return fail("hosted_tools", fmt.Sprintf("model does not support the hosted tool %q", truncateToolType(t)))
@@ -97,11 +97,16 @@ func CheckCapabilitiesWithSources(caps *config.Capabilities, sources config.Capa
 	return nil
 }
 
-// truncateToolType bounds a client-supplied tool type echoed in an error.
+// truncateToolType bounds a client-supplied tool type echoed in an error to 64
+// characters, cutting on a character boundary.
 func truncateToolType(t string) string {
 	const max = 64
-	if len(t) > max {
-		return t[:max] + "..."
+	n := 0
+	for i := range t {
+		if n == max {
+			return t[:i] + "..."
+		}
+		n++
 	}
 	return t
 }

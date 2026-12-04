@@ -47,6 +47,18 @@ func TestCheckCapabilitiesResponsesAPIAndHostedTools(t *testing.T) {
 		t.Fatalf("function tools are not hosted tools: %v", err)
 	}
 
+	// The hosted_tools check is scoped to /v1/responses at the check site, not only by callers.
+	if err := CheckCapabilities(&config.Capabilities{HostedTools: &[]string{}}, RequestCapabilities{HostedTools: []string{"web_search"}}); err != nil {
+		t.Fatalf("hosted tools must not be checked for a non-Responses request: %v", err)
+	}
+	// Truncation cuts on a character boundary.
+	if got := truncateToolType(strings.Repeat("é", 100)); got != strings.Repeat("é", 64)+"..." {
+		t.Fatalf("truncateToolType split a character: %q", got)
+	}
+	if got := truncateToolType(strings.Repeat("é", 64)); got != strings.Repeat("é", 64) {
+		t.Fatalf("truncateToolType must leave a 64-character type alone: %q", got)
+	}
+
 	long := strings.Repeat("x", 500)
 	err = CheckCapabilities(&config.Capabilities{HostedTools: &[]string{}}, RequestCapabilities{ResponsesAPI: true, HostedTools: []string{long}})
 	if err == nil || len(err.Error()) > 200 {
@@ -75,6 +87,14 @@ func TestVendorEntryCapsAnthropicThinkingForm(t *testing.T) {
 		`{"supported":true,"types":{"enabled":{"supported":true}}}`:    "",
 		`{"supported":true,"types":{"adaptive":{"supported":false}}}`:  "",
 		`{"supported":true,"types":{"adaptive":"yes","enabled":null}}`: "",
+		`{"supported":true,"types":"all"}`:                             "",
+		// A foreign sibling does not sink the member that is stated.
+		`{"supported":true,"types":{"adaptive":{"supported":true},"enabled":"yes"}}`: config.ThinkingFormAdaptive,
+		`{"supported":"yes","types":{"adaptive":{"supported":true}}}`:                config.ThinkingFormAdaptive,
+		// The overall gate comes first: unsupported is "none" whatever the types say.
+		`{"supported":false}`: config.ThinkingFormNone,
+		`{"supported":false,"types":{"adaptive":{"supported":true}}}`: config.ThinkingFormNone,
+		`{"supported":false,"types":"all"}`:                           config.ThinkingFormNone,
 	} {
 		caps := entry(thinking)
 		got := ""
@@ -92,5 +112,29 @@ func TestVendorEntryCapsAnthropicThinkingForm(t *testing.T) {
 	}
 	if caps.Reasoning == nil || !*caps.Reasoning {
 		t.Fatalf("thinking.supported must still map to reasoning")
+	}
+
+	// A foreign value under types degrades thinking_form only: reasoning, stated by
+	// the sibling `supported`, survives.
+	for _, thinking := range []string{
+		`{"supported":true,"types":{"adaptive":"yes","enabled":null}}`,
+		`{"supported":true,"types":{"adaptive":{"supported":"yes"}}}`,
+		`{"supported":true,"types":["adaptive"]}`,
+	} {
+		caps := entry(thinking)
+		if caps == nil || caps.Reasoning == nil || !*caps.Reasoning || caps.ThinkingForm != "" {
+			t.Errorf("thinking %s: want reasoning true and no thinking_form, got %+v", thinking, caps)
+		}
+	}
+	// And the reverse: a foreign `supported` leaves reasoning unknown without
+	// sinking the types.
+	caps = entry(`{"supported":"yes","types":{"adaptive":{"supported":false},"enabled":{"supported":true}}}`)
+	if caps == nil || caps.Reasoning != nil || caps.ThinkingForm != config.ThinkingFormManual {
+		t.Errorf("foreign supported: want reasoning unknown and thinking_form manual, got %+v", caps)
+	}
+	// Unsupported never leaves reasoning false next to a thinking form that sends one.
+	caps = entry(`{"supported":false,"types":{"adaptive":{"supported":true}}}`)
+	if caps == nil || caps.Reasoning == nil || *caps.Reasoning || caps.ThinkingForm != config.ThinkingFormNone {
+		t.Errorf("unsupported thinking: want reasoning false and thinking_form none, got %+v", caps)
 	}
 }

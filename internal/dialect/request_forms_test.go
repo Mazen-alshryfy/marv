@@ -89,6 +89,33 @@ func TestDeclaredSamplingParamsOverridesNameRule(t *testing.T) {
 	}
 }
 
+// Toward an OpenAI upstream there is no model-name rule, but a declared
+// sampling_params: false is honoured there too.
+func TestDeclaredSamplingParamsTowardOpenAI(t *testing.T) {
+	body := `{"model":"x","max_tokens":10,"temperature":0.3,"top_p":0.9,"messages":[{"role":"user","content":"q"}]}`
+	sent := func(opts *RequestOptions) bool {
+		t.Helper()
+		out, err := TranslateRequest(Anthropic, OpenAI, []byte(body), "gpt-5.4-mini", opts)
+		if err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		m := decodeTranslatable(t, out)
+		_, temp := m["temperature"]
+		_, topP := m["top_p"]
+		if temp != topP {
+			t.Fatalf("temperature and top_p must be kept or dropped together: %s", out)
+		}
+		return temp
+	}
+	yes, no := true, false
+	if !sent(nil) || !sent(&RequestOptions{SamplingParams: &yes}) {
+		t.Fatalf("undeclared or true: sampling parameters must pass through to an OpenAI upstream")
+	}
+	if sent(&RequestOptions{SamplingParams: &no}) {
+		t.Fatalf("declared sampling_params: false must drop temperature and top_p toward OpenAI too")
+	}
+}
+
 func TestDeclaredOutputLimitFieldOverridesNameRule(t *testing.T) {
 	body := `{"model":"x","max_tokens":123,"messages":[{"role":"user","content":"q"}]}`
 	field := func(model string, opts *RequestOptions) string {
