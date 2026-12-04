@@ -45,12 +45,15 @@ circuit_breakers:
     ttft_threshold: 5s
     slot_utilization_open: 0.90
     slot_utilization_close: 0.70
+    queue_depth_open: 8
+    queue_depth_close: 4
     consecutive_errors: 3
     cooldown: 30s
   pools:
     yoshi-gpu-0:
       slot_utilization_open: 0.95
       slot_utilization_close: 0.75
+      queue_depth_open: 0
 
 providers:
   anthropic:

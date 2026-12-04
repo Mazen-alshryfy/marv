@@ -145,6 +145,7 @@
   - Token-normalized TTFT / inter-token latency (avoiding false trips on legitimate long-context prefills) + upstream `Retry-After` / error rates.
   - Support both per-model and shared host/provider circuit-breaker scopes (preventing spillover onto the same saturated GPU) with hysteresis and single-canary Half-Open recovery.
 - When tripped, spill over to fallback (or trigger a bounded re-classification excluding the saturated target).
+  - vLLM queue depth (`circuit_breakers.*.queue_depth_open` / `queue_depth_close`, default `8` / `open/2`, `0` disables) is a preference, not a gate: a saturated provider is ordered after every other candidate and is still used when none of them serves the request, so queue saturation alone never rejects a request. A sticky pin on it escalates. A reading stays valid for `2 x discover_interval` + the probe timeout.
 
 ### 2.10 Observability, Logging & Metrics
 - **No Web UI in the core spec**: Config file at startup + telemetry as primary output. The opt-in read-only admin dashboard (§2.13) is an additive inspection surface on the isolated admin listener; it changes no routing/privacy semantics.

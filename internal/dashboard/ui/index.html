@@ -333,6 +333,7 @@ function renderModels() {
       (p.local ? " · <span style='color:var(--ok)'>local</span>" : "") +
       (p.discover ? " · discover" : "") + " · " + p.discovered_count + " discovered</div>";
     html += '<div class="kv">keys: ' + p.keys + (p.slots ? " · slots " + p.slots.busy + "/" + p.slots.total : "") +
+      (p.queue ? " · queue " + p.queue.waiting + " waiting / " + p.queue.running + " running" : "") +
       " · probed " + ago(p.last_checked) + "</div>";
     if (p.aliases && p.aliases.length)
       html += '<div class="kv">aliases: ' + p.aliases.map(a => esc(a.match) + " → " + esc(a.as)).join("; ") + "</div>";
