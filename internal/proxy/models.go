@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
@@ -22,6 +23,8 @@ const (
 
 // maxModelsPageLimit mirrors the Anthropic Models API's upper bound for limit.
 const maxModelsPageLimit = 1000
+
+const localOnlySuffix = ":local-only"
 
 // modelObject is one entry of GET /v1/models and the body of
 // GET /v1/models/{id}. It is a superset of the OpenAI Model object
@@ -56,9 +59,15 @@ type modelObject struct {
 	// marv annotations.
 	MarvStatus       catalog.HealthStatus `json:"marv_status"`
 	MarvStatusReason string               `json:"marv_status_reason,omitempty"`
-	// MarvVariantOf links a serving-tier variant (e.g. OpenRouter's ":free") back
-	// to its base model's canonical ID; absent for non-variant models.
-	MarvVariantOf    string               `json:"marv_variant_of,omitempty"`
+	// MarvVariantOf links a variant (an upstream serving-tier variant such as
+	// OpenRouter's ":free", or a synthesized ":local-only" entry) back to its
+	// base model's canonical ID; absent for non-variant models.
+	MarvVariantOf string `json:"marv_variant_of,omitempty"`
+	// MarvLocal is true iff requests for this model ID are guaranteed to stay
+	// on local: true providers — true for models backed by a local provider and
+	// for synthesized ":local-only" variants (including local-capable virtual
+	// models, whose base entry has MarvLocal=false because ordinary requests may
+	// leave the LAN).
 	MarvLocal        bool                 `json:"marv_local"`
 	MarvVirtual      bool                 `json:"marv_virtual"`
 	MarvCapabilities *config.Capabilities `json:"marv_capabilities,omitempty"`
@@ -112,28 +121,101 @@ func newModelObject(e *catalog.ModelEntry) modelObject {
 	}
 }
 
-// visibleModels returns the exposed catalog entries the key may see, sorted
-// by ID (the order catalog.ListExposed guarantees).
+func modelObjectForKey(e *catalog.ModelEntry, auth *router.AuthResult) modelObject {
+	obj := newModelObject(e)
+	// Never hand a key a link to a base model it may not itself see (or to a
+	// suppressed literal `:local-only` catalog entry): the variant annotation
+	// must not reveal IDs absent from this key's own listing.
+	if obj.MarvVariantOf != "" && (!auth.AllowsModel(obj.MarvVariantOf) || strings.HasSuffix(obj.MarvVariantOf, localOnlySuffix)) {
+		obj.MarvVariantOf = ""
+	}
+	return obj
+}
+
+func newLocalOnlyModelObject(e *catalog.ModelEntry) modelObject {
+	obj := newModelObject(e)
+	obj.ID = e.ID + localOnlySuffix
+	obj.DisplayName = obj.ID
+	obj.MarvVariantOf = e.ID
+	obj.MarvLocal = true
+	return obj
+}
+
+// entryVisible reports whether catalog entry e is listed for auth: exposed,
+// on the key's allow-list, and (when healthyOnly) healthy. Literal
+// `:local-only` entries are never listed: `:local-only` is a reserved
+// downstream modifier stripped unconditionally by
+// config.ParseRequestedModel before catalog lookup, so such an entry is
+// unreachable through the normal request path and advertising it would make
+// the listing and router disagree. Shared by the list and single-model paths
+// so the two cannot drift; exposure is re-checked here (harmlessly redundant
+// for ListExposed) so the predicate is self-contained for catalog.Get too.
+func entryVisible(e *catalog.ModelEntry, auth *router.AuthResult, healthyOnly bool) bool {
+	if strings.HasSuffix(e.ID, localOnlySuffix) {
+		return false
+	}
+	if !e.Exposed || !auth.AllowsModel(e.ID) {
+		return false
+	}
+	return !healthyOnly || e.Status == catalog.StatusHealthy
+}
+
+// isLocalOnlyEligible reports whether an exposed catalog entry can serve
+// `:local-only` requests: any local real model, or any virtual model that still
+// has a statically reachable local candidate after `:local-only` pruning.
+// Entries whose ID already ends in `:local-only` are never re-suffixed, and a
+// nil snapshot fails closed for virtual models.
+func isLocalOnlyEligible(e *catalog.ModelEntry, snap *router.Snapshot) bool {
+	if strings.HasSuffix(e.ID, localOnlySuffix) {
+		return false
+	}
+	if e.Virtual {
+		return snap != nil && snap.VirtualModelLocalCapable(e.ID)
+	}
+	return e.Local
+}
+
+// visibleModels returns the exposed catalog entries the key may see — plus
+// synthesized `:local-only` variants for local real models and local-capable
+// virtual models — sorted by ID.
 func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []modelObject {
 	entries := s.catalog.ListExposed()
+	snap := auth.Snapshot()
 	data := make([]modelObject, 0, len(entries))
 	for _, e := range entries {
-		if !auth.AllowsModel(e.ID) {
+		if !entryVisible(e, auth, healthyOnly) {
 			continue
 		}
-		if healthyOnly && e.Status != catalog.StatusHealthy {
-			continue
+		data = append(data, modelObjectForKey(e, auth))
+
+		if isLocalOnlyEligible(e, snap) {
+			data = append(data, newLocalOnlyModelObject(e))
 		}
-		obj := newModelObject(e)
-		// Never hand a key a link to a base model it may not itself see: the
-		// variant annotation must not reveal IDs absent from this key's own
-		// listing (GET /v1/models/{id} reveals nothing the list does not).
-		if obj.MarvVariantOf != "" && !auth.AllowsModel(obj.MarvVariantOf) {
-			obj.MarvVariantOf = ""
-		}
-		data = append(data, obj)
 	}
+
+	// Re-sort so paginateModels's binary search stays exact: ':' (0x3A) sorts
+	// after '-' (0x2D) and '/', so "<id>:local-only" can sort after sibling IDs
+	// such as "<id>-2".
+	sort.Slice(data, func(i, j int) bool { return data[i].ID < data[j].ID })
 	return data
+}
+
+// visibleModel resolves a single model ID for GET /v1/models/{id} without
+// rebuilding the full listing, applying the exact same exposure, allow-list,
+// literal-modifier suppression, and local-only eligibility rules as visibleModels.
+func (s *Server) visibleModel(auth *router.AuthResult, id string) (modelObject, bool) {
+	if baseID, ok := strings.CutSuffix(id, localOnlySuffix); ok {
+		e, found := s.catalog.Get(baseID)
+		if !found || !entryVisible(e, auth, false) || !isLocalOnlyEligible(e, auth.Snapshot()) {
+			return modelObject{}, false
+		}
+		return newLocalOnlyModelObject(e), true
+	}
+	e, found := s.catalog.Get(id)
+	if !found || !entryVisible(e, auth, false) {
+		return modelObject{}, false
+	}
+	return modelObjectForKey(e, auth), true
 }
 
 func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
@@ -211,12 +293,10 @@ func (s *Server) handleGetModel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := r.PathValue("id")
-	for _, m := range s.visibleModels(auth, false) {
-		if m.ID == id {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(m)
-			return
-		}
+	if m, ok := s.visibleModel(auth, id); ok {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(m)
+		return
 	}
 	writeJSONError(w, http.StatusNotFound, "model not found")
 }
