@@ -486,7 +486,9 @@ func TestParseModelRefAndModifiers(t *testing.T) {
 func TestConfigCloneDeepCopyReflection(t *testing.T) {
 	var populate func(v reflect.Value, depth int)
 	populate = func(v reflect.Value, depth int) {
-		if depth > 6 {
+		// Deep enough to reach the elements of Capabilities.HostedTools (a slice
+		// behind a pointer, seven levels down), so no populated slice is left nil.
+		if depth > 8 {
 			return
 		}
 		if v.Type() == reflect.TypeOf(Duration{}) {

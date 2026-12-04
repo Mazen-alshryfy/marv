@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -640,6 +642,34 @@ func (c *Catalog) SelectKeyWithIndex(providerID string) (string, int) {
 		}
 	}
 	return pr.cfg.Keys[bestIdx], bestIdx
+}
+
+// KeyFingerprint identifies an upstream API key without revealing it, so state can
+// remember which key was used across a config reload that reorders the key list. Empty
+// for the empty key of a keyless provider.
+func KeyFingerprint(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
+
+// SelectKeyByFingerprint returns the provider's key with the given fingerprint and its
+// index, whatever its cooldown or quarantine state: the caller needs that key and no
+// other. ok is false when the provider no longer has such a key. It does not advance
+// the round-robin cursor.
+func (c *Catalog) SelectKeyByFingerprint(providerID, fingerprint string) (key string, idx int, ok bool) {
+	pr, found := c.providers[providerID]
+	if !found || fingerprint == "" {
+		return "", -1, false
+	}
+	for i, k := range pr.cfg.Keys {
+		if KeyFingerprint(k) == fingerprint {
+			return k, i, true
+		}
+	}
+	return "", -1, false
 }
 
 // RecordPassiveFailure updates model-scoped and key-scoped health from live traffic signals
@@ -1922,4 +1952,10 @@ type RequestCapabilities struct {
 	HasStructuredOutput  bool
 	EstimatedInputTokens int
 	RequestedMaxOutput   int
+	// ResponsesAPI is set for a request that arrived on POST /v1/responses and
+	// can only be served by a model reachable through that endpoint.
+	ResponsesAPI bool
+	// HostedTools lists the Responses API built-in tool types the request
+	// uses (set only together with ResponsesAPI).
+	HostedTools []string
 }

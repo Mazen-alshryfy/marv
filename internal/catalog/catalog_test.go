@@ -549,3 +549,50 @@ func containsRef(refs []config.ModelRef, want string) bool {
 	}
 	return false
 }
+
+// A key is found again by its fingerprint whatever its position or cooldown, and looking
+// it up does not move the rotation.
+func TestSelectKeyByFingerprint(t *testing.T) {
+	cfg, err := config.Load([]byte(`
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  cloud:
+    endpoint:
+      base_url: http://127.0.0.1:1
+    keys: ["key-a", "key-b", "key-c"]
+    passthrough: ["m"]
+  keyless:
+    endpoint:
+      base_url: http://127.0.0.1:1
+    local: true
+    passthrough: ["m"]
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	fp := KeyFingerprint("key-b")
+	if fp == "" || fp == KeyFingerprint("key-a") || KeyFingerprint("") != "" {
+		t.Fatalf("fingerprint %q", fp)
+	}
+	// Quarantined and cooling down: still the key that is asked for.
+	cat.RecordPassiveFailure("cloud", "m", 1, http.StatusUnauthorized, 0)
+	for i := 0; i < 3; i++ {
+		if k, idx, ok := cat.SelectKeyByFingerprint("cloud", fp); !ok || k != "key-b" || idx != 1 {
+			t.Fatalf("by fingerprint: %q idx=%d ok=%v", k, idx, ok)
+		}
+	}
+	if k, _ := cat.SelectKeyWithIndex("cloud"); k != "key-a" {
+		t.Fatalf("fingerprint lookups moved the rotation: next key %q", k)
+	}
+	for _, tc := range [][2]string{{"cloud", KeyFingerprint("key-z")}, {"cloud", ""}, {"keyless", ""}, {"nope", fp}} {
+		if k, idx, ok := cat.SelectKeyByFingerprint(tc[0], tc[1]); ok || k != "" || idx != -1 {
+			t.Errorf("%v: got %q idx=%d ok=%v, want no key", tc, k, idx, ok)
+		}
+	}
+}

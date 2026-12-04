@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -80,12 +82,12 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("provider %q must not be empty", id))
 			continue
 		}
-		errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("provider %q: default_capabilities", id), p.DefaultCapabilities)...)
+		errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: default_capabilities", id), p.DefaultCapabilities)...)
 		for m, mv := range p.Models {
 			if mv == nil {
 				continue
 			}
-			errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
+			errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
 		}
 		ep := p.Endpoint
 		if ep.Engine != "" && ep.Engine != EngineLlamaCpp && ep.Engine != EngineVLLM && ep.Engine != EngineOllaya {
@@ -315,7 +317,7 @@ func Validate(cfg *Config) error {
 		if vm.ResponseModelMode != "" && vm.ResponseModelMode != "requested" && vm.ResponseModelMode != "upstream" {
 			errs = append(errs, fmt.Errorf("virtual model %q: response_model_mode must be 'requested' or 'upstream'", fullID))
 		}
-		errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("virtual model %q: capabilities", fullID), vm.Capabilities)...)
+		errs = append(errs, ValidateCapabilities(fmt.Sprintf("virtual model %q: capabilities", fullID), vm.Capabilities)...)
 		switch vm.Type {
 		case "simple":
 			validateRoute(fullID+".route", vm.Route, false)
@@ -419,6 +421,60 @@ func ValidateCapabilityLevels(path string, caps *Capabilities) []error {
 	}
 	return []error{fmt.Errorf("%s: thinking_levels must include at least one level other than \"none\" (a none-only set declares no usable level)", path)}
 }
+
+// ValidateCapabilities validates one capabilities block: thinking_levels (see
+// ValidateCapabilityLevels) plus the request-form and Responses API fields.
+// thinking_form and output_limit_field must name a known form, and every
+// hosted_tools entry must be a tool type ([a-z0-9_]) other than "function" and
+// "custom", which are client-executed and never need declaring. Accepted
+// values are normalized in place (trimmed, lowercased; hosted_tools also
+// deduplicated and sorted); a rejected field is left as written.
+func ValidateCapabilities(path string, caps *Capabilities) []error {
+	if caps == nil {
+		return nil
+	}
+	errs := ValidateCapabilityLevels(path, caps)
+	if caps.ThinkingForm != "" {
+		switch f := strings.ToLower(strings.TrimSpace(caps.ThinkingForm)); f {
+		case ThinkingFormAdaptive, ThinkingFormManual, ThinkingFormNone:
+			caps.ThinkingForm = f
+		default:
+			errs = append(errs, fmt.Errorf("%s: thinking_form %q must be %q, %q or %q", path, caps.ThinkingForm, ThinkingFormAdaptive, ThinkingFormManual, ThinkingFormNone))
+		}
+	}
+	if caps.OutputLimitField != "" {
+		switch f := strings.ToLower(strings.TrimSpace(caps.OutputLimitField)); f {
+		case OutputLimitMaxTokens, OutputLimitMaxCompletionTokens:
+			caps.OutputLimitField = f
+		default:
+			errs = append(errs, fmt.Errorf("%s: output_limit_field %q must be %q or %q", path, caps.OutputLimitField, OutputLimitMaxTokens, OutputLimitMaxCompletionTokens))
+		}
+	}
+	if caps.HostedTools != nil {
+		normalized := make([]string, 0, len(*caps.HostedTools))
+		ok := true
+		for _, raw := range *caps.HostedTools {
+			t := strings.ToLower(strings.TrimSpace(raw))
+			switch {
+			case !hostedToolTypeRe.MatchString(t):
+				errs = append(errs, fmt.Errorf("%s: hosted_tools entry %q is not a tool type (letters, digits and underscores)", path, raw))
+				ok = false
+			case t == "function" || t == "custom":
+				errs = append(errs, fmt.Errorf("%s: hosted_tools entry %q is not a hosted tool: function and custom tools run on the client and need no declaration", path, raw))
+				ok = false
+			case !slices.Contains(normalized, t):
+				normalized = append(normalized, t)
+			}
+		}
+		if ok {
+			slices.Sort(normalized)
+			caps.HostedTools = &normalized
+		}
+	}
+	return errs
+}
+
+var hostedToolTypeRe = regexp.MustCompile(`^[a-z0-9]+(_[a-z0-9]+)*$`)
 
 // validateDashboard checks the opt-in read-only SSO admin dashboard config.
 // All checks fail closed: an enabled dashboard requires an explicit public

@@ -70,6 +70,16 @@ func CheckCapabilitiesWithSources(caps *config.Capabilities, sources config.Capa
 	if reqNeeds.HasStructuredOutput && caps.StructuredOutputs != nil && !*caps.StructuredOutputs {
 		return fail("structured_outputs", "model does not support structured outputs")
 	}
+	if reqNeeds.ResponsesAPI && caps.ResponsesAPI != nil && !*caps.ResponsesAPI {
+		return fail("responses_api", "model is not served through the OpenAI Responses API")
+	}
+	if reqNeeds.ResponsesAPI && caps.HostedTools != nil {
+		for _, t := range reqNeeds.HostedTools {
+			if !config.SupportsHostedTool(*caps.HostedTools, t) {
+				return fail("hosted_tools", fmt.Sprintf("model does not support the hosted tool %q", truncateToolType(t)))
+			}
+		}
+	}
 	if reqNeeds.RequestedMaxOutput > 0 && caps.MaxOutputTokens != nil && reqNeeds.RequestedMaxOutput > *caps.MaxOutputTokens {
 		return fail("max_output_tokens", fmt.Sprintf("requested max_tokens (%d) exceed max_output_tokens (%d)", reqNeeds.RequestedMaxOutput, *caps.MaxOutputTokens))
 	}
@@ -85,4 +95,18 @@ func CheckCapabilitiesWithSources(caps *config.Capabilities, sources config.Capa
 		}
 	}
 	return nil
+}
+
+// truncateToolType bounds a client-supplied tool type echoed in an error to 64
+// characters, cutting on a character boundary.
+func truncateToolType(t string) string {
+	const max = 64
+	n := 0
+	for i := range t {
+		if n == max {
+			return t[:i] + "..."
+		}
+		n++
+	}
+	return t
 }

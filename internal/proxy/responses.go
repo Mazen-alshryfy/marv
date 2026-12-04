@@ -9,15 +9,19 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/tokenest"
 )
 
 // responsesPath is the OpenAI Responses API endpoint. It is a different API from Chat
-// Completions, not another spelling of it: it is stateful, many OpenAI-compatible servers do
-// not implement it, and marv cannot translate it to any other wire format.
+// Completions, not another spelling of it: it is stateful and many OpenAI-compatible
+// servers do not implement it. A request that uses none of its server-held state or
+// built-in tools can be translated (see dialect.TranslateResponsesRequest); any other is
+// passed through unchanged, to a server that implements the endpoint.
 const responsesPath = "/v1/responses"
 
 // errUpstreamResponseFailed marks a Responses API generation that the upstream reported as
@@ -25,23 +29,78 @@ const responsesPath = "/v1/responses"
 // though the HTTP status was 2xx.
 var errUpstreamResponseFailed = errors.New("upstream reported the response as failed")
 
-// checkResponsesEgress fails closed unless a /v1/responses request is about to be sent,
-// unchanged in kind, to a provider that natively speaks OpenAI at its own /v1/responses
-// route. No translation exists for this API: a request rewritten for another endpoint (such
-// as /v1/messages or /v1/chat/completions) would lose its `input` and reach the upstream
-// with an empty conversation, so it must never leave marv.
-func checkResponsesEgress(endpointPath string, p *config.ProviderConfig, upstreamURL string) error {
+// checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
+// fails closed both ways: a request sent unchanged must be going to a provider that
+// natively speaks OpenAI at its own /v1/responses route (anywhere else it would lose its
+// `input` and arrive as an empty conversation), and a request translated into another
+// shape must not be going to a /v1/responses route.
+func checkResponsesEgress(endpointPath string, translated bool, p *config.ProviderConfig, upstreamURL string) error {
 	if endpointPath != responsesPath {
+		return nil
+	}
+	u, err := url.Parse(upstreamURL)
+	toResponses := err == nil && strings.HasSuffix(u.Path, responsesPath)
+	if translated {
+		if err != nil || toResponses {
+			return fmt.Errorf("%w: a translated %s request may not be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath, responsesPath)
+		}
 		return nil
 	}
 	if p == nil || !p.Speaks("openai") {
 		return fmt.Errorf("%w: %s requires a provider that natively serves the OpenAI Responses API", router.ErrDialectMismatch, responsesPath)
 	}
-	u, err := url.Parse(upstreamURL)
-	if err != nil || !strings.HasSuffix(u.Path, responsesPath) {
+	if !toResponses {
 		return fmt.Errorf("%w: %s request may only be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath, responsesPath)
 	}
 	return nil
+}
+
+// responsesTranslatable reports whether a /v1/responses request can be served by an
+// upstream without the Responses API. State held by the server that created it, an
+// explicit request to store the response, and every tool type but "function" (built-in
+// tools and custom tools alike) cannot be translated.
+func responsesTranslatable(ins tokenest.Inspection) bool {
+	r := ins.Responses
+	return !r.Stateful && !r.Background && !r.StoreRequested && !r.CustomTools && len(r.HostedTools) == 0
+}
+
+// responsesAPIDeclared returns the model's declared capabilities.responses_api, or nil
+// when nothing is declared.
+func (s *Server) responsesAPIDeclared(canonicalID string) *bool {
+	if s.catalog == nil {
+		return nil
+	}
+	if e, ok := s.catalog.Get(canonicalID); ok && e != nil && e.Capabilities != nil {
+		return e.Capabilities.ResponsesAPI
+	}
+	return nil
+}
+
+// responsesMissingTTL is how long marv remembers that a model's server answered 404/405
+// for /v1/responses and then served the same request as Chat Completions. Until it
+// lapses, translatable requests skip the failed attempt; after it, the route is asked
+// for again, so a server upgraded to serve it is noticed without a restart.
+const responsesMissingTTL = 10 * time.Minute
+
+// responsesKnownMissing reports whether canonicalID's server is remembered not to serve
+// /v1/responses (see responsesMissingTTL).
+func (s *Server) responsesKnownMissing(canonicalID string) bool {
+	v, ok := s.responsesMissing.Load(canonicalID)
+	if !ok {
+		return false
+	}
+	if time.Now().After(v.(time.Time)) {
+		s.responsesMissing.Delete(canonicalID)
+		return false
+	}
+	return true
+}
+
+// noteResponsesMissing remembers that canonicalID's server does not serve /v1/responses.
+// It is called only on proof: a 404/405 from that route followed by a successful answer
+// to the same request as Chat Completions, which rules out an unknown model.
+func (s *Server) noteResponsesMissing(canonicalID string) {
+	s.responsesMissing.Store(canonicalID, time.Now().Add(responsesMissingTTL))
 }
 
 // responsesRequestError returns a client-facing reason to reject a /v1/responses request
@@ -57,12 +116,25 @@ func responsesRequestError(ins tokenest.Inspection) string {
 // request, with the HTTP status to use, or "" when it may proceed.
 func responsesRouteError(ins tokenest.Inspection, dec *router.Decision) (int, string) {
 	if ins.Responses.Stateful && dec != nil && len(dec.VirtualPath) > 0 {
-		return http.StatusBadRequest, "requests that use previous_response_id, conversation or item_reference must name a concrete model: that state is held by the one upstream that created it, and a virtual model may send the request elsewhere"
+		return http.StatusBadRequest, "requests that use previous_response_id, conversation or item_reference must name a concrete model unless marv knows which upstream holds that state and the requested virtual model routes to it: the state is held by the one upstream that created it, and a virtual model may send the request elsewhere. marv knows only responses and conversations it relayed for this virtual key since it started, and nothing named only by an item_reference"
 	}
 	if dec != nil && dec.LocalOnly && len(ins.Responses.NetworkTools) > 0 {
 		return http.StatusForbidden, fmt.Sprintf("local-only requests may not use hosted tools that make the upstream contact the network (%s)", strings.Join(ins.Responses.NetworkTools, ", "))
 	}
 	return 0, ""
+}
+
+// statePinLabel names how upstream-held state steered a request, for the decision record.
+func statePinLabel(target, key bool) string {
+	switch {
+	case target && key:
+		return "target+key"
+	case target:
+		return "target"
+	case key:
+		return "key"
+	}
+	return ""
 }
 
 // responsesEndpointMissing reports whether an upstream answer to /v1/responses means the
@@ -83,7 +155,7 @@ func (s *Server) noteResponsesUnsupported(providerID, upstreamURL string, status
 		"provider", providerID,
 		"url", upstreamURL,
 		"status", status,
-		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv tries the next candidate, if any (an unknown model can also cause this)",
+		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv retries a request that needs nothing only the Responses API has as Chat Completions and, when that works, skips the route for that model for 10 minutes; otherwise it tries the next candidate. Declare responses_api: false in the provider's default_capabilities to settle it (an unknown model can also cause this)",
 	)
 }
 
@@ -144,15 +216,20 @@ func isFailedResponseBody(body []byte) bool {
 const statefulTTFTAssumedTokensCap = 128_000
 
 // statefulTTFTTokens returns the token count to scale the first-token deadline by. For a
-// stateful request the history lives upstream and its size is unknown, so the estimate is
+// stateful request the history lives upstream. When marv relayed the response or
+// conversation it continues and the upstream reported its size (pin.Tokens), the history
+// is that size, added to what is visible. Otherwise its size is unknown and the estimate is
 // a lower bound only: assume up to the target's input window when the catalog knows it,
 // capped at statefulTTFTAssumedTokensCap. The visible estimate always wins when larger, so a
 // stateful request never gets less than a stateless one of the same size. Stateless requests
 // and the breaker's TTFT threshold use the estimate unchanged.
-func (s *Server) statefulTTFTTokens(ins tokenest.Inspection, canonicalID string) int {
+func (s *Server) statefulTTFTTokens(ins tokenest.Inspection, canonicalID string, pin *store.ResponseState) int {
 	est := ins.Capabilities.EstimatedInputTokens
 	if !ins.Responses.Stateful || s.catalog == nil {
 		return est
+	}
+	if pin != nil && pin.Tokens > 0 {
+		return est + pin.Tokens
 	}
 	entry, ok := s.catalog.Get(canonicalID)
 	if !ok || entry.Capabilities == nil {

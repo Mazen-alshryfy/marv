@@ -77,6 +77,11 @@ providers:
           context_window: 200000
           max_input_tokens: 180000
           max_output_tokens: 32000
+          thinking_form: adaptive
+          sampling_params: false
+          output_limit_field: max_tokens
+          responses_api: false
+          hosted_tools: []
 
   openai:
     endpoint:

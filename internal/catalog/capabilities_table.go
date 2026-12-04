@@ -72,7 +72,7 @@ func parseEmbeddedCapabilities(data []byte) ([]embeddedCapRule, error) {
 		// A thinking_levels typo in the table would otherwise ship silently into
 		// translation for every model matching this rule; validate and normalize it
 		// like a config override would be.
-		if errs := config.ValidateCapabilityLevels(fmt.Sprintf("embedded capabilities entry %q", pat), doc.Models[i].Capabilities); len(errs) > 0 {
+		if errs := config.ValidateCapabilities(fmt.Sprintf("embedded capabilities entry %q", pat), doc.Models[i].Capabilities); len(errs) > 0 {
 			return nil, errs[0]
 		}
 		g, err := glob.Compile(pat)

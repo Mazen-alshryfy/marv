@@ -52,6 +52,11 @@ var CapabilityFields = []string{
 	"context_window",
 	"max_input_tokens",
 	"max_output_tokens",
+	"thinking_form",
+	"sampling_params",
+	"output_limit_field",
+	"responses_api",
+	"hosted_tools",
 }
 
 // SetFields returns the names of the fields c sets (non-nil), in
@@ -69,6 +74,11 @@ func (c *Capabilities) SetFields() []string {
 		c.ContextWindow != nil,
 		c.MaxInputTokens != nil,
 		c.MaxOutputTokens != nil,
+		c.ThinkingForm != "",
+		c.SamplingParams != nil,
+		c.OutputLimitField != "",
+		c.ResponsesAPI != nil,
+		c.HostedTools != nil,
 	}
 	var out []string
 	for i, ok := range set {

@@ -2,6 +2,7 @@ package tokenest
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -320,5 +321,71 @@ func TestInspectBodyResponsesFeatures(t *testing.T) {
 				t.Fatalf("got %+v, want stateful=%v background=%v networkTools=%d", r, tc.stateful, tc.background, tc.networkTools)
 			}
 		})
+	}
+}
+
+// HostedTools lists each built-in tool type once, in first-use order: everything but the
+// client-executed function and custom tools, and tools with no usable type.
+func TestInspectResponsesHostedTools(t *testing.T) {
+	est := New()
+	ins, err := est.InspectBody([]byte(`{"model":"m","input":"x","tools":[
+		{"type":"web_search_preview"},{"type":"function","name":"f"},{"type":"mcp","server_url":"https://x"},
+		{"type":"custom","name":"c"},{"type":"web_search_preview"},{"type":"code_interpreter"},
+		{"name":"untyped"},{"type":7},{"type":""},"not an object"]}`))
+	if err != nil {
+		t.Fatalf("InspectBody: %v", err)
+	}
+	want := []string{"web_search_preview", "mcp", "code_interpreter"}
+	if got := ins.Responses.HostedTools; !slices.Equal(got, want) {
+		t.Fatalf("HostedTools = %v, want %v", got, want)
+	}
+	ins, err = est.InspectBody([]byte(`{"model":"m","input":"x","tools":[{"type":"function","name":"f"}]}`))
+	if err != nil {
+		t.Fatalf("InspectBody: %v", err)
+	}
+	if len(ins.Responses.HostedTools) != 0 {
+		t.Fatalf("function tools are not hosted tools: %v", ins.Responses.HostedTools)
+	}
+	// A custom tool is not a hosted tool, but it is flagged: only the Responses API has
+	// them. An explicit store: true is flagged too; leaving store out, or false, is not.
+	for body, want := range map[string][2]bool{
+		`{"model":"m","input":"x","tools":[{"type":"custom","name":"c"}]}`:                {true, false},
+		`{"model":"m","input":"x","tools":[{"type":"function","name":"f"}],"store":true}`: {false, true},
+		`{"model":"m","input":"x","store":false}`:                                         {false, false},
+		`{"model":"m","input":"x","store":"true"}`:                                        {false, false},
+		`{"model":"m","input":"x"}`:                                                       {false, false},
+	} {
+		ins, err := est.InspectBody([]byte(body))
+		if err != nil {
+			t.Fatalf("InspectBody: %v", err)
+		}
+		if got := [2]bool{ins.Responses.CustomTools, ins.Responses.StoreRequested}; got != want {
+			t.Errorf("%s: custom/store = %v, want %v", body, got, want)
+		}
+		if len(ins.Responses.HostedTools) != 0 {
+			t.Errorf("%s: custom and function tools are not hosted tools: %v", body, ins.Responses.HostedTools)
+		}
+	}
+}
+
+// The IDs of the state a request continues are read out for routing.
+func TestInspectBodyReadsResponsesStateIDs(t *testing.T) {
+	est := New()
+	for body, want := range map[string][2]string{
+		`{"model":"m","input":"x","previous_response_id":" resp_1 "}`:                    {"resp_1", ""},
+		`{"model":"m","input":"x","conversation":"conv_1"}`:                              {"", "conv_1"},
+		`{"model":"m","input":"x","conversation":{"id":"conv_2"}}`:                       {"", "conv_2"},
+		`{"model":"m","input":"x","previous_response_id":null,"conversation":""}`:        {"", ""},
+		`{"model":"m","input":"x","previous_response_id":7,"conversation":{"name":"x"}}`: {"", ""},
+		`{"model":"m","input":[{"type":"item_reference","id":"msg_1"}]}`:                 {"", ""},
+		`{"model":"m","input":"x"}`:                                                      {"", ""},
+	} {
+		ins, err := est.InspectBody([]byte(body))
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		if got := [2]string{ins.Responses.PreviousResponseID, ins.Responses.ConversationID}; got != want {
+			t.Errorf("%s: previous/conversation = %q, want %q", body, got, want)
+		}
 	}
 }

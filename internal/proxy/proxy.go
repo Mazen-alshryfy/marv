@@ -27,6 +27,7 @@ import (
 	"github.com/mwpastore/marv/internal/dashboard"
 	"github.com/mwpastore/marv/internal/dialect"
 	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/telemetry"
 	"github.com/mwpastore/marv/internal/tokenest"
 )
@@ -46,13 +47,16 @@ var (
 
 // Server wires the inference data plane and isolated admin control plane.
 type Server struct {
-	router          *router.Router
-	catalog         *catalog.Catalog
-	estimator       *tokenest.Estimator
-	telemetry       *telemetry.Collector
-	control         *control.Manager
-	dialectWarned   sync.Map // provider+dialect pairs already warned about
-	countAuthWarned sync.Map // providers already warned about for a count_tokens 401/402/403
+	router        *router.Router
+	catalog       *catalog.Catalog
+	estimator     *tokenest.Estimator
+	telemetry     *telemetry.Collector
+	control       *control.Manager
+	dialectWarned sync.Map // provider+dialect pairs already warned about
+	// responsesMissing remembers, per canonical model ID and until the stored time,
+	// that the model's server does not serve /v1/responses (see responsesMissingTTL).
+	responsesMissing sync.Map
+	countAuthWarned  sync.Map // providers already warned about for a count_tokens 401/402/403
 	// logger carries count_tokens logs; New sets slog.Default() and tests may replace it.
 	logger          *slog.Logger
 	dashboard       *dashboard.Dashboard
@@ -299,19 +303,40 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		sessionID = ins.SessionHint
 	}
 
+	reqCaps := ins.Capabilities
+	// A Responses API request that uses nothing only a Responses API server can provide
+	// (server-held state, built-in tools) can be translated for any chat upstream, so it
+	// needs neither a native route nor a provider that speaks OpenAI.
+	responsesNativeOnly := endpointPath == responsesPath && !responsesTranslatable(ins)
+	if endpointPath == responsesPath {
+		// Only here are non-function tool types Responses API built-in tools.
+		reqCaps.ResponsesAPI = responsesNativeOnly
+		reqCaps.HostedTools = ins.Responses.HostedTools
+	}
+	// A request that continues upstream-held state goes back to where marv saw it created.
+	var statePin *store.ResponseState
+	if endpointPath == responsesPath && ins.Responses.Stateful {
+		if st, ok := s.lookupResponsesState(auth.VirtualKeyID, ins); ok {
+			statePin = &st
+		}
+	}
 	routeReq := router.Request{
 		Auth:           auth,
 		RequestedModel: ins.Model,
 		Dialect:        clientDialect,
 		SessionID:      sessionID,
 		Headers:        headers,
-		Capabilities:   ins.Capabilities,
+		Capabilities:   reqCaps,
 		PromptExcerpt:  ins.ClassifierExcerpt,
-		// The Responses API has no translation: route only to providers that natively
-		// speak OpenAI, so others are pruned up front (checkResponsesEgress is the backstop).
-		// The same holds for the TypeSafe dialect, which also has no use for a classifier.
-		RequireNativeDialect: endpointPath == responsesPath || endpointPath == systemOnePath,
+		// A Responses API request that cannot be translated goes only to providers that
+		// natively speak OpenAI, so others are pruned up front (checkResponsesEgress is the
+		// backstop). The TypeSafe dialect has no translation at all, and no use for a
+		// classifier.
+		RequireNativeDialect: responsesNativeOnly || endpointPath == systemOnePath,
 		SkipClassifier:       endpointPath == systemOnePath,
+	}
+	if statePin != nil {
+		routeReq.StateTarget = statePin.TargetID
 	}
 	dec, routeErr := s.router.Route(r.Context(), routeReq)
 
@@ -391,6 +416,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	var retryErr error
 	prevCandidateID := ""
 	attempts := 0
+	// responsesViaChat marks candidates whose server answered 404/405 for /v1/responses
+	// during this request: they are tried once more, translated to Chat Completions.
+	// From then on such a candidate is an ordinary translated one, so whatever it answers
+	// (a second 404 included) is handled as for any Chat Completions request.
+	responsesViaChat := map[string]bool{}
 
 	for len(queue) > 0 {
 		step := queue[0]
@@ -419,7 +449,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		fbReason := "" // why the previous attempt was abandoned, for this attempt's trace span
 		if prevCandidateID != "" {
 			fbReason = fallbackReason(candStatus, lastErr)
-			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fbReason)
+			// Retrying the same candidate in another form is not a fallback to count.
+			if prevCandidateID != cand.CanonicalID || !responsesViaChat[cand.CanonicalID] {
+				s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fbReason)
+			}
 		}
 		candStatus = 0
 		prevCandidateID = cand.CanonicalID
@@ -438,7 +471,43 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// client's dialect; invoke cross-dialect translation only when crossing dialects.
 		upstreamDialect := clientDialect
 		upstreamPath := endpointPath
-		if !cand.ProviderCfg.Speaks(clientDialect) {
+		// clientWire names the client's request shape in messages; translateResponses is
+		// set when a Responses API request is to be sent in another shape, which includes
+		// Chat Completions on a provider that speaks OpenAI.
+		clientWire := clientDialect
+		translateResponses := false
+		if endpointPath == responsesPath {
+			clientWire = dialect.Responses
+			// An explicit responses_api decides; undeclared, the route is asked for unless
+			// it was missing a moment ago.
+			declared := s.responsesAPIDeclared(cand.CanonicalID)
+			native := cand.ProviderCfg.Speaks(dialect.OpenAI)
+			switch {
+			case !native:
+			case declared != nil:
+				native = *declared
+			default:
+				native = !responsesViaChat[cand.CanonicalID] && (responsesNativeOnly || !s.responsesKnownMissing(cand.CanonicalID))
+			}
+			if !native {
+				if responsesNativeOnly {
+					// Routing prunes these; a catch-all target, which is never
+					// capability-checked, can still get here.
+					lastErr = fmt.Errorf("%w: this %s request uses server-held state or built-in tools and %s does not serve the OpenAI Responses API", router.ErrDialectMismatch, responsesPath, cand.CanonicalID)
+					continue
+				}
+				if !cand.ProviderCfg.Speaks(dialect.OpenAI) {
+					upstreamDialect = cand.ProviderCfg.PrimaryDialect()
+				}
+				if !dialect.CanTranslateResponses(upstreamDialect) {
+					lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) unsupported for %s", clientWire, upstreamDialect, cand.CanonicalID)
+					lastNoTranslationErr = lastErr
+					continue
+				}
+				upstreamPath = dialect.EndpointPath(upstreamDialect)
+				translateResponses = true
+			}
+		} else if !cand.ProviderCfg.Speaks(clientDialect) {
 			upstreamDialect = cand.ProviderCfg.PrimaryDialect()
 			if !dialect.CanTranslate(clientDialect, upstreamDialect) {
 				lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) unsupported for %s", clientDialect, upstreamDialect, cand.CanonicalID)
@@ -447,7 +516,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 			upstreamPath = dialect.EndpointPath(upstreamDialect)
 		}
-		translated := upstreamDialect != clientDialect
+		translated := upstreamDialect != clientDialect || translateResponses
 		rec.UpstreamDialect = upstreamDialect
 		rec.Translated = translated
 		// Cleared per candidate alongside the dialect fields: a mapping recorded for an
@@ -457,25 +526,30 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 		var rewritten []byte
 		var rewriteErr error
+		// respTr is set for a translated Responses API request; it turns the upstream's
+		// answer back into Responses API form.
+		var respTr *dialect.ResponsesTranslation
 		if translated {
-			rOpts := &dialect.RequestOptions{
-				ThinkingLevels: s.thinkingLevelsFor(cand.CanonicalID),
-				OnThinkingAdjustment: func(requested, effective string) {
-					// Make a level mapping visible: per-attempt record field and debug log.
-					rec.ThinkingMapping = requested + "->" + effective
-					s.logger.Debug("translated thinking level",
-						"request_id", reqID, "model", cand.CanonicalID,
-						"requested", requested, "effective", effective)
-				},
+			rOpts := s.requestOptionsFor(cand.CanonicalID)
+			rOpts.OnThinkingAdjustment = func(requested, effective string) {
+				// Make a level mapping visible: per-attempt record field and debug log.
+				rec.ThinkingMapping = requested + "->" + effective
+				s.logger.Debug("translated thinking level",
+					"request_id", reqID, "model", cand.CanonicalID,
+					"requested", requested, "effective", effective)
 			}
-			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamDialect, body, cand.UpstreamModel, rOpts)
+			if translateResponses {
+				respTr, rewritten, rewriteErr = dialect.TranslateResponsesRequest(body, upstreamDialect, cand.UpstreamModel, rOpts)
+			} else {
+				rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamDialect, body, cand.UpstreamModel, rOpts)
+			}
 			if rewriteErr != nil {
 				// Specific to this candidate's dialect: a later candidate (possibly one that
 				// speaks the client's dialect natively) may still take the request unchanged.
 				if lastErr == nil || lastErr == lastTranslateErr || lastErr == lastNoTranslationErr {
-					lastErr = fmt.Errorf("failed to translate %s request to %s for %s: %w", clientDialect, upstreamDialect, cand.CanonicalID, rewriteErr)
+					lastErr = fmt.Errorf("failed to translate %s request to %s for %s: %w", clientWire, upstreamDialect, cand.CanonicalID, rewriteErr)
 					lastTranslateErr = lastErr
-					translateClientMsg = fmt.Sprintf("failed to translate %s request to %s: %v", clientDialect, upstreamDialect, rewriteErr)
+					translateClientMsg = fmt.Sprintf("failed to translate %s request to %s: %v", clientWire, upstreamDialect, rewriteErr)
 				}
 				continue
 			}
@@ -529,6 +603,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 		}
 
+		// State held by this provider is visible only to the key that created it, so that
+		// key is used whatever its cooldown, and no other is tried. A key that is no longer
+		// configured cannot be pinned; the keys are then used in rotation as usual.
+		var pinnedKey string
+		pinnedKeyIdx, keyPinned := -1, false
+		if statePin != nil && upstreamPath == responsesPath && statePin.ProviderID == cand.ProviderID {
+			if pinnedKey, pinnedKeyIdx, keyPinned = s.catalog.SelectKeyByFingerprint(cand.ProviderID, statePin.KeyFingerprint); keyPinned {
+				maxKeyTries = 1
+			}
+		}
+		rec.StatePin = statePinLabel(dec.StateTarget != "", keyPinned)
+
 		candOutcome := router.OutcomeNeutral
 		candFailReason := ""
 
@@ -565,7 +651,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				}
 			}
 			// Inject upstream key (or strip completely for keyless providers).
-			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
+			upKey, keyIdx := pinnedKey, pinnedKeyIdx
+			if !keyPinned {
+				upKey, keyIdx = s.catalog.SelectKeyWithIndex(cand.ProviderID)
+			}
 			rec.NoteUpstreamAttemptKey(keyIdx)
 			setUpstreamKey(upReq.Header, cand.ProviderCfg, upstreamDialect, upKey)
 
@@ -574,9 +663,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				client = s.streamClient
 			}
 
-			// Fail closed: a /v1/responses request only ever goes, unchanged, to a native
-			// upstream /v1/responses route. There is no translation for this API.
-			if egressErr := checkResponsesEgress(endpointPath, cand.ProviderCfg, upReq.URL.String()); egressErr != nil {
+			// Fail closed: a /v1/responses request goes unchanged only to a native upstream
+			// /v1/responses route, and a translated one never goes to such a route.
+			if egressErr := checkResponsesEgress(endpointPath, respTr != nil, cand.ProviderCfg, upReq.URL.String()); egressErr != nil {
 				attemptCancel()
 				candOutcome = router.OutcomeNeutral
 				candFailReason = ""
@@ -590,7 +679,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// and can fall back cleanly instead of emitting a 200 with an empty body.
 			var ttft *ttftDeadline
 			if ins.Stream && s.ttftTTL > 0 {
-				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, s.ttftPer1k, s.statefulTTFTTokens(ins, cand.CanonicalID))
+				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, s.ttftPer1k, s.statefulTTFTTokens(ins, cand.CanonicalID, statePin))
 				ttft = newTTFTDeadline(ttftBudget, attemptCancel)
 			}
 			// stopTTFTTimer disarms the deadline and reports whether it had already fired
@@ -631,8 +720,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 			// A server without /v1/responses says nothing about the model or the provider's
 			// health: try the next candidate, and relay this answer only if none serves it.
-			if responsesEndpointMissing(endpointPath, upResp.StatusCode) {
+			if responsesEndpointMissing(upstreamPath, upResp.StatusCode) {
 				stopTTFTTimer()
+				if !responsesNativeOnly && s.responsesAPIDeclared(cand.CanonicalID) == nil {
+					// The request does not need the Responses API and nothing says this
+					// model has it: try this same candidate again as Chat Completions
+					// before moving on to another. A model declared responses_api: true
+					// is taken at its word, so its 404 is about the model, not the route.
+					responsesViaChat[cand.CanonicalID] = true
+					queue = append([]router.PlanStep{step}, queue...)
+				}
 				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
 				lastRespStatus = upResp.StatusCode
 				lastRespBody = errBody
@@ -641,7 +738,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				candStatus = upResp.StatusCode
 				upResp.Body.Close()
 				attemptCancel()
-				lastErr = fmt.Errorf("upstream HTTP %d: %s not served", upResp.StatusCode, responsesPath)
+				lastErr = fmt.Errorf("upstream HTTP %d: %s not served", upResp.StatusCode, upstreamPath)
 				candOutcome = router.OutcomeNeutral
 				candFailReason = ""
 				break
@@ -692,7 +789,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				}
 
 				if translated {
-					tr, trErr := dialect.NewStreamTranslator(upstreamDialect, clientDialect, rewriteModel, clientWantsStreamUsage(clientDialect, body))
+					var tr dialect.StreamTranslator
+					var trErr error
+					if respTr != nil {
+						tr = respTr.Stream(rewriteModel)
+					} else {
+						tr, trErr = dialect.NewStreamTranslator(upstreamDialect, clientDialect, rewriteModel, clientWantsStreamUsage(clientDialect, body))
+					}
 					if trErr != nil {
 						stopTTFTTimer()
 						upResp.Body.Close()
@@ -743,6 +846,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					// First translated SSE frame arrived — commit boundary reached!
 					if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 						s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+						if responsesViaChat[cand.CanonicalID] {
+							s.noteResponsesMissing(cand.CanonicalID)
+						}
 						s.router.CommitSessionPin(dec, cand.CanonicalID)
 					}
 					rec.UpstreamProvider = cand.ProviderID
@@ -843,6 +949,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 				// Flush buffered initial lines and stream the remainder strictly under stream_idle.
 				usage := &sseUsageTracker{}
+				if upstreamPath == responsesPath {
+					usage.state = &responsesStateObserver{}
+				}
 				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect, usage)
 				upResp.Body.Close()
 				attemptCancel()
@@ -871,6 +980,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					}
 				} else {
 					releaseBreaker(finalTTFT, router.OutcomeSuccess, "")
+					if usage.state != nil && upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+						s.rememberResponsesState(auth.VirtualKeyID, ins, usage.state, cand, upKey)
+					}
 				}
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
@@ -954,7 +1066,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
-			if endpointPath == responsesPath && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && isFailedResponseBody(respBody) {
+			if upstreamPath == responsesPath && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && isFailedResponseBody(respBody) {
 				// A 2xx whose body says `status: "failed"` is a model failure: nothing has
 				// been written yet, so fall back, and relay this body only if none succeeds.
 				lastRespStatus = upResp.StatusCode
@@ -976,17 +1088,25 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					if dec.ResponseModelMode == "requested" {
 						responseModel = dec.RequestedModel
 					}
-					translatedBody, tErr := dialect.TranslateResponse(upstreamDialect, clientDialect, respBody, responseModel)
+					var translatedBody []byte
+					var tErr error
+					if respTr != nil {
+						translatedBody, tErr = respTr.Response(respBody, responseModel)
+					} else {
+						translatedBody, tErr = dialect.TranslateResponse(upstreamDialect, clientDialect, respBody, responseModel)
+					}
 					if tErr != nil {
 						// Nothing has been written downstream: treat a malformed or
 						// untranslatable 2xx as this candidate's failure and fall back.
 						candOutcome = router.OutcomeModelError
 						candFailReason = "response_translation_error"
-						lastErr = fmt.Errorf("failed to translate %s response to %s: %w", upstreamDialect, clientDialect, tErr)
+						lastErr = fmt.Errorf("failed to translate %s response to %s: %w", upstreamDialect, clientWire, tErr)
 						retryErr = lastErr
 						break
 					}
 					respBody = translatedBody
+				} else if respTr != nil {
+					respBody = respTr.Error(upResp.StatusCode, respBody)
 				} else {
 					respBody = dialect.TranslateError(upstreamDialect, clientDialect, upResp.StatusCode, respBody)
 				}
@@ -995,6 +1115,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 				s.router.CommitSessionPin(dec, cand.CanonicalID)
+				if responsesViaChat[cand.CanonicalID] {
+					s.noteResponsesMissing(cand.CanonicalID)
+				}
+				if upstreamPath == responsesPath {
+					obs := &responsesStateObserver{}
+					obs.noteBody(respBody)
+					s.rememberResponsesState(auth.VirtualKeyID, ins, obs, cand, upKey)
+				}
 			}
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel
@@ -1204,15 +1332,22 @@ func copySafeResponseHeaders(dst, src http.Header) {
 	}
 }
 
-// thinkingLevelsFor returns the target model's resolved thinking-level set from
-// the catalog (empty when unknown, which leaves translation to its per-model
-// defaults). Virtual targets never reach here with their own ID: translation
-// runs only on the resolved real model, so levels are always the upstream's.
-func (s *Server) thinkingLevelsFor(canonicalID string) []string {
+// requestOptionsFor returns the translation options for a target model from its
+// resolved catalog capabilities: the thinking-level set and the declared request
+// forms. Every field is empty when unknown, which leaves translation to its
+// per-model defaults. Virtual targets never reach here with their own ID:
+// translation runs only on the resolved real model, so the values are always the
+// upstream's.
+func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
+	opts := &dialect.RequestOptions{}
 	if e, ok := s.catalog.Get(canonicalID); ok && e != nil && e.Capabilities != nil {
-		return e.Capabilities.ThinkingLevels
+		c := e.Capabilities
+		opts.ThinkingLevels = c.ThinkingLevels
+		opts.ThinkingForm = c.ThinkingForm
+		opts.SamplingParams = c.SamplingParams
+		opts.OutputLimitField = c.OutputLimitField
 	}
-	return nil
+	return opts
 }
 
 func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {

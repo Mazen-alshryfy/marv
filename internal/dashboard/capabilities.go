@@ -5,6 +5,11 @@ import "github.com/mwpastore/marv/internal/config"
 // missingCapabilities lists the nil (unknown) capability attributes for a model
 // with each attribute classified as auto-discoverable for the provider engine or
 // manual-config-only. A nil caps pointer reports all 8 attributes as missing.
+// The request-form fields (thinking_form, sampling_params, output_limit_field)
+// and the Responses API fields (responses_api, hosted_tools) are never gaps:
+// the former fall back to a model-name rule, and the latter only matter to
+// providers that serve /v1/responses, where unknown is found out at request
+// time.
 func missingCapabilities(engine string, caps *config.Capabilities) []AttrGap {
 	// A model known to have no reasoning support cannot declare thinking levels,
 	// so a gap there would be un-clearable noise: only flag it when reasoning is

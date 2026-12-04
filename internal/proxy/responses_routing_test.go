@@ -23,11 +23,14 @@ import (
 // responsesMock is an OpenAI-compatible upstream whose /v1/responses behaviour is chosen
 // by a keyword in the request body (honoured by the "flaky" mock only). It records every path it is asked for.
 type responsesMock struct {
-	srv    *httptest.Server
-	hits   atomic.Int32
-	mu     sync.Mutex
-	paths  []string
-	bodies []string
+	srv  *httptest.Server
+	hits atomic.Int32
+	// serveChat makes the mock answer /v1/chat/completions (and /v1/messages, in the
+	// Anthropic shape) too; by default it serves /v1/responses only.
+	serveChat atomic.Bool
+	mu        sync.Mutex
+	paths     []string
+	bodies    []string
 }
 
 func newResponsesMock(t *testing.T, name string, serveResponses bool) *responsesMock {
@@ -51,6 +54,10 @@ func newResponsesMock(t *testing.T, name string, serveResponses bool) *responses
 			return
 		}
 		m.hits.Add(1)
+		if m.serveChat.Load() && r.URL.Path != responsesPath {
+			serveChatMock(w, r.URL.Path, name, strings.Contains(string(body), `"stream":true`))
+			return
+		}
 		if r.URL.Path != responsesPath || !serveResponses {
 			http.NotFound(w, r)
 			return
@@ -103,6 +110,69 @@ func newResponsesMock(t *testing.T, name string, serveResponses bool) *responses
 	return m
 }
 
+// serveChatMock answers a Chat Completions or Anthropic Messages request with the text
+// "chat-<name>" and one get_weather tool call.
+func serveChatMock(w http.ResponseWriter, path, name string, stream bool) {
+	switch {
+	case path == "/v1/chat/completions" && !stream:
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"chat-%s","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`, name)
+	case path == "/v1/chat/completions":
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, chunk := range []string{
+			`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+			`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"chat-` + name + `"},"finish_reason":null}]}`,
+			`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]},"finish_reason":null}]}`,
+			`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Oslo\"}"}}]},"finish_reason":null}]}`,
+			`{"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+			`{"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`,
+			`[DONE]`,
+		} {
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+		}
+	case path == "/v1/messages" && !stream:
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"chat-%s"},{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Oslo"}}],"stop_reason":"tool_use","usage":{"input_tokens":7,"output_tokens":3}}`, name)
+	case path == "/v1/messages":
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, ev := range [][2]string{
+			{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":7,"output_tokens":0}}}`},
+			{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"chat-` + name + `"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+			{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Oslo\"}"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}`},
+			{"message_stop", `{"type":"message_stop"}`},
+		} {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev[0], ev[1])
+		}
+	default:
+		http.Error(w, "404 page not found", http.StatusNotFound)
+	}
+}
+
+// pathsSeen returns the inference paths the mock was asked for, in order.
+func (m *responsesMock) pathsSeen() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, p := range m.paths {
+		if p != "/v1/models" && p != "/metrics" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// resetPaths forgets the paths seen so far.
+func (m *responsesMock) resetPaths() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.paths = nil
+}
+
 func (m *responsesMock) lastBody() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -114,6 +184,7 @@ func (m *responsesMock) lastBody() string {
 
 type responsesHarness struct {
 	t                        *testing.T
+	server                   *Server
 	url                      string
 	tel                      *telemetry.Collector
 	good, flaky, nores, anth *responsesMock
@@ -198,7 +269,8 @@ virtual_providers:
 		t.Fatalf("router: %v", err)
 	}
 	h.tel = telemetry.New(cfg.Telemetry, nil)
-	srv := httptest.NewServer(New(rt, cat, h.tel).DataHandler())
+	h.server = New(rt, cat, h.tel)
+	srv := httptest.NewServer(h.server.DataHandler())
 	t.Cleanup(srv.Close)
 	h.url = srv.URL
 	return h
@@ -224,12 +296,13 @@ func (h *responsesHarness) lastRecord() telemetry.DecisionRecord {
 	return recent[0]
 }
 
-// A server that speaks OpenAI but not /v1/responses answers 404; that must not stop a
-// configured fallback from serving the request.
+// A server that speaks OpenAI but not /v1/responses answers 404. For a request that needs
+// the Responses API itself (here a built-in tool) that must not stop a configured
+// fallback from serving it.
 func TestResponsesEndpointMissingFallsBack(t *testing.T) {
 	h := newResponsesHarness(t)
 	for _, stream := range []bool{false, true} {
-		body := fmt.Sprintf(`{"model":"virtual/nores-first","input":"hi","stream":%v}`, stream)
+		body := fmt.Sprintf(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}],"stream":%v}`, stream)
 		status, hdr, resp := h.post(body)
 		if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" || !strings.Contains(resp, "from-good") {
 			t.Fatalf("stream=%v: expected fallback to good/m, got status=%d model=%q body=%s", stream, status, hdr.Get("X-Marv-Model"), resp)
@@ -239,7 +312,7 @@ func TestResponsesEndpointMissingFallsBack(t *testing.T) {
 		t.Fatalf("primary was never tried")
 	}
 	// With no other candidate the upstream 404 is still relayed as-is.
-	if status, _, _ := h.post(`{"model":"nores/m","input":"hi"}`); status != http.StatusNotFound {
+	if status, _, _ := h.post(`{"model":"nores/m","input":"hi","tools":[{"type":"web_search"}]}`); status != http.StatusNotFound {
 		t.Fatalf("expected the upstream 404 to be relayed for a lone candidate, got %d", status)
 	}
 	if got := h.lastRecord().Endpoint; got != responsesPath {
@@ -352,12 +425,19 @@ func TestResponsesLocalOnlyRefusesNetworkTools(t *testing.T) {
 	}
 }
 
-// /v1/responses has no translation. An Anthropic-only provider must never receive it,
-// in any form: in particular never as a /v1/messages call with an empty conversation.
+// A request that needs the Responses API itself (server-held state, a built-in tool)
+// cannot be translated. An Anthropic-only provider must never receive it, in any form:
+// in particular never as a /v1/messages call with an empty conversation.
 func TestResponsesNeverSentToNonNativeProvider(t *testing.T) {
 	h := newResponsesHarness(t)
-	if status, _, _ := h.post(`{"model":"anth/m","input":"hello"}`); status != http.StatusBadRequest {
-		t.Fatalf("expected 400 for an Anthropic-only provider, got %d", status)
+	for _, body := range []string{
+		`{"model":"anth/m","input":"hello","previous_response_id":"resp_1"}`,
+		`{"model":"anth/m","input":[{"type":"item_reference","id":"msg_1"}]}`,
+		`{"model":"anth/m","input":"hello","tools":[{"type":"web_search"}]}`,
+	} {
+		if status, _, resp := h.post(body); status != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400 for an Anthropic-only provider, got %d: %s", body, status, resp)
+		}
 	}
 	if n := h.anth.hits.Load(); n != 0 {
 		h.anth.mu.Lock()
@@ -367,31 +447,37 @@ func TestResponsesNeverSentToNonNativeProvider(t *testing.T) {
 }
 
 // checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
-// must refuse whatever an earlier layer (routing, a future translator) lets through.
+// must refuse whatever an earlier layer lets through: an untranslated request going
+// anywhere but a native /v1/responses route, and a translated one going to such a route.
 func TestCheckResponsesEgress(t *testing.T) {
 	openai := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}}}
 	anthOnly := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic"}}}
 	anthBoth := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic", "openai"}}}
 	cases := []struct {
-		name     string
-		endpoint string
-		p        *config.ProviderConfig
-		url      string
-		ok       bool
+		name       string
+		endpoint   string
+		translated bool
+		p          *config.ProviderConfig
+		url        string
+		ok         bool
 	}{
-		{"native", responsesPath, openai, "http://u/v1/responses", true},
-		{"native with base path", responsesPath, openai, "http://u/openai/v1/responses", true},
-		{"anthropic primary that also speaks openai", responsesPath, anthBoth, "http://u/v1/responses", true},
-		{"anthropic-only provider", responsesPath, anthOnly, "http://u/v1/responses", false},
-		{"translated to messages", responsesPath, anthOnly, "http://u/v1/messages", false},
-		{"rewritten to chat completions", responsesPath, openai, "http://u/v1/chat/completions", false},
-		{"rewritten to messages on an openai provider", responsesPath, openai, "http://u/v1/messages", false},
-		{"nil provider", responsesPath, nil, "http://u/v1/responses", false},
-		{"other endpoints are not checked", "/v1/chat/completions", anthOnly, "http://u/v1/messages", true},
+		{"native", responsesPath, false, openai, "http://u/v1/responses", true},
+		{"native with base path", responsesPath, false, openai, "http://u/openai/v1/responses", true},
+		{"anthropic primary that also speaks openai", responsesPath, false, anthBoth, "http://u/v1/responses", true},
+		{"anthropic-only provider", responsesPath, false, anthOnly, "http://u/v1/responses", false},
+		{"untranslated to messages", responsesPath, false, anthOnly, "http://u/v1/messages", false},
+		{"untranslated to chat completions", responsesPath, false, openai, "http://u/v1/chat/completions", false},
+		{"untranslated to messages on an openai provider", responsesPath, false, openai, "http://u/v1/messages", false},
+		{"nil provider", responsesPath, false, nil, "http://u/v1/responses", false},
+		{"translated to chat completions", responsesPath, true, openai, "http://u/v1/chat/completions", true},
+		{"translated to messages", responsesPath, true, anthOnly, "http://u/v1/messages", true},
+		{"translated but sent to a responses route", responsesPath, true, openai, "http://u/v1/responses", false},
+		{"translated with an unparseable URL", responsesPath, true, openai, "http://u/%zz", false},
+		{"other endpoints are not checked", "/v1/chat/completions", false, anthOnly, "http://u/v1/messages", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkResponsesEgress(tc.endpoint, tc.p, tc.url)
+			err := checkResponsesEgress(tc.endpoint, tc.translated, tc.p, tc.url)
 			if (err == nil) != tc.ok {
 				t.Fatalf("checkResponsesEgress = %v, want ok=%v", err, tc.ok)
 			}
@@ -461,14 +547,14 @@ providers:
 
 	ins := tokenest.Inspection{}
 	ins.Capabilities.EstimatedInputTokens = 6
-	if got := s.statefulTTFTTokens(ins, "p/m"); got != 6 {
+	if got := s.statefulTTFTTokens(ins, "p/m", nil); got != 6 {
 		t.Fatalf("stateless request: got %d, want its own estimate 6", got)
 	}
 	ins.Responses.Stateful = true
-	if got := s.statefulTTFTTokens(ins, "p/m"); got != window {
+	if got := s.statefulTTFTTokens(ins, "p/m", nil); got != window {
 		t.Fatalf("stateful request: got %d, want the input window %d", got, window)
 	}
-	if got := s.statefulTTFTTokens(ins, "p/unknown"); got != 6 {
+	if got := s.statefulTTFTTokens(ins, "p/unknown", nil); got != 6 {
 		t.Fatalf("stateful request, unknown window: got %d, want the estimate 6", got)
 	}
 }
@@ -501,21 +587,21 @@ providers:
 	ins := tokenest.Inspection{}
 	ins.Responses.Stateful = true
 	ins.Capabilities.EstimatedInputTokens = 6
-	if got := s.statefulTTFTTokens(ins, "p/huge"); got != statefulTTFTAssumedTokensCap {
+	if got := s.statefulTTFTTokens(ins, "p/huge", nil); got != statefulTTFTAssumedTokensCap {
 		t.Fatalf("stateful request on a 1M window: got %d tokens, want the cap %d", got, statefulTTFTAssumedTokensCap)
 	}
 	// Worst case at default settings: base + 64s, not base + ~500s.
-	budget := router.EffectiveTTFTBudget(30*time.Second, 500*time.Millisecond, s.statefulTTFTTokens(ins, "p/huge"))
+	budget := router.EffectiveTTFTBudget(30*time.Second, 500*time.Millisecond, s.statefulTTFTTokens(ins, "p/huge", nil))
 	if budget != 94*time.Second {
 		t.Fatalf("worst-case stateful budget = %v, want 1m34s", budget)
 	}
 
 	ins.Capabilities.EstimatedInputTokens = 300_000
-	if got := s.statefulTTFTTokens(ins, "p/huge"); got != 300_000 {
+	if got := s.statefulTTFTTokens(ins, "p/huge", nil); got != 300_000 {
 		t.Fatalf("visible estimate above the cap: got %d, want the estimate 300000", got)
 	}
 	ins.Responses.Stateful = false
-	if got := s.statefulTTFTTokens(ins, "p/huge"); got != 300_000 {
+	if got := s.statefulTTFTTokens(ins, "p/huge", nil); got != 300_000 {
 		t.Fatalf("stateless request: got %d, want its own estimate", got)
 	}
 }

@@ -92,6 +92,60 @@ type anthropicEffortStates struct {
 	Max       *capabilitySupport `json:"max"`
 }
 
+// anthropicThinkingStates mirrors the thinking capability: an overall support
+// gate plus the thinking type configurations the model accepts. Every member
+// stays raw and is decoded on its own, so a foreign value under one of them
+// degrades only what that member states.
+type anthropicThinkingStates struct {
+	Supported json.RawMessage `json:"supported"`
+	Types     json.RawMessage `json:"types"`
+}
+
+type anthropicThinkingTypes struct {
+	Adaptive json.RawMessage `json:"adaptive"`
+	Enabled  json.RawMessage `json:"enabled"`
+}
+
+// supported returns the overall gate, or nil when it is absent or not a bool.
+func (t anthropicThinkingStates) supported() *bool {
+	var v bool
+	if !tryDecodeLenient(t.Supported, &v) {
+		return nil
+	}
+	return &v
+}
+
+// form maps the stated thinking types onto Capabilities.ThinkingForm, or ""
+// when the answer is not fully stated. The overall gate comes first, as it
+// does for effort: thinking stated unsupported is "none" whatever the types
+// say. Otherwise adaptive wins when the model accepts it (a model that
+// accepts both has the manual budget deprecated); "manual" and "none" need
+// adaptive stated false, and "none" needs enabled stated false too, so a
+// missing or malformed member never turns thinking off.
+func (t anthropicThinkingStates) form() string {
+	if s := t.supported(); s != nil && !*s {
+		return config.ThinkingFormNone
+	}
+	var types anthropicThinkingTypes
+	if !tryDecodeLenient(t.Types, &types) {
+		return ""
+	}
+	var adaptive, enabled capabilitySupport
+	if !tryDecodeLenient(types.Adaptive, &adaptive) || adaptive.Supported == nil {
+		return ""
+	}
+	if *adaptive.Supported {
+		return config.ThinkingFormAdaptive
+	}
+	if !tryDecodeLenient(types.Enabled, &enabled) || enabled.Supported == nil {
+		return ""
+	}
+	if *enabled.Supported {
+		return config.ThinkingFormManual
+	}
+	return config.ThinkingFormNone
+}
+
 // canonicalThinkingLevels filters candidate level names down to the canonical
 // scale, emitted in scale order. "none" is dropped even when upstream lists
 // it: asking for no thinking stays an explicit request-level decision, so a
@@ -173,6 +227,8 @@ type openRouterReasoning struct {
 //   - Anthropic capabilities.image_input / structured_outputs / thinking
 //     .supported -> Vision / StructuredOutputs / Reasoning; capabilities.effort
 //     per-level flags (gated on effort.supported) -> ThinkingLevels;
+//     capabilities.thinking.types.adaptive / .enabled -> ThinkingForm (see
+//     anthropicThinkingStates.form);
 //   - OpenRouter top-level context_length -> ContextWindow ONLY.
 //     top_provider.max_completion_tokens is deliberately NOT mapped: it
 //     describes a single endpoint whose fan-out marv does not see, and 124 of
@@ -252,11 +308,16 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 				caps.StructuredOutputs = &v
 				stated = true
 			}
-			var th capabilitySupport
-			if tryDecodeLenient(wire.Thinking, &th) && th.Supported != nil {
-				v := *th.Supported
-				caps.Reasoning = &v
-				stated = true
+			var th anthropicThinkingStates
+			if tryDecodeLenient(wire.Thinking, &th) {
+				if v := th.supported(); v != nil {
+					caps.Reasoning = v
+					stated = true
+				}
+				if form := th.form(); form != "" {
+					caps.ThinkingForm = form
+					stated = true
+				}
 			}
 			var effort anthropicEffortStates
 			if tryDecodeLenient(wire.Effort, &effort) && effort.Supported != nil && *effort.Supported {
