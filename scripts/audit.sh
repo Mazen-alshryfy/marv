@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-vuln_version="${VULN_VERSION:-v1.1.4}"
+vuln_version="${VULN_VERSION:-v1.10.0}"
 tools_version="${TOOLS_VERSION:-v0.53.0}"
 
 # WHY a scratch build instead of `go install ...@version`:
