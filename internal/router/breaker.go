@@ -7,6 +7,7 @@ import (
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/store"
 )
 
 type BreakerState string
@@ -56,12 +57,8 @@ type AcquireToken struct {
 }
 
 // DrainEntry records a manual or agent-initiated temporary drain on a provider or model.
-type DrainEntry struct {
-	Target    string    `json:"target"` // "<provider>" or "<provider>/<model>"
-	Reason    string    `json:"reason,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at,omitempty"` // zero means indefinite until undrained
-}
+// Drains are held in a store.DrainStore; the alias keeps the router's existing name.
+type DrainEntry = store.DrainEntry
 
 // BreakerStatus is a read-only snapshot of a breaker scope for admin inspection & metrics.
 type BreakerStatus struct {
@@ -108,10 +105,16 @@ type CircuitBreaker struct {
 	canaryTTL     time.Duration // optional override for tests; defaults to max(2*cooldown, 2m)
 	scopes        map[string]*scopeEntry
 	providerSlots map[string]*providerSlotState
-	drains        map[string]DrainEntry
+	drains        store.DrainStore // accessed only under mu, so drain checks stay atomic with admission
 }
 
+// NewCircuitBreaker builds a breaker with its own in-memory drain store.
 func NewCircuitBreaker(cfg config.CircuitBreakersConfig, cat *catalog.Catalog) *CircuitBreaker {
+	return newCircuitBreaker(cfg, cat, store.NewMemoryDrains())
+}
+
+// newCircuitBreaker builds a breaker whose drains live in drains.
+func newCircuitBreaker(cfg config.CircuitBreakersConfig, cat *catalog.Catalog, drains store.DrainStore) *CircuitBreaker {
 	applyBreakerDefaults(&cfg.Default)
 	return &CircuitBreaker{
 		cfg:           cfg,
@@ -119,7 +122,7 @@ func NewCircuitBreaker(cfg config.CircuitBreakersConfig, cat *catalog.Catalog) *
 		now:           time.Now,
 		scopes:        make(map[string]*scopeEntry),
 		providerSlots: make(map[string]*providerSlotState),
-		drains:        make(map[string]DrainEntry),
+		drains:        drains,
 	}
 }
 
@@ -253,7 +256,7 @@ func (cb *CircuitBreaker) Drain(target string, ttl time.Duration, reason string)
 	if ttl > 0 {
 		ent.ExpiresAt = now.Add(ttl)
 	}
-	cb.drains[target] = ent
+	cb.drains.Put(ent)
 	return ent
 }
 
@@ -261,25 +264,14 @@ func (cb *CircuitBreaker) Drain(target string, ttl time.Duration, reason string)
 func (cb *CircuitBreaker) Undrain(target string) bool {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	_, ok := cb.drains[target]
-	delete(cb.drains, target)
-	return ok
+	return cb.drains.Delete(target)
 }
 
 // ListDrains returns all currently active (non-expired) drains.
 func (cb *CircuitBreaker) ListDrains() []DrainEntry {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	now := cb.now()
-	out := make([]DrainEntry, 0, len(cb.drains))
-	for k, d := range cb.drains {
-		if !d.ExpiresAt.IsZero() && now.After(d.ExpiresAt) {
-			delete(cb.drains, k)
-			continue
-		}
-		out = append(out, d)
-	}
-	return out
+	return cb.drains.List(cb.now())
 }
 
 // IsDrained reports whether the given canonical model or its provider is currently drained.
@@ -290,18 +282,8 @@ func (cb *CircuitBreaker) IsDrained(canonicalID, providerID string) (bool, strin
 }
 
 func (cb *CircuitBreaker) isDrainedLocked(canonicalID, providerID string) (bool, string) {
-	now := cb.now()
-	for _, key := range []string{canonicalID, providerID} {
-		if key == "" {
-			continue
-		}
-		if d, ok := cb.drains[key]; ok {
-			if !d.ExpiresAt.IsZero() && now.After(d.ExpiresAt) {
-				delete(cb.drains, key)
-				continue
-			}
-			return true, fmt.Sprintf("drained(%s): %s", key, d.Reason)
-		}
+	if d, ok := cb.drains.Lookup(cb.now(), canonicalID, providerID); ok {
+		return true, fmt.Sprintf("drained(%s): %s", d.Target, d.Reason)
 	}
 	return false, ""
 }

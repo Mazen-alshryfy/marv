@@ -16,6 +16,7 @@ import (
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/dialect"
+	"github.com/mwpastore/marv/internal/store"
 )
 
 var (
@@ -179,12 +180,23 @@ type Router struct {
 	catalog    *catalog.Catalog
 	classifier Classifier
 	logger     *slog.Logger
-	sessions   SessionStore
+	store      *store.Store
+	sessions   SessionStore // == store.Sessions
 	breaker    *CircuitBreaker
 	randFloat  func() float64 // injectable for deterministic weighted tests
 }
 
+// New builds a router over the default pure in-memory store.
 func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, error) {
+	return NewWithStore(cfg, cat, clf, store.NewMemory(cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration))
+}
+
+// NewWithStore builds a router whose sticky sessions and drains live in st. The
+// control plane reaches st (including its route overrides) through Store.
+func NewWithStore(cfg *config.Config, cat *catalog.Catalog, clf Classifier, st *store.Store) (*Router, error) {
+	if err := st.Validate(); err != nil {
+		return nil, err
+	}
 	s, err := compileSnapshot(cfg, 1)
 	if err != nil {
 		return nil, err
@@ -196,8 +208,9 @@ func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, err
 		catalog:    cat,
 		classifier: clf,
 		logger:     slog.Default(),
-		sessions:   NewMemorySessionStore(cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration),
-		breaker:    NewCircuitBreaker(cfg.CircuitBreakers, cat),
+		store:      st,
+		sessions:   st.Sessions,
+		breaker:    newCircuitBreaker(cfg.CircuitBreakers, cat, st.Drains),
 		randFloat:  rand.Float64,
 	}
 	r.snap.Store(s)
@@ -214,6 +227,11 @@ func (r *Router) SetLogger(logger *slog.Logger) {
 // Breaker returns the router's live circuit-breaker & drain controller.
 func (r *Router) Breaker() *CircuitBreaker {
 	return r.breaker
+}
+
+// Store returns the runtime state store shared with the control plane.
+func (r *Router) Store() *store.Store {
+	return r.store
 }
 
 // Sessions returns the router's sticky session store.

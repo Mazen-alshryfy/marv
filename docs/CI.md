@@ -146,6 +146,18 @@ go.mod's directive and `mise.toml`'s tool pin, so a workstation cannot build
 with a toolchain no CI job runs — and `scripts/lint.sh` checks that, since
 the image reference (`1.27-bookworm@sha256:…`) does not show its patch release.
 
+helm and shellcheck move by hand only. Renovate lists a new release of either
+on its dependency dashboard (see below) but opens nothing for it. To move one:
+
+- **helm**: in `_chart.yaml`, the `helm-version` input's `default:` and the
+  `!= "<version>"` guard in the `Install helm` step, then the `sum=` from
+  `curl -sSL https://get.helm.sh/helm-v<ver>-linux-amd64.tar.gz.sha256sum`.
+- **shellcheck**: `mise.toml`'s `shellcheck` and the `lint` job's
+  `SHELLCHECK_VERSION`, then the `sum=` from `sha256sum` of the release
+  tarball (upstream publishes no checksum file; the release API's asset
+  `digest` field is the cross-check). `scripts/lint.sh` checks that the two
+  version strings agree.
+
 ## Dependency updates (Renovate)
 
 `renovate.json` in the repo root is the whole configuration, and the Renovate
@@ -153,8 +165,9 @@ that reads it is the self-hosted one in mwpastore/homelab — so the repo still
 needs a `RenovateJob` there (`k8s/gitops/renovate/job/renovatejob.yaml`,
 `discoveryFilters: [mwpastore/marv]`, the same `requireConfig: "required"` the
 other jobs use) before anything scans marv. Managers are allow-listed: `gomod`,
-`github-actions`, `dockerfile`, `mise`, plus three `custom.regex` pins for the
-versions the scripts carry. `helm-values` is off on purpose —
+`github-actions`, `dockerfile`, `mise`, plus four `custom.regex` pins: the
+three versions the scripts carry, and helm's `helm-version` default in
+`_chart.yaml`. `helm-values` is off on purpose —
 `charts/marv/values.yaml`'s `image.tag` is empty by design and filled from
 `.Chart.AppVersion`, which CI stamps per build.
 
@@ -177,7 +190,37 @@ go.mod's directive and mise's `go` to 1.26.0, in a scratch copy: one branch
 | `golang` tag+digest (4 sites), `go` directive (go.mod) + `go` (mise.toml) | Renovate, group `golang toolchain` | one PR, because lint.sh refuses a split; the image's patch release and the two version strings come from different lookups, so lint.sh may hold the PR red until a later run brings the other half |
 | distroless `nonroot`, BuildKit `# syntax` | Renovate, group `base images` | distroless moves by digest only — `nonroot` is not a version |
 | `actionlint`, `govulncheck`, `x/tools` in `scripts/` | Renovate, group `CI tool pins` | looked up and fetched through the module proxy, so the checksum DB verifies them; `minimumReleaseAge: 3 days`, like the Actions group, since the PR's own CI runs the new release |
-| `helm` 4.2.4 + sha256, `shellcheck` 0.11.0 + sha256 | **hand** | Renovate cannot recompute a tarball digest; shellcheck is pinned twice (mise.toml + the `lint` job), the `mise` manager sees only one, and lint.sh fails if they disagree |
+| `helm` 4.2.4 + sha256, `shellcheck` 0.11.0 + sha256 | **hand**; Renovate lists new releases on the dashboard | Renovate cannot recompute a tarball digest; shellcheck is pinned twice (mise.toml + the `lint` job), the `mise` manager sees only one, and lint.sh fails if they disagree. See "Dashboard-only notices" below |
+
+### Dashboard-only notices (helm, shellcheck)
+
+Both pins are looked up but held behind `dependencyDashboardApproval: true`
+(one package rule each). A new release shows up in the dependency dashboard
+issue's **Pending Approval** list, and Renovate creates no branch and no PR
+for it. The point is to know a release exists; moving the pin is still the
+hand procedure in [Pins](#pins).
+
+Ticking the box does produce a PR, and that PR is red as Renovate writes it.
+For helm it moves only the input default, so the step's version guard fails
+the chart job. For shellcheck it moves only `mise.toml`, so `scripts/lint.sh`
+fails the lockstep check. Either way the checksum is still the old tarball's.
+Finish it by hand on the PR branch (the other version string plus a re-taken
+checksum), or close it and make the change yourself.
+
+In Renovate 45.14.1 the approval check runs before the schedule check. So a
+pending update is listed on any run, not just Mondays, and a ticked box
+creates its branch on the next run whatever the day. A rule with
+`dependencyDashboardApproval` also keeps the dashboard issue open when
+`dependencyDashboard` itself is off (`ensureDependencyDashboard` treats either
+one as enabling it). `config:recommended` turns the dashboard on anyway.
+
+Measured with renovate 45.14.1 (`--platform=local`, `--dry-run=extract` and
+`--dry-run=lookup`): helm is found by the `custom.regex` manager in
+`_chart.yaml` as `helm/helm`, datasource `github-releases`, current `4.2.4`.
+shellcheck is found by the `mise` manager as `koalaman/shellcheck`, datasource
+`github-releases`, current `0.11.0`. Both lookups return updates. A local
+platform stops before branches are processed, so the Pending Approval listing
+itself is only visible on a real run.
 
 Nothing is automerged, and the whole config is scheduled `on monday` (UTC) —
 every group, a lone module major, anything else — with `prHourlyLimit: 0` so
