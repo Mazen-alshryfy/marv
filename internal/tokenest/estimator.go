@@ -54,6 +54,11 @@ type ResponsesFeatures struct {
 	// item. Such state lives with one provider (and one account/project), and its size is
 	// invisible here, so EstimatedInputTokens is a lower bound only.
 	Stateful bool
+	// PreviousResponseID and ConversationID are the stored response and conversation
+	// the request continues, "" when it names none. (`conversation` may be the ID
+	// itself or an object carrying it.)
+	PreviousResponseID string
+	ConversationID     string
 	// Background is set for `background: true`, which needs GET/cancel endpoints marv does not serve.
 	Background bool
 	// NetworkTools lists hosted tool types that make the upstream itself contact the network
@@ -143,6 +148,8 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	ins.Responses.CustomTools = hasToolType(tools, "custom")
 	ins.Responses.StoreRequested = jsonTrue(top["store"])
 	ins.Responses.Stateful = nonEmptyJSONValue(top["previous_response_id"]) || nonEmptyJSONValue(top["conversation"])
+	ins.Responses.PreviousResponseID = jsonStringOrID(top["previous_response_id"])
+	ins.Responses.ConversationID = jsonStringOrID(top["conversation"])
 
 	imageCount := 0
 	estTokens := 0
@@ -585,6 +592,25 @@ func nonEmptyJSONValue(raw json.RawMessage) bool {
 		return strings.TrimSpace(s) != ""
 	}
 	return true
+}
+
+// jsonStringOrID returns raw when it is a JSON string, or its `id` member when it is an
+// object with a string `id`; "" otherwise. Surrounding whitespace is dropped.
+func jsonStringOrID(raw json.RawMessage) string {
+	if !isNonNullJSON(raw) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(obj.ID)
+	}
+	return ""
 }
 
 // isItemReference reports whether a Responses input item is an `item_reference`, which

@@ -25,26 +25,30 @@ type PrunedClass struct {
 
 // DecisionRecord is one structured request/response routing log stored in the ring buffer.
 type DecisionRecord struct {
-	Timestamp         time.Time     `json:"timestamp"`
-	RequestID         string        `json:"request_id"`
-	TraceID           string        `json:"trace_id,omitempty"`
-	SpanID            string        `json:"span_id,omitempty"` // root span ID when OTLP export is on
-	ParentSpanID      string        `json:"-"`
-	TraceNotSampled   bool          `json:"-"` // caller's traceparent cleared the sampled flag
-	VirtualKeyID      string        `json:"virtual_key_id"`
-	RequestedModel    string        `json:"requested_model"`
-	Endpoint          string        `json:"endpoint,omitempty"`    // client-facing inference path, e.g. /v1/responses
-	RouteModel        string        `json:"route_model,omitempty"` // config-bounded identity used for metrics
-	UpstreamProvider  string        `json:"upstream_provider,omitempty"`
-	UpstreamModel     string        `json:"upstream_model,omitempty"`
-	ClientDialect     string        `json:"client_dialect,omitempty"`   // wire dialect of the client request
-	UpstreamDialect   string        `json:"upstream_dialect,omitempty"` // wire dialect spoken to the upstream
-	Translated        bool          `json:"translated,omitempty"`       // true when cross-dialect translation ran
-	ThinkingMapping   string        `json:"thinking_mapping,omitempty"` // translation mapped a thinking level, e.g. "xhigh->high" (last translated attempt)
-	UpstreamHost      string        `json:"upstream_host,omitempty"`    // host:port the last attempt was sent to
-	LocalOnly         bool          `json:"local_only"`
-	MatchedRule       string        `json:"matched_rule,omitempty"`
-	UsedTopCatchAll   bool          `json:"used_top_catch_all,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
+	RequestID        string    `json:"request_id"`
+	TraceID          string    `json:"trace_id,omitempty"`
+	SpanID           string    `json:"span_id,omitempty"` // root span ID when OTLP export is on
+	ParentSpanID     string    `json:"-"`
+	TraceNotSampled  bool      `json:"-"` // caller's traceparent cleared the sampled flag
+	VirtualKeyID     string    `json:"virtual_key_id"`
+	RequestedModel   string    `json:"requested_model"`
+	Endpoint         string    `json:"endpoint,omitempty"`    // client-facing inference path, e.g. /v1/responses
+	RouteModel       string    `json:"route_model,omitempty"` // config-bounded identity used for metrics
+	UpstreamProvider string    `json:"upstream_provider,omitempty"`
+	UpstreamModel    string    `json:"upstream_model,omitempty"`
+	ClientDialect    string    `json:"client_dialect,omitempty"`   // wire dialect of the client request
+	UpstreamDialect  string    `json:"upstream_dialect,omitempty"` // wire dialect spoken to the upstream
+	Translated       bool      `json:"translated,omitempty"`       // true when cross-dialect translation ran
+	ThinkingMapping  string    `json:"thinking_mapping,omitempty"` // translation mapped a thinking level, e.g. "xhigh->high" (last translated attempt)
+	UpstreamHost     string    `json:"upstream_host,omitempty"`    // host:port the last attempt was sent to
+	LocalOnly        bool      `json:"local_only"`
+	MatchedRule      string    `json:"matched_rule,omitempty"`
+	UsedTopCatchAll  bool      `json:"used_top_catch_all,omitempty"`
+	// StatePin says how upstream-held Responses API state steered the request: "target"
+	// (sent straight to the target holding it instead of through a virtual model),
+	// "key" (sent with the provider key that created it), or "target+key".
+	StatePin          string        `json:"state_pin,omitempty"`
 	VirtualPath       []string      `json:"virtual_path,omitempty"`
 	PrunedClasses     []PrunedClass `json:"pruned_classes,omitempty"`
 	ClassifierModel   string        `json:"classifier_model,omitempty"`

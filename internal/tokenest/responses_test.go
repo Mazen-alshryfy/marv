@@ -367,3 +367,25 @@ func TestInspectResponsesHostedTools(t *testing.T) {
 		}
 	}
 }
+
+// The IDs of the state a request continues are read out for routing.
+func TestInspectBodyReadsResponsesStateIDs(t *testing.T) {
+	est := New()
+	for body, want := range map[string][2]string{
+		`{"model":"m","input":"x","previous_response_id":" resp_1 "}`:                    {"resp_1", ""},
+		`{"model":"m","input":"x","conversation":"conv_1"}`:                              {"", "conv_1"},
+		`{"model":"m","input":"x","conversation":{"id":"conv_2"}}`:                       {"", "conv_2"},
+		`{"model":"m","input":"x","previous_response_id":null,"conversation":""}`:        {"", ""},
+		`{"model":"m","input":"x","previous_response_id":7,"conversation":{"name":"x"}}`: {"", ""},
+		`{"model":"m","input":[{"type":"item_reference","id":"msg_1"}]}`:                 {"", ""},
+		`{"model":"m","input":"x"}`:                                                      {"", ""},
+	} {
+		ins, err := est.InspectBody([]byte(body))
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		if got := [2]string{ins.Responses.PreviousResponseID, ins.Responses.ConversationID}; got != want {
+			t.Errorf("%s: previous/conversation = %q, want %q", body, got, want)
+		}
+	}
+}

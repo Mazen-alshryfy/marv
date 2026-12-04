@@ -27,6 +27,7 @@ import (
 	"github.com/mwpastore/marv/internal/dashboard"
 	"github.com/mwpastore/marv/internal/dialect"
 	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/telemetry"
 	"github.com/mwpastore/marv/internal/tokenest"
 )
@@ -312,6 +313,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		reqCaps.ResponsesAPI = responsesNativeOnly
 		reqCaps.HostedTools = ins.Responses.HostedTools
 	}
+	// A request that continues upstream-held state goes back to where marv saw it created.
+	var statePin *store.ResponseState
+	if endpointPath == responsesPath && ins.Responses.Stateful {
+		if st, ok := s.lookupResponsesState(auth.VirtualKeyID, ins); ok {
+			statePin = &st
+		}
+	}
 	routeReq := router.Request{
 		Auth:           auth,
 		RequestedModel: ins.Model,
@@ -326,6 +334,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// classifier.
 		RequireNativeDialect: responsesNativeOnly || endpointPath == systemOnePath,
 		SkipClassifier:       endpointPath == systemOnePath,
+	}
+	if statePin != nil {
+		routeReq.StateTarget = statePin.TargetID
 	}
 	dec, routeErr := s.router.Route(r.Context(), routeReq)
 
@@ -592,6 +603,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 		}
 
+		// State held by this provider is visible only to the key that created it, so that
+		// key is used whatever its cooldown, and no other is tried. A key that is no longer
+		// configured cannot be pinned; the keys are then used in rotation as usual.
+		var pinnedKey string
+		pinnedKeyIdx, keyPinned := -1, false
+		if statePin != nil && upstreamPath == responsesPath && statePin.ProviderID == cand.ProviderID {
+			if pinnedKey, pinnedKeyIdx, keyPinned = s.catalog.SelectKeyByFingerprint(cand.ProviderID, statePin.KeyFingerprint); keyPinned {
+				maxKeyTries = 1
+			}
+		}
+		rec.StatePin = statePinLabel(dec.StateTarget != "", keyPinned)
+
 		candOutcome := router.OutcomeNeutral
 		candFailReason := ""
 
@@ -628,7 +651,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				}
 			}
 			// Inject upstream key (or strip completely for keyless providers).
-			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
+			upKey, keyIdx := pinnedKey, pinnedKeyIdx
+			if !keyPinned {
+				upKey, keyIdx = s.catalog.SelectKeyWithIndex(cand.ProviderID)
+			}
 			rec.NoteUpstreamAttemptKey(keyIdx)
 			setUpstreamKey(upReq.Header, cand.ProviderCfg, upstreamDialect, upKey)
 
@@ -653,7 +679,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// and can fall back cleanly instead of emitting a 200 with an empty body.
 			var ttft *ttftDeadline
 			if ins.Stream && s.ttftTTL > 0 {
-				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, s.ttftPer1k, s.statefulTTFTTokens(ins, cand.CanonicalID))
+				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, s.ttftPer1k, s.statefulTTFTTokens(ins, cand.CanonicalID, statePin))
 				ttft = newTTFTDeadline(ttftBudget, attemptCancel)
 			}
 			// stopTTFTTimer disarms the deadline and reports whether it had already fired
@@ -923,6 +949,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 				// Flush buffered initial lines and stream the remainder strictly under stream_idle.
 				usage := &sseUsageTracker{}
+				if upstreamPath == responsesPath {
+					usage.state = &responsesStateObserver{}
+				}
 				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect, usage)
 				upResp.Body.Close()
 				attemptCancel()
@@ -951,6 +980,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					}
 				} else {
 					releaseBreaker(finalTTFT, router.OutcomeSuccess, "")
+					if usage.state != nil && upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+						s.rememberResponsesState(auth.VirtualKeyID, ins, usage.state, cand, upKey)
+					}
 				}
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
@@ -1085,6 +1117,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				s.router.CommitSessionPin(dec, cand.CanonicalID)
 				if responsesViaChat[cand.CanonicalID] {
 					s.noteResponsesMissing(cand.CanonicalID)
+				}
+				if upstreamPath == responsesPath {
+					obs := &responsesStateObserver{}
+					obs.noteBody(respBody)
+					s.rememberResponsesState(auth.VirtualKeyID, ins, obs, cand, upKey)
 				}
 			}
 			rec.UpstreamProvider = cand.ProviderID

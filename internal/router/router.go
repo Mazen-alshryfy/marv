@@ -81,6 +81,13 @@ type Request struct {
 	// spend a classifier call). It does not affect sticky sessions: a caller that must
 	// not read or write pins leaves SessionID empty.
 	SkipClassifier bool
+	// StateTarget is the concrete `<provider>/<model>` known to hold upstream state the
+	// request continues (an OpenAI Responses API stored response or conversation), or
+	// empty. That state can be served from nowhere else, so when the request would be
+	// routed through a virtual model it is sent straight to this target instead: no
+	// classification, no fallbacks, and sticky sessions are neither read nor written.
+	// A request that resolves to a concrete model is not redirected.
+	StateTarget string
 }
 
 // ResolvedTarget is a concrete upstream real model to attempt during dispatch.
@@ -133,15 +140,18 @@ type RouteHop struct {
 
 // Decision captures the full routing outcome and diagnostic trace.
 type Decision struct {
-	VirtualKeyID      string           `json:"virtual_key_id"`
-	RequestedModel    string           `json:"requested_model"`
-	BaseModel         string           `json:"base_model"`
-	RouteModel        string           `json:"route_model,omitempty"` // config-bounded model identity for metrics
-	LocalOnly         bool             `json:"local_only"`
-	MatchedRule       string           `json:"matched_rule,omitempty"`
-	UsedTopCatchAll   bool             `json:"used_top_catch_all,omitempty"`
-	SessionHit        bool             `json:"session_hit,omitempty"`
-	SessionEscalated  bool             `json:"session_escalated,omitempty"`
+	VirtualKeyID     string `json:"virtual_key_id"`
+	RequestedModel   string `json:"requested_model"`
+	BaseModel        string `json:"base_model"`
+	RouteModel       string `json:"route_model,omitempty"` // config-bounded model identity for metrics
+	LocalOnly        bool   `json:"local_only"`
+	MatchedRule      string `json:"matched_rule,omitempty"`
+	UsedTopCatchAll  bool   `json:"used_top_catch_all,omitempty"`
+	SessionHit       bool   `json:"session_hit,omitempty"`
+	SessionEscalated bool   `json:"session_escalated,omitempty"`
+	// StateTarget is set when the request was sent straight to the target holding its
+	// upstream state instead of through the virtual model it asked for (Request.StateTarget).
+	StateTarget       string           `json:"state_target,omitempty"`
 	EscalationReason  string           `json:"escalation_reason,omitempty"`
 	VirtualPath       []string         `json:"virtual_path,omitempty"`
 	PrunedClasses     []PrunedClass    `json:"pruned_classes,omitempty"`
@@ -242,6 +252,14 @@ func (r *Router) SetLogger(logger *slog.Logger) {
 // Breaker returns the router's live circuit-breaker & drain controller.
 func (r *Router) Breaker() *CircuitBreaker {
 	return r.breaker
+}
+
+// ResponseStates returns the store that maps Responses API state to the upstream holding it.
+func (r *Router) ResponseStates() store.ResponseStateStore {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	return r.store.ResponseStates
 }
 
 // Store returns the runtime state store shared with the control plane.
@@ -423,7 +441,9 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	var sessKey SessionKey
 	var preferredPin *SessionPin
 	var escalatedPin *SessionPin
-	sessionsActive := s.Cfg.Sessions.Enabled && req.SessionID != "" && r.sessions != nil
+	// A request sent to the target holding its upstream state (StateTarget) says nothing
+	// about where the session belongs, so it neither reads nor writes a pin.
+	sessionsActive := s.Cfg.Sessions.Enabled && req.SessionID != "" && r.sessions != nil && req.StateTarget == ""
 	if sessionsActive {
 		sessKey = SessionKey{
 			VirtualKeyID: cvk.id,
@@ -496,6 +516,29 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		}
 	}
 	dec.RouteModel = targetID
+
+	// 5b. Upstream-held state decides the target of a request that would otherwise go
+	// through a virtual model. The usual checks on a concrete target still apply
+	// (local-only, dialect, capabilities), and a failure is final: there is nowhere
+	// else the state could be served from.
+	if vm, isVM := s.VirtualModels[targetID]; isVM && req.StateTarget != "" {
+		if _, pinIsVM := s.VirtualModels[req.StateTarget]; !pinIsVM {
+			if vm.ResponseModelMode != "" {
+				dec.ResponseModelMode = vm.ResponseModelMode
+			}
+			dec.StateTarget = req.StateTarget
+			plan, err := r.resolveTarget(ctx, s, req.StateTarget, req, dec, map[string]bool{}, 0, false, nil, nil)
+			if err != nil {
+				return dec, fmt.Errorf("%w (the request continues state held by %q and cannot be served by another target)", err, req.StateTarget)
+			}
+			if err := enforceLocalOnlyPlan(dec.LocalOnly, plan); err != nil {
+				return dec, err
+			}
+			dec.Plan = plan
+			dec.Candidates = concreteCandidates(plan)
+			return dec, nil
+		}
+	}
 
 	// 6. Resolve target (real or virtual DAG) with visited-set and max_nesting_depth guard.
 	visited := make(map[string]bool)

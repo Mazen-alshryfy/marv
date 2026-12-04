@@ -547,14 +547,14 @@ providers:
 
 	ins := tokenest.Inspection{}
 	ins.Capabilities.EstimatedInputTokens = 6
-	if got := s.statefulTTFTTokens(ins, "p/m"); got != 6 {
+	if got := s.statefulTTFTTokens(ins, "p/m", nil); got != 6 {
 		t.Fatalf("stateless request: got %d, want its own estimate 6", got)
 	}
 	ins.Responses.Stateful = true
-	if got := s.statefulTTFTTokens(ins, "p/m"); got != window {
+	if got := s.statefulTTFTTokens(ins, "p/m", nil); got != window {
 		t.Fatalf("stateful request: got %d, want the input window %d", got, window)
 	}
-	if got := s.statefulTTFTTokens(ins, "p/unknown"); got != 6 {
+	if got := s.statefulTTFTTokens(ins, "p/unknown", nil); got != 6 {
 		t.Fatalf("stateful request, unknown window: got %d, want the estimate 6", got)
 	}
 }
@@ -587,21 +587,21 @@ providers:
 	ins := tokenest.Inspection{}
 	ins.Responses.Stateful = true
 	ins.Capabilities.EstimatedInputTokens = 6
-	if got := s.statefulTTFTTokens(ins, "p/huge"); got != statefulTTFTAssumedTokensCap {
+	if got := s.statefulTTFTTokens(ins, "p/huge", nil); got != statefulTTFTAssumedTokensCap {
 		t.Fatalf("stateful request on a 1M window: got %d tokens, want the cap %d", got, statefulTTFTAssumedTokensCap)
 	}
 	// Worst case at default settings: base + 64s, not base + ~500s.
-	budget := router.EffectiveTTFTBudget(30*time.Second, 500*time.Millisecond, s.statefulTTFTTokens(ins, "p/huge"))
+	budget := router.EffectiveTTFTBudget(30*time.Second, 500*time.Millisecond, s.statefulTTFTTokens(ins, "p/huge", nil))
 	if budget != 94*time.Second {
 		t.Fatalf("worst-case stateful budget = %v, want 1m34s", budget)
 	}
 
 	ins.Capabilities.EstimatedInputTokens = 300_000
-	if got := s.statefulTTFTTokens(ins, "p/huge"); got != 300_000 {
+	if got := s.statefulTTFTTokens(ins, "p/huge", nil); got != 300_000 {
 		t.Fatalf("visible estimate above the cap: got %d, want the estimate 300000", got)
 	}
 	ins.Responses.Stateful = false
-	if got := s.statefulTTFTTokens(ins, "p/huge"); got != 300_000 {
+	if got := s.statefulTTFTTokens(ins, "p/huge", nil); got != 300_000 {
 		t.Fatalf("stateless request: got %d, want its own estimate", got)
 	}
 }
