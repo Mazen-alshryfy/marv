@@ -68,7 +68,7 @@
   - `GET /v1/models/{id}` returns one model object. The ID may contain `/` and may be sent raw or percent-encoded. A model the list would not show to that key gets `404`, the same as one that does not exist.
 
 ### 2.3 API Dialects & Protocol Translation
-- Speak **OpenAI-compatible** (`/v1/chat/completions`, `/v1/models`, and evolving `/v1/responses`) and **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`) dialects both downstream and upstream.
+- Speak **OpenAI-compatible** (`/v1/chat/completions`, `/v1/models`, and `POST /v1/responses` as same-dialect passthrough only: no translation, no retrieve/cancel endpoints, and server-held state only on concrete models; see the README) and **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`) dialects both downstream and upstream.
 - **Lossless Same-Dialect Passthrough**: When downstream and upstream share a dialect, pass the payload through with minimal rewriting (`model` and auth headers only) so vendor/beta fields (`cache_control`, extended thinking signatures, `reasoning_effort`, custom sampling params) survive intact.
 - **Native Multi-Dialect Providers**: A provider may declare every dialect it serves natively (`dialects: [openai, anthropic]`, primary first). The declared list is the only source of truth: a request in any declared dialect is passed through losslessly to that dialect's endpoint, and an undeclared dialect is never sent. Native passthrough is always preferred over translation.
   - The primary dialect is used for discovery, health checks and classifier calls, all against `base_url`. `dialect_base_urls` may relocate only non-primary dialects; its values are normalised like `base_url`.

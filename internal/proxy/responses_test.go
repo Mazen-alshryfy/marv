@@ -212,7 +212,7 @@ virtual_providers:
 	}
 
 	// 1. Non-streaming passthrough: extra Responses fields preserved verbatim, model rewritten in both directions.
-	resp := postResponses(`{"model":"virtual/smart","instructions":"Be concise","input":"Say hi","max_output_tokens":128,"previous_response_id":"resp_0","reasoning":{"effort":"low"}}`)
+	resp := postResponses(`{"model":"virtual/smart","instructions":"Be concise","input":"Say hi","max_output_tokens":128,"include":["reasoning.encrypted_content"],"reasoning":{"effort":"low"}}`)
 	respBytes, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -231,7 +231,7 @@ virtual_providers:
 	localMu.Lock()
 	forwarded := string(localLastBody)
 	localMu.Unlock()
-	for _, want := range []string{`"instructions":"Be concise"`, `"previous_response_id":"resp_0"`, `"reasoning":{"effort":"low"}`, `"max_output_tokens":128`} {
+	for _, want := range []string{`"instructions":"Be concise"`, `"include":["reasoning.encrypted_content"]`, `"reasoning":{"effort":"low"}`, `"max_output_tokens":128`} {
 		if !strings.Contains(forwarded, want) {
 			t.Fatalf("expected lossless passthrough of %s in upstream body: %s", want, forwarded)
 		}

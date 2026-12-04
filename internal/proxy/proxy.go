@@ -90,6 +90,12 @@ func (s *Server) noteDeclaredDialectUnsupported(providerID string, p *config.Pro
 	if status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
 		return
 	}
+	// A missing /v1/responses route is about that endpoint, not the dialect: the same
+	// provider may serve Chat Completions fine, so it gets its own warning.
+	if u, err := url.Parse(upstreamURL); err == nil && strings.HasSuffix(u.Path, responsesPath) {
+		s.noteResponsesUnsupported(providerID, upstreamURL, status)
+		return
+	}
 	if p == nil || p.Dialect == dialect {
 		return
 	}
@@ -269,6 +275,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	if !ok {
 		return
 	}
+	if endpointPath == responsesPath {
+		if msg := responsesRequestError(ins); msg != "" {
+			writeJSONError(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
 	headers := lowerHeaderMap(r.Header)
 
 	// Only honor the namespaced X-Marv-Session-ID header (avoid generic X-Session-ID
@@ -301,6 +313,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		RequestID:        reqID,
 		VirtualKeyID:     auth.VirtualKeyID,
 		RequestedModel:   ins.Model,
+		Endpoint:         endpointPath,
 		ClientDialect:    clientDialect,
 		RequestBodyDebug: s.telemetry.SanitizeDebugBody(body, redactDebug, auth.VirtualKey.DebugLogging),
 	}
@@ -315,6 +328,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		setMarvRouteHeaders(w.Header(), reqID, dec)
 		writeJSONError(w, status, routeErr.Error())
 		return
+	}
+
+	if endpointPath == responsesPath {
+		if status, msg := responsesRouteError(ins, dec); msg != "" {
+			rec.StatusCode = status
+			rec.Error = msg
+			rec.DurationMs = time.Since(start).Milliseconds()
+			s.telemetry.RecordDecision(rec)
+			setMarvRouteHeaders(w.Header(), reqID, dec)
+			writeJSONError(w, status, msg)
+			return
+		}
 	}
 
 	// Execute dispatch plan lazily: concrete candidates run first; deferred virtual-model
@@ -453,13 +478,23 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				client = s.streamClient
 			}
 
+			// Fail closed: a /v1/responses request only ever goes, unchanged, to a native
+			// upstream /v1/responses route. There is no translation for this API.
+			if egressErr := checkResponsesEgress(endpointPath, cand.ProviderCfg, upReq.URL.String()); egressErr != nil {
+				attemptCancel()
+				candOutcome = router.OutcomeNeutral
+				candFailReason = ""
+				lastErr = egressErr
+				break
+			}
+
 			attemptStart := time.Now()
 			// For streaming requests, enforce a token-scaled pre-commit TTFT timer spanning
 			// BOTH response headers AND the first SSE event so slow first tokens fail pre-commit
 			// and can fall back cleanly instead of emitting a 200 with an empty body.
 			var ttft *ttftDeadline
 			if ins.Stream && s.ttftTTL > 0 {
-				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, s.ttftPer1k, ins.Capabilities.EstimatedInputTokens)
+				ttftBudget := router.EffectiveTTFTBudget(s.ttftTTL, s.ttftPer1k, s.statefulTTFTTokens(ins, cand.CanonicalID))
 				ttft = newTTFTDeadline(ttftBudget, attemptCancel)
 			}
 			// stopTTFTTimer disarms the deadline and reports whether it had already fired
@@ -495,6 +530,22 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 			// 404/405 are relayed as-is, so this is the only place a wrongly declared dialect shows up.
 			s.noteDeclaredDialectUnsupported(cand.ProviderID, cand.ProviderCfg, clientDialect, upstreamURL, upResp.StatusCode)
+
+			// A server without /v1/responses says nothing about the model or the provider's
+			// health: try the next candidate, and relay this answer only if none serves it.
+			if responsesEndpointMissing(endpointPath, upResp.StatusCode) {
+				stopTTFTTimer()
+				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
+				lastRespStatus = upResp.StatusCode
+				lastRespBody = errBody
+				lastRespHeaders = upResp.Header.Clone()
+				upResp.Body.Close()
+				attemptCancel()
+				lastErr = fmt.Errorf("upstream HTTP %d: %s not served", upResp.StatusCode, responsesPath)
+				candOutcome = router.OutcomeNeutral
+				candFailReason = ""
+				break
+			}
 
 			// Pre-first-byte retryable status check (401/402/408/429/5xx/529).
 			if isRetryableStatus(upResp.StatusCode) {
@@ -556,6 +607,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						candOutcome = router.OutcomeModelError
 						candFailReason = "ttft_timeout"
 						lastErr = errTTFTTimeout
+					} else if errors.Is(preErr, errUpstreamResponseFailed) {
+						// The model failed before producing anything: fall back like any
+						// other model error. The transport was fine.
+						candOutcome = router.OutcomeModelError
+						candFailReason = "response_failed"
+						lastErr = preErr
 					} else {
 						s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, preErr)
 						candOutcome = router.OutcomeModelError
@@ -598,6 +655,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						releaseBreaker(finalTTFT, router.OutcomeAborted, "")
 						rec.StatusCode = 499
 						rec.Error = "client disconnected mid-stream"
+					} else if errors.Is(streamErr, errUpstreamResponseFailed) {
+						// Committed already, so the client saw the failure event; record
+						// it as the model failure it is, not a success.
+						releaseBreaker(finalTTFT, router.OutcomeModelError, "response_failed")
+						rec.StatusCode = http.StatusBadGateway
+						rec.Error = streamErr.Error()
 					} else {
 						releaseBreaker(finalTTFT, router.OutcomeModelError, "stream_error")
 						rec.StatusCode = http.StatusBadGateway
@@ -622,10 +685,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				candFailReason = "ttft_timeout"
 				lastErr = errTTFTTimeout
 				break
-			}
-			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
-				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
-				s.router.CommitSessionPin(dec, cand.CanonicalID)
 			}
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel
@@ -657,6 +716,21 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				s.telemetry.RecordDecision(rec)
 				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
 				return
+			}
+			if endpointPath == responsesPath && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && isFailedResponseBody(respBody) {
+				// A 2xx whose body says `status: "failed"` is a model failure: nothing has
+				// been written yet, so fall back, and relay this body only if none succeeds.
+				lastRespStatus = upResp.StatusCode
+				lastRespBody = respBody
+				lastRespHeaders = upResp.Header.Clone()
+				lastErr = errUpstreamResponseFailed
+				candOutcome = router.OutcomeModelError
+				candFailReason = "response_failed"
+				break
+			}
+			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+				s.router.CommitSessionPin(dec, cand.CanonicalID)
 			}
 			// Non-streaming total latency is not first-token latency; pass 0 for TTFT breaker evaluation.
 			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
@@ -704,6 +778,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		copySafeResponseHeaders(w.Header(), lastRespHeaders)
 		w.WriteHeader(lastRespStatus)
 		_, _ = w.Write(lastRespBody)
+		return
+	}
+
+	if errors.Is(lastErr, router.ErrDialectMismatch) {
+		rec.StatusCode = http.StatusBadRequest
+		rec.Error = lastErr.Error()
+		rec.DurationMs = time.Since(start).Milliseconds()
+		s.telemetry.RecordDecision(rec)
+		writeJSONError(w, http.StatusBadRequest, lastErr.Error())
 		return
 	}
 
@@ -885,13 +968,29 @@ func readInitialSSEEvent(
 ) (lines [][]byte, firstDataTTFT time.Duration, firstContentTTFT time.Duration, err error) {
 	const maxPreCommitBytes = 256 * 1024
 	totalBytes := 0
+	responsesStream := false
 	for {
 		line, rErr := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			totalBytes += len(line)
 			lines = append(lines, line)
 			trimmed := bytes.TrimSpace(line)
-			if bytes.HasPrefix(trimmed, []byte("data:")) {
+			// OpenAI Responses streams open with lifecycle framing (response.created,
+			// response.in_progress) before generation starts. Keep buffering those, so the
+			// deadline still covers a model that stalls after them, and fail over if the
+			// first real event says the response failed.
+			framing := false
+			if dialect == "openai" && bytes.HasPrefix(trimmed, []byte("data:")) {
+				typ := responsesSSEEventType(trimmed)
+				if strings.HasPrefix(typ, "response.") {
+					responsesStream = true
+				}
+				if isResponsesFailureEvent(typ, responsesStream) {
+					return nil, 0, 0, errUpstreamResponseFailed
+				}
+				framing = isResponsesFramingEvent(typ)
+			}
+			if !framing && bytes.HasPrefix(trimmed, []byte("data:")) {
 				elapsed := time.Since(attemptStart)
 				if elapsed <= 0 {
 					elapsed = time.Nanosecond
@@ -1001,8 +1100,29 @@ func (s *Server) streamSSE(
 		return firstDataTTFT
 	}
 
+	// Responses streams report a failed generation in-band, after the 200 is committed.
+	responsesStream := false
+	responseFailed := false
+	noteFailure := func(line []byte) {
+		if dialect != "openai" || (!bytes.Contains(line, []byte("response.")) && !bytes.Contains(line, []byte(`"error"`))) {
+			return
+		}
+		trimmed := bytes.TrimSpace(line)
+		if !bytes.HasPrefix(trimmed, []byte("data:")) {
+			return
+		}
+		typ := responsesSSEEventType(trimmed)
+		if strings.HasPrefix(typ, "response.") {
+			responsesStream = true
+		}
+		if isResponsesFailureEvent(typ, responsesStream) {
+			responseFailed = true
+		}
+	}
+
 	pendingFlush := false
 	for _, line := range initialLines {
+		noteFailure(line)
 		if rewriteModel != "" {
 			line = rewriteSSEDataLineModel(line, rewriteModel, dialect)
 		}
@@ -1042,6 +1162,9 @@ func (s *Server) streamSSE(
 			if idleTimer != nil {
 				idleTimer.Reset(s.streamIdleTTL)
 			}
+			if !responseFailed {
+				noteFailure(line)
+			}
 			if firstContentTTFT == 0 {
 				trimmed := bytes.TrimSpace(line)
 				if bytes.HasPrefix(trimmed, []byte("data:")) && isContentBearingSSEData(trimmed, dialect) {
@@ -1070,6 +1193,9 @@ func (s *Server) streamSSE(
 				_ = rc.Flush()
 			}
 			if errors.Is(err, io.EOF) {
+				if responseFailed {
+					return pickTTFT(), errUpstreamResponseFailed
+				}
 				return pickTTFT(), nil
 			}
 			select {
@@ -1114,7 +1240,11 @@ func rewriteSSEDataLineModel(line []byte, newModel, dialect string) []byte {
 		case "openai":
 			// OpenAI Responses API lifecycle events (response.created, response.in_progress,
 			// response.completed, etc.) carry model nested inside {"type":"response.*","response":{"model":...}}.
-			patched, err = rewriteNestedObjectModel(jsonBytes, "response", newModel)
+			// Gate on the event type so Chat Completions chunks stay byte-identical and
+			// delta events are not scanned twice.
+			if strings.HasPrefix(responsesSSEEventType(jsonBytes), "response.") {
+				patched, err = rewriteNestedObjectModel(jsonBytes, "response", newModel)
+			}
 		}
 	}
 	if err != nil {
