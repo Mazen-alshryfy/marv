@@ -1087,7 +1087,7 @@ func (c *Catalog) rebuildEntries() {
 			}
 			_, referenced := refModels[uid]
 			if exposed || referenced {
-				caps := resolveCaps(pr.cfg, uid, dm.capabilities)
+				caps := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
 				canon := id + "/" + uid
 				next[canon] = &ModelEntry{
 					ID:           canon,
@@ -1138,12 +1138,12 @@ func (c *Catalog) rebuildEntries() {
 					Exposed:      exposed,
 					Status:       status,
 					StatusReason: reason,
-					Capabilities: resolveCaps(pr.cfg, a.as, nil),
+					Capabilities: resolveCaps(pr.cfg, a.as, "", nil),
 					LastChecked:  pChecked,
 				}
 			case 1:
 				dm := hits[0]
-				caps := resolveCaps(pr.cfg, a.as, dm.capabilities)
+				caps := resolveCaps(pr.cfg, a.as, dm.upstreamID, dm.capabilities)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1168,7 +1168,7 @@ func (c *Catalog) rebuildEntries() {
 					Exposed:      exposed,
 					Status:       StatusAmbiguous,
 					StatusReason: fmt.Sprintf("alias %q collided across multiple models: %s", a.raw, strings.Join(names, ", ")),
-					Capabilities: resolveCaps(pr.cfg, a.as, hits[0].capabilities),
+					Capabilities: resolveCaps(pr.cfg, a.as, hits[0].upstreamID, hits[0].capabilities),
 					LastChecked:  pChecked,
 				}
 			}
@@ -1198,7 +1198,7 @@ func (c *Catalog) rebuildEntries() {
 				Exposed:      exposed,
 				Status:       status,
 				StatusReason: reason,
-				Capabilities: resolveCaps(pr.cfg, modelName, nil),
+				Capabilities: resolveCaps(pr.cfg, modelName, modelName, nil),
 				LastChecked:  pChecked,
 			}
 		}
@@ -1237,8 +1237,12 @@ func (c *Catalog) rebuildEntries() {
 	c.mu.Unlock()
 }
 
-func resolveCaps(pCfg *config.ProviderConfig, modelName string, discovered *config.Capabilities) *config.Capabilities {
-	merged := pCfg.DefaultCapabilities.Merge(discovered)
+func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, discovered *config.Capabilities) *config.Capabilities {
+	embedded := LookupEmbeddedCapabilities(modelName)
+	if embedded == nil && upstreamID != "" && upstreamID != modelName {
+		embedded = LookupEmbeddedCapabilities(upstreamID)
+	}
+	merged := embedded.Merge(pCfg.DefaultCapabilities).Merge(discovered)
 	if pCfg.Models != nil {
 		if mCfg, ok := pCfg.Models[modelName]; ok && mCfg != nil && mCfg.Capabilities != nil {
 			merged = merged.Merge(mCfg.Capabilities)

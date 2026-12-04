@@ -1,0 +1,470 @@
+# Offline embedded capability table for well-known released models (spec §2.1).
+#
+# Rules are evaluated in order (first match wins) against the lowercased model ID
+# (and its basename after the last '/', with OpenRouter routing tags like ':free'
+# stripped). Unknown/new/private models intentionally do NOT match so marv fails open.
+#
+# Precedence in catalog.resolveCaps (lowest -> highest):
+#   1. This offline embedded table
+#   2. Provider default_capabilities
+#   3. Runtime-discovered metadata (llama.cpp /props, vLLM /v1/models max_model_len)
+#   4. Per-model config overrides (providers.<id>.models.<model>.capabilities)
+models:
+  # --- Anthropic Claude ---
+  - match: "claude-opus-4-6*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 128000
+
+  - match: "claude-sonnet-4-6*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+
+  - match: "claude-opus-4-5*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+
+  - match: "claude-sonnet-4-5*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+
+  - match: "claude-haiku-4-5*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+
+  - match: "claude-opus-4-1*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 32000
+
+  - match: "claude-opus-4*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 32000
+
+  - match: "claude-sonnet-4*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+
+  - match: "claude-3-7-sonnet*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+
+  - match: "claude-3-5-haiku*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 8192
+
+  - match: "claude-3-5-sonnet*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 8192
+
+  # --- OpenAI ---
+  - match: "gpt-4.1-nano*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 1047576
+      max_input_tokens: 1047576
+      max_output_tokens: 32768
+
+  - match: "gpt-4.1-mini*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 1047576
+      max_input_tokens: 1047576
+      max_output_tokens: 32768
+
+  - match: "gpt-4.1*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 1047576
+      max_input_tokens: 1047576
+      max_output_tokens: 32768
+
+  - match: "gpt-4o-mini*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_input_tokens: 128000
+      max_output_tokens: 16384
+
+  - match: "gpt-4o*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_input_tokens: 128000
+      max_output_tokens: 16384
+
+  - match: "o4-mini*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 100000
+
+  - match: "o3-mini*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 100000
+
+  - match: "o3"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 100000
+
+  - match: "o3-202*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 100000
+
+  - match: "o1"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 100000
+
+  - match: "o1-202*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 200000
+      max_input_tokens: 200000
+      max_output_tokens: 100000
+
+  # --- Google Gemini ---
+  - match: "gemini-2.5-pro*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1048576
+      max_input_tokens: 1048576
+      max_output_tokens: 65536
+
+  - match: "gemini-2.5-flash*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1048576
+      max_input_tokens: 1048576
+      max_output_tokens: 65536
+
+  - match: "gemini-2.0-flash*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 1048576
+      max_input_tokens: 1048576
+      max_output_tokens: 8192
+
+  # --- DeepSeek ---
+  - match: "deepseek-r1*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 128000
+      max_input_tokens: 128000
+      max_output_tokens: 32768
+
+  - match: "deepseek-reasoner*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 128000
+      max_input_tokens: 128000
+      max_output_tokens: 64000
+
+  - match: "deepseek-v3*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_input_tokens: 128000
+      max_output_tokens: 8192
+
+  - match: "deepseek-chat*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_input_tokens: 128000
+      max_output_tokens: 8192
+
+  # --- Qwen ---
+  - match: "qwen2.5-vl-*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_input_tokens: 128000
+
+  - match: "qwen2.5-coder-*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "qwen2.5-*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "qwen3-vl-*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "qwen3-coder-*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 262144
+      max_input_tokens: 262144
+
+  - match: "qwen3-235b*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "qwen3-32b*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "qwen3-30b*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "qwen3-14b*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "qwen3-8b*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 131072
+      max_input_tokens: 131072
+
+  # --- Meta Llama ---
+  - match: "llama-4-scout*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "llama-4-maverick*"
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "llama-3.3-70b*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "llama-3.1-*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
+
+  # --- Mistral & Moonshot ---
+  - match: "mistral-large*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 128000
+      max_input_tokens: 128000
+
+  - match: "devstral*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
+
+  - match: "codestral*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 256000
+      max_input_tokens: 256000
+
+  - match: "kimi-k2*"
+    capabilities:
+      vision: false
+      tools: true
+      structured_outputs: true
+      reasoning: false
+      context_window: 131072
+      max_input_tokens: 131072
