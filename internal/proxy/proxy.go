@@ -408,8 +408,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		}
 		cand := *step.Target
 
+		fbReason := "" // why the previous attempt was abandoned, for this attempt's trace span
 		if prevCandidateID != "" {
-			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fallbackReason(candStatus, lastErr))
+			fbReason = fallbackReason(candStatus, lastErr)
+			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fbReason)
 		}
 		candStatus = 0
 		prevCandidateID = cand.CanonicalID
@@ -520,6 +522,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			rec.UpstreamDialect = upstreamDialect
 			rec.Translated = translated
 			rec.UpstreamHost = upstreamHost(upstreamURL)
+			rec.BeginUpstreamAttempt(telemetry.UpstreamAttempt{Provider: cand.ProviderID, Model: cand.UpstreamModel, Host: rec.UpstreamHost, KeyIndex: -1, FallbackReason: fbReason})
 			upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(rewritten))
 			if err != nil {
 				attemptCancel()
@@ -541,6 +544,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 			// Inject upstream key (or strip completely for keyless providers).
 			upKey, keyIdx := s.catalog.SelectKeyWithIndex(cand.ProviderID)
+			rec.NoteUpstreamAttemptKey(keyIdx)
 			setUpstreamKey(upReq.Header, cand.ProviderCfg, upstreamDialect, upKey)
 
 			client := s.nonStreamClient
@@ -599,6 +603,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
+			rec.NoteUpstreamAttemptResponse(upResp.StatusCode)
 			// 404/405 are relayed as-is, so this is the only place a wrongly declared dialect shows up.
 			s.noteDeclaredDialectUnsupported(cand.ProviderID, cand.ProviderCfg, upstreamDialect, upstreamURL, upResp.StatusCode)
 
@@ -644,6 +649,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					candOutcome = router.OutcomeNeutral
 					candFailReason = ""
 					if keyTry+1 < maxKeyTries {
+						rec.EndUpstreamAttempt(candStatus, lastErr)
+						fbReason = fallbackReason(candStatus, lastErr)
 						continue
 					}
 				} else {
@@ -990,6 +997,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		}
 
 		// Candidate exhausted all key tries without committing; release breaker slot once.
+		rec.EndUpstreamAttempt(candStatus, lastErr)
 		releaseBreaker(0, candOutcome, candFailReason)
 	}
 
@@ -1204,6 +1212,7 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 			Error:        h.ClassifierError,
 			Start:        h.ClassifierStart,
 			Latency:      h.ClassifierLatency,
+			Attempts:     classifierAttempts(h.ClassifierAttempts),
 		})
 	}
 	rec.UsedCatchAll = dec.UsedCatchAll

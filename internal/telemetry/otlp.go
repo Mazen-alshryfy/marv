@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	// The queue holds whole decisions (a root span plus its classifier spans) and is
-	// capped by count and by estimated bytes; string attributes are truncated to
-	// otlpMaxAttrBytes, so an entry's size is bounded too.
+	// The queue holds whole decisions (a root span plus its classifier and upstream
+	// attempt spans) and is capped by count and by estimated bytes; string attributes are
+	// truncated to otlpMaxAttrBytes and child spans per decision are capped, so an
+	// entry's size is bounded too: under 100 KiB at worst, a few KiB typically, so the
+	// byte cap still admits a few hundred worst-case requests (TestOTLPDecisionSizeBounds).
 	otlpQueueCapacity      = 1024
 	otlpQueueMaxBytes      = 16 << 20
 	otlpMaxBatchSpans      = 64
@@ -34,6 +36,7 @@ const (
 	otlpMaxAttrBytes       = 256
 	otlpMaxEvents          = 32
 	otlpMaxClassifierSpans = 8
+	otlpMaxAttemptSpans    = 16
 	otlpMaxAttempts        = 3
 	otlpRetryBaseDelay     = 500 * time.Millisecond
 	otlpMaxRetryDelay      = 5 * time.Second
@@ -615,6 +618,12 @@ var proxyErrorTypes = []errorTypePrefix{
 	{"upstream time-to-first-token timeout", "ttft_timeout"},
 	{"upstream SSE stream idle timeout", "stream_idle_timeout"},
 	{"upstream SSE", "stream_error"},
+	{"upstream stream error", "upstream_stream_error"},
+	{"upstream stream ended", "stream_error"},
+	{"upstream returned a malformed response", "upstream_malformed_response"},
+	{"upstream context window exceeded", "context_overflow"},
+	{"upstream reported the response as failed", "response_failed"},
+	{"failed to translate", "translation_error"},
 	{"upstream response read error", "upstream_read_error"},
 	{"upstream response exceeded", "upstream_response_too_large"},
 	{"all upstream candidates failed", "upstream_failed"},
@@ -786,28 +795,28 @@ func spansFromDecision(rec DecisionRecord) []otlpSpan {
 		Status:            status,
 	}
 
-	// One classifier span per classifying hop (nested virtual models each classify), timed
-	// from when that hop's classifier loop really started. The span covers the whole
-	// candidate loop; marv.classifier_model is the last classifier tried.
+	// One classifier span per classifier call (nested virtual models each classify, and a
+	// hop may try several classifier models), each timed from when that call started.
 	spans := []otlpSpan{root}
-	for i, h := range rec.ClassifierHops {
-		if i >= otlpMaxClassifierSpans {
-			break
+	nClf := 0
+	addClf := func(vm, model, choice, errText string, start time.Time, lat time.Duration, attempt int) {
+		nClf++
+		if nClf > otlpMaxClassifierSpans || model == "" || start.IsZero() {
+			return
 		}
-		if h.Model == "" || h.Start.IsZero() {
-			continue
-		}
-		clfStartNS := h.Start.UnixNano()
-		clfEndNS := clfStartNS + max(int64(h.Latency), 0)
+		clfStartNS := start.UnixNano()
 		clfAttrs := []otlpKeyValue{
-			attrString("marv.virtual_model", h.VirtualModel),
-			attrString("marv.classifier_model", h.Model),
+			attrString("marv.virtual_model", vm),
+			attrString("marv.classifier_model", model),
 		}
-		if h.Choice != "" {
-			clfAttrs = append(clfAttrs, attrString("marv.classifier_choice", h.Choice))
+		if attempt > 0 {
+			clfAttrs = append(clfAttrs, attrInt("marv.classifier_attempt", int64(attempt)))
+		}
+		if choice != "" {
+			clfAttrs = append(clfAttrs, attrString("marv.classifier_choice", choice))
 		}
 		clfStatus := otlpStatus{}
-		if et := ClassifierErrorType(h.Error); et != "" {
+		if et := ClassifierErrorType(errText); et != "" {
 			clfAttrs = append(clfAttrs, attrString("error.type", et))
 			clfStatus = otlpStatus{Code: 2, Message: et}
 		}
@@ -818,10 +827,92 @@ func spansFromDecision(rec DecisionRecord) []otlpSpan {
 			Name:              "marv.classifier",
 			Kind:              3, // SPAN_KIND_CLIENT
 			StartTimeUnixNano: strconv.FormatInt(clfStartNS, 10),
-			EndTimeUnixNano:   strconv.FormatInt(clfEndNS, 10),
+			EndTimeUnixNano:   strconv.FormatInt(clfStartNS+max(int64(lat), 0), 10),
 			Attributes:        clfAttrs,
 			Status:            clfStatus,
 		})
 	}
+	for _, h := range rec.ClassifierHops {
+		if len(h.Attempts) == 0 {
+			// No per-call detail: one span for the hop, naming the last classifier tried.
+			addClf(h.VirtualModel, h.Model, h.Choice, h.Error, h.Start, h.Latency, 0)
+			continue
+		}
+		for i, a := range h.Attempts {
+			choice := ""
+			if a.Error == "" {
+				choice = h.Choice
+			}
+			addClf(h.VirtualModel, a.Model, choice, a.Error, a.Start, a.Latency, i+1)
+		}
+	}
+
+	// One client span per upstream attempt (each key try of each candidate).
+	recEnd := time.Unix(0, endNS)
+	for i, a := range rec.UpstreamAttempts {
+		if i >= otlpMaxAttemptSpans {
+			break
+		}
+		sp := attemptSpan(traceID, rootSpanID, i+1, closeOpenAttempt(a, rec, recEnd))
+		// The root's end is rounded down to the millisecond: stretch it to cover its children.
+		if childEnd, _ := strconv.ParseInt(sp.EndTimeUnixNano, 10, 64); childEnd > endNS {
+			endNS = childEnd
+			spans[0].EndTimeUnixNano = sp.EndTimeUnixNano
+		}
+		spans = append(spans, sp)
+	}
+	if nClf > otlpMaxClassifierSpans || len(rec.UpstreamAttempts) > otlpMaxAttemptSpans {
+		spans[0].Attributes = append(spans[0].Attributes,
+			attrInt("marv.classifier_spans_total", int64(nClf)),
+			attrInt("marv.attempt_spans_total", int64(len(rec.UpstreamAttempts))))
+	}
 	return spans
+}
+
+// attemptSpan renders one upstream attempt as a SPAN_KIND_CLIENT span. Status follows the
+// OTel HTTP client conventions: ERROR when the attempt failed (any error.type, including a
+// 4xx), UNSET otherwise; a client disconnect is not the upstream's failure, so stays UNSET.
+func attemptSpan(traceID, parentSpanID string, n int, a UpstreamAttempt) otlpSpan {
+	spanID := a.SpanID
+	if len(spanID) != 16 || !isLowerHex(spanID) || isAllZeroHex(spanID) {
+		spanID = NewSpanID()
+	}
+	startNS := a.Start.UnixNano()
+	endNS := max(a.End.UnixNano(), startNS)
+	attrs := []otlpKeyValue{
+		attrInt("marv.attempt", int64(n)),
+		attrString("marv.upstream_provider", a.Provider),
+		attrString("marv.upstream_model", a.Model),
+		attrString("marv.upstream_host", a.Host),
+	}
+	if a.KeyIndex >= 0 {
+		attrs = append(attrs, attrInt("marv.key_index", int64(a.KeyIndex)))
+	}
+	if a.FallbackReason != "" {
+		attrs = append(attrs, attrString("marv.fallback_reason", a.FallbackReason))
+	}
+	if a.StatusCode > 0 {
+		attrs = append(attrs, attrInt("http.response.status_code", int64(a.StatusCode)))
+	}
+	if a.TTFTMs > 0 {
+		attrs = append(attrs, attrInt("marv.ttft_ms", a.TTFTMs))
+	}
+	status := otlpStatus{}
+	if a.ErrorType != "" {
+		attrs = append(attrs, attrString("error.type", a.ErrorType))
+		if a.ErrorType != "client_disconnected" {
+			status = otlpStatus{Code: 2, Message: a.ErrorType}
+		}
+	}
+	return otlpSpan{
+		TraceID:           traceID,
+		SpanID:            spanID,
+		ParentSpanID:      parentSpanID,
+		Name:              "marv.upstream",
+		Kind:              3, // SPAN_KIND_CLIENT
+		StartTimeUnixNano: strconv.FormatInt(startNS, 10),
+		EndTimeUnixNano:   strconv.FormatInt(endNS, 10),
+		Attributes:        attrs,
+		Status:            status,
+	}
 }

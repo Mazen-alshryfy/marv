@@ -81,6 +81,18 @@ type OTLPConfig struct {
 	Endpoint    string            `yaml:"endpoint"`
 	ServiceName string            `yaml:"service_name"`
 	Headers     map[string]string `yaml:"headers"`
+	// SampleRatio is the fraction (0 to 1) of requests exported when the caller sent no
+	// traceparent; a caller's traceparent always decides by its own sampled flag.
+	// Unset means 1: export every such request.
+	SampleRatio *float64 `yaml:"sample_ratio"`
+}
+
+// EffectiveSampleRatio returns sample_ratio, or 1 when it is unset.
+func (o OTLPConfig) EffectiveSampleRatio() float64 {
+	if o.SampleRatio == nil {
+		return 1
+	}
+	return *o.SampleRatio
 }
 
 type ControlPlaneConfig struct {
