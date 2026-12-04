@@ -54,6 +54,7 @@ type DecisionRecord struct {
 	Attempts          int           `json:"attempts"`
 	StatusCode        int           `json:"status_code"`
 	TTFTMs            int64         `json:"ttft_ms,omitempty"`
+	Usage             *TokenUsage   `json:"usage,omitempty"` // upstream-reported token usage; nil when none was reported
 	DurationMs        int64         `json:"duration_ms"`
 	Error             string        `json:"error,omitempty"`
 	RequestBodyDebug  string        `json:"request_body_debug,omitempty"`
@@ -181,6 +182,7 @@ type Collector struct {
 	pruneTotal *prometheus.CounterVec
 	dialectNS  *prometheus.CounterVec
 	countTok   *prometheus.CounterVec
+	tokens     *tokenMetrics
 	otlp       *otlpExporter
 }
 
@@ -249,6 +251,8 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 	}, []string{"outcome"})
 
 	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok, otlpSpans)
+	tokens := newTokenMetrics()
+	reg.MustRegister(tokens.collectors()...)
 
 	return &Collector{
 		cfg:        cfg,
@@ -263,6 +267,7 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		pruneTotal: pruneTotal,
 		dialectNS:  dialectNS,
 		countTok:   countTok,
+		tokens:     tokens,
 		otlp:       newOTLPExporter(cfg.OTLP, logger, otlpSpans),
 	}
 }
@@ -377,6 +382,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 			c.ttftDur.WithLabelValues(rec.UpstreamProvider, rec.UpstreamModel).Observe(float64(rec.TTFTMs) / 1000.0)
 		}
 	}
+	c.tokens.record(&rec)
 	if rec.ClassifierModel != "" {
 		outcome := rec.ClassifierChoice
 		if strings.HasPrefix(outcome, "error") {
