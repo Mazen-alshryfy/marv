@@ -266,6 +266,12 @@ func (s *anthropicToOpenAIStream) Feed(eventName string, data []byte) ([][]byte,
 	}
 }
 
+// Usage implements StreamTranslator. inputTokens already sums Anthropic's input_tokens and
+// its cache creation and cache read counts.
+func (s *anthropicToOpenAIStream) Usage() (int, int, bool) {
+	return s.inputTokens, s.outputTokens, s.hasUsage
+}
+
 func (s *anthropicToOpenAIStream) Finish() ([][]byte, error) {
 	if s.doneSent || !s.sentRole {
 		return nil, nil
