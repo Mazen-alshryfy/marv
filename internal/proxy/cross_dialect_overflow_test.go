@@ -17,7 +17,7 @@ func TestCrossDialectOverflowIsRelayedInClientDialect(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"message":"` + upstreamMsg + `","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}`))
 	})
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

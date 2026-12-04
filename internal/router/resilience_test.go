@@ -118,7 +118,7 @@ func TestStickySessionLocalOnlyNeverLeaksCloudPin(t *testing.T) {
 
 func TestStickyHitPreservesFallbacksRulesRouteUpdatesAndResponseModelMode(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested
@@ -442,7 +442,7 @@ func TestCircuitBreakerScopingCloudVsPhysicalNeutral429AndClientAbort(t *testing
 func TestCircuitBreakerSlotSaturationNoDoubleCountAndStalePollGuard(t *testing.T) {
 	now := time.Now()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -500,7 +500,7 @@ providers:
 func TestDrainStopsClassifierTraffic(t *testing.T) {
 	clf := &stubClassifier{returnClass: "fast"}
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -598,7 +598,7 @@ func TestClassifierUnparseableAnd4xxDoNotTripLocalProviderBreaker(t *testing.T) 
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
@@ -692,7 +692,7 @@ virtual_providers:
 func TestCircuitBreakerGPUPoolSlotsArePerProvider(t *testing.T) {
 	now := time.Now()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

@@ -33,7 +33,7 @@ func TestVirtualModelCapabilityInheritanceAndOverrides(t *testing.T) {
 	t.Cleanup(cloudSrv.Close)
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

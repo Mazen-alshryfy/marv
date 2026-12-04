@@ -15,7 +15,7 @@ import (
 // to its vendor-published limits.
 func TestEmbeddedCapabilityTableRouting(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   cloud:
     endpoint:

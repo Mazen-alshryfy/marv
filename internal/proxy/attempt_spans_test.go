@@ -122,7 +122,7 @@ func TestOTLPSpanPerUpstreamAndClassifierAttempt(t *testing.T) {
 	defer fbB.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -324,7 +324,7 @@ func TestOTLPAttemptSpansForTimeoutAndTruncatedBody(t *testing.T) {
 	defer trunc.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:

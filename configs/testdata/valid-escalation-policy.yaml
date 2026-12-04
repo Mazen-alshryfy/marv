@@ -4,7 +4,7 @@
 # middle class (mid), so every kind of escalation trigger on a mid pin leaves
 # lite eligible: high_water_mark must prune it, reclassify_on_trigger may pick it.
 
-version: 1
+version: 2
 
 server:
   allow_anonymous: false

@@ -44,7 +44,7 @@ func newModelsTestServer(t *testing.T) *httptest.Server {
 	t.Cleanup(cloudSrv.Close)
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   "llamacpp[yoshi]":
     endpoint:
@@ -530,7 +530,7 @@ func TestListAndGetVirtualModelCapabilities(t *testing.T) {
 	t.Cleanup(vllmSrv.Close)
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
     endpoint:
@@ -710,7 +710,7 @@ func TestListModelsAnnotatesServingTierVariants(t *testing.T) {
 	t.Cleanup(cloudSrv.Close)
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   aggregator:
     endpoint:
@@ -876,7 +876,7 @@ func TestListAndGetLocalOnlyVariants(t *testing.T) {
 	t.Cleanup(cloudSrv.Close)
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   loc:
     endpoint:

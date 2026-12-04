@@ -45,7 +45,7 @@ func TestStateMetricsScrapedConcurrentlyWithTraffic(t *testing.T) {
 	// cfgA spills over to a cloud provider; cfgB drops that provider entirely, so
 	// the swaps race the collector's filtering of removed providers too.
 	const base = `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:

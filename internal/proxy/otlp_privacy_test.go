@@ -71,7 +71,7 @@ func TestOTLPExportCarriesNoPromptTextForLocalOnly(t *testing.T) {
 	defer infB.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:

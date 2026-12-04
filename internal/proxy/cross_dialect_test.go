@@ -91,7 +91,7 @@ func TestCrossDialectNonStreamingBidirectional(t *testing.T) {
 	defer oaiUpstream.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested
@@ -328,7 +328,7 @@ func TestCrossDialectStreamingBidirectionalAndPreCommitFallback(t *testing.T) {
 	defer fastAnth.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested
@@ -510,7 +510,7 @@ func TestCrossDialectErrorTranslationAndCorruptUpstreamResponse(t *testing.T) {
 	defer oaiErrServer.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

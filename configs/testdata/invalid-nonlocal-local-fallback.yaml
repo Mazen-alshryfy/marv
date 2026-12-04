@@ -1,6 +1,6 @@
 # Mock Config 6: Non-Local Provider Used as local_fallback (INVALID — must be rejected)
 
-version: 1
+version: 2
 
 providers:
   cloud:

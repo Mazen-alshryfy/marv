@@ -9,7 +9,7 @@ import (
 
 func thinkingLevelsCfg(levels string) []byte {
 	return []byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

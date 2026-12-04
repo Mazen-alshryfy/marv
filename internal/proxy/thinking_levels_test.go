@@ -43,7 +43,7 @@ func TestThinkingLevelsFromCatalogMappedAndRecorded(t *testing.T) {
 	defer anthUpstream.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested
@@ -154,7 +154,7 @@ func TestThinkingMappingClearedOnFallbackToNativeCandidate(t *testing.T) {
 	defer oaiUpstream.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested

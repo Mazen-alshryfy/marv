@@ -56,7 +56,7 @@ func TestCatalogDiscoveryAliasingCapabilitiesAnd429(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   "llamacpp[yoshi]":
     endpoint:
@@ -158,7 +158,7 @@ func TestPassiveHealthScopedToModelAndKeyAndCapped(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -266,7 +266,7 @@ func TestConsistentAliasExposureAcrossAvailability(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -347,7 +347,7 @@ func TestServingTierVariantExposureAndAnnotation(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   aggregator:
     endpoint:

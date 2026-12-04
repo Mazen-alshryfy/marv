@@ -196,7 +196,7 @@ func TestOTLPExportSpansHeadersAndPrivacy(t *testing.T) {
 
 func TestOTLPConfigValidationAndWarnings(t *testing.T) {
 	badYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -212,7 +212,7 @@ providers:
 	}
 
 	goodYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -598,7 +598,7 @@ func TestOTLPStringAttributesAreTruncated(t *testing.T) {
 
 func TestOTLPEndpointValidationRejectsUserinfoWithoutEchoingIt(t *testing.T) {
 	_, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:

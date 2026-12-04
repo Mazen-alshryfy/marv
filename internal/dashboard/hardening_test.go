@@ -883,7 +883,7 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 	t.Run("0-hit failing alias stays visible and enters Health.Models", func(t *testing.T) {
 		srv := fakeProvider(t, `{"data":[{"id":"unrelated-model"}]}`)
 		cfg := &config.Config{
-			Version: 1,
+			Version: 2,
 			Server: config.ServerConfig{
 				Listen: ":8080", MaxNestingDepth: 3, ResponseModelMode: "requested",
 				AllowAnonymous: true,

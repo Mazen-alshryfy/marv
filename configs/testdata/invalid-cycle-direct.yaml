@@ -1,7 +1,7 @@
 # Mock Config 4: Direct Routing Cycle (INVALID — must be rejected by static validator)
 # virtual/alpha -> virtual/beta -> virtual/alpha
 
-version: 1
+version: 2
 
 providers:
   local:

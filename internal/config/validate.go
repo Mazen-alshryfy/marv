@@ -25,8 +25,8 @@ import (
 func Validate(cfg *Config) error {
 	var errs []error
 
-	if cfg.Version != 1 {
-		errs = append(errs, fmt.Errorf("unsupported config version %d (expected 1)", cfg.Version))
+	if cfg.Version != 2 {
+		errs = append(errs, fmt.Errorf("unsupported config version %d (expected 2)", cfg.Version))
 	}
 	if cfg.Server.MaxNestingDepth < 1 {
 		errs = append(errs, fmt.Errorf("server.max_nesting_depth must be >= 1"))

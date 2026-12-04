@@ -76,7 +76,7 @@ func TestResolveCapsPrecedenceWithEmbeddedTable(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -333,7 +333,7 @@ func TestResolveCapsLocalProviderTakesNoTableLimits(t *testing.T) {
 
 func TestResolveCapsEmbeddedCapabilitiesOptOut(t *testing.T) {
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

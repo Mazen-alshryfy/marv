@@ -1,6 +1,6 @@
 # Mock Config 5: Fallback Weights Do Not Sum to 100 (INVALID — must be rejected)
 
-version: 1
+version: 2
 
 providers:
   local:

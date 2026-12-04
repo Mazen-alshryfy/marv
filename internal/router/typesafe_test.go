@@ -81,7 +81,7 @@ func newTypeSafeRouter(t *testing.T, ts *fakeTypeSafe) (*Router, *catalog.Catalo
 	}))
 	t.Cleanup(chat.Close)
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

@@ -52,7 +52,7 @@ func TestQueueSaturationDemotesButNeverSheds(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

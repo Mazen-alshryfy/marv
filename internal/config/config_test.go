@@ -24,8 +24,8 @@ func TestLoadRealWorldAndValidFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatalf("expected valid config %s, got error: %v", path, err)
 			}
-			if cfg.Version != 1 {
-				t.Fatalf("expected version 1, got %d", cfg.Version)
+			if cfg.Version != 2 {
+				t.Fatalf("expected version 2, got %d", cfg.Version)
 			}
 			if !cfg.HasPlaceholderEnv {
 				t.Fatalf("expected HasPlaceholderEnv=true when AllowMissingEnv substituted env vars")
@@ -45,15 +45,20 @@ func TestRealWorldConfigDetails(t *testing.T) {
 	if coder == nil || coder.Classifier == nil {
 		t.Fatalf("expected virtual/coder classifier")
 	}
-	if coder.Classifier.Target != "typesafe/jev-latest" {
+	if coder.Classifier.Target != "ollaya[yoshi]/jevk5:latest" {
 		t.Fatalf("unexpected classifier target: %q", coder.Classifier.Target)
 	}
-	// No local_fallback: under `:local-only` this model fails closed.
+	// Primary classifier (ollaya[yoshi]) is local, so no separate local_fallback is needed.
 	if coder.Classifier.LocalFallback != "" {
 		t.Fatalf("unexpected classifier local_fallback: %q", coder.Classifier.LocalFallback)
 	}
-	if fb := coder.Classifier.Fallbacks; len(fb) != 1 || fb[0].Target != "openrouter/typesafe/jev-router" {
+	if fb := coder.Classifier.Fallbacks; len(fb) != 1 || fb[0].Target != "typesafe/jev-latest" {
 		t.Fatalf("unexpected classifier fallbacks: %+v", fb)
+	}
+
+	ollaya := cfg.Providers["ollaya[yoshi]"]
+	if ollaya == nil || !ollaya.Local || ollaya.Endpoint.Engine != EngineOllaya || ollaya.PrimaryDialect() != DialectTypeSafe {
+		t.Fatalf("expected local ollaya[yoshi] with defaulted typesafe dialect, got %+v", ollaya)
 	}
 
 	refs := cfg.ReferencedRealModels()
@@ -74,7 +79,7 @@ func TestRealWorldConfigDetails(t *testing.T) {
 	}
 }
 
-const dashboardTestBase = `version: 1
+const dashboardTestBase = `version: 2
 providers:
   p:
     endpoint:
@@ -293,7 +298,7 @@ func TestInvalidFixturesRejected(t *testing.T) {
 
 func TestMissingAndEmptyEnvRejected(t *testing.T) {
 	raw := `
-version: 1
+version: 2
 providers:
   openai:
     endpoint:
@@ -327,7 +332,7 @@ virtual_keys:
 func TestSecurityValidationGuards(t *testing.T) {
 	t.Run("no virtual_keys requires allow_anonymous", func(t *testing.T) {
 		raw := `
-version: 1
+version: 2
 providers:
   local:
     endpoint:
@@ -346,7 +351,7 @@ providers:
 
 	t.Run("non-loopback admin_listen requires admin_key", func(t *testing.T) {
 		raw := `
-version: 1
+version: 2
 server:
   admin_listen: ":9090"
   allow_anonymous: true
@@ -368,7 +373,7 @@ providers:
 
 	t.Run("custom provider requires base_url and normalizes trailing /v1", func(t *testing.T) {
 		rawNoURL := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -392,7 +397,7 @@ providers:
 
 	t.Run("scope empty list matches no keys and key named all is rejected", func(t *testing.T) {
 		raw := `
-version: 1
+version: 2
 providers:
   local:
     endpoint:
@@ -582,7 +587,7 @@ func TestConfigCloneDeepCopyReflection(t *testing.T) {
 }
 
 func TestTTFTPer1kTokensDefaultAndOverride(t *testing.T) {
-	base := "version: 1\nserver:\n  allow_anonymous: true\n%s\nproviders:\n  p:\n    endpoint:\n      base_url: http://127.0.0.1:1\n"
+	base := "version: 2\nserver:\n  allow_anonymous: true\n%s\nproviders:\n  p:\n    endpoint:\n      base_url: http://127.0.0.1:1\n"
 	def, err := Load([]byte(fmt.Sprintf(base, "")), LoadOptions{})
 	if err != nil {
 		t.Fatalf("load default: %v", err)
@@ -601,7 +606,7 @@ func TestTTFTPer1kTokensDefaultAndOverride(t *testing.T) {
 
 func TestProviderNativeDialects(t *testing.T) {
 	load := func(providerYAML string) (*Config, error) {
-		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      base_url: http://127.0.0.1:1\n"+providerYAML), LoadOptions{})
+		return Load([]byte("version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      base_url: http://127.0.0.1:1\n"+providerYAML), LoadOptions{})
 	}
 
 	// Default: a provider speaks only its primary dialect.
@@ -649,7 +654,7 @@ func TestProviderNativeDialects(t *testing.T) {
 
 func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 	load := func(providerYAML string) (*Config, error) {
-		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      base_url: http://yoshi.lab:8000\n"+providerYAML), LoadOptions{})
+		return Load([]byte("version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      base_url: http://yoshi.lab:8000\n"+providerYAML), LoadOptions{})
 	}
 	const both = "      dialects: [openai, anthropic]\n"
 
@@ -731,5 +736,20 @@ func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 	cfg.Providers["p"].Endpoint.Dialects = nil
 	if err := Validate(cfg); err == nil || !strings.Contains(err.Error(), "dialects must not be empty") {
 		t.Errorf("expected Validate to reject an empty dialects list, got %v", err)
+	}
+}
+
+func TestRejectsUnsupportedConfigVersion(t *testing.T) {
+	raw := `version: 1
+server:
+  allow_anonymous: true
+providers:
+  p:
+    endpoint:
+      base_url: http://127.0.0.1:8000
+`
+	_, err := Load([]byte(raw), LoadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "unsupported config version 1 (expected 2)") {
+		t.Fatalf("expected unsupported config version 1 error, got: %v", err)
 	}
 }

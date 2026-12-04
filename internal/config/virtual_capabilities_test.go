@@ -8,7 +8,7 @@ import (
 
 func baseVirtualCapsConfig() string {
 	return `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

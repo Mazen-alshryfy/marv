@@ -7,7 +7,7 @@ import (
 
 func typeSafeYAML(provider string) string {
 	return `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -76,7 +76,7 @@ func TestProviderEngineValidation(t *testing.T) {
 			line = "      engine: '" + rawEngine + "'\n"
 		}
 
-		raw := "version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  local:\n    endpoint:\n      base_url: http://127.0.0.1:8000\n" + line
+		raw := "version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  local:\n    endpoint:\n      base_url: http://127.0.0.1:8000\n" + line
 		cfg, err := Load([]byte(raw), LoadOptions{})
 
 		if err != nil {
@@ -91,7 +91,7 @@ func TestProviderEngineValidation(t *testing.T) {
 	// Unsupported engine values are rejected.
 	for _, bad := range []string{"strata", "openai", "openai-compatible", "anthropic-compatible", "ollama"} {
 
-		raw := "version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      engine: " + bad + "\n      base_url: http://127.0.0.1:8000\n"
+		raw := "version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      engine: " + bad + "\n      base_url: http://127.0.0.1:8000\n"
 
 		if _, err := Load([]byte(raw), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "unsupported endpoint.engine") {
 			t.Fatalf("engine %q: expected unsupported endpoint.engine error, got %v", bad, err)
@@ -99,7 +99,7 @@ func TestProviderEngineValidation(t *testing.T) {
 	}
 
 	// Legacy `type:` key is rejected as an unknown field.
-	rawLegacy := "version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    type: llamacpp\n    endpoint:\n      base_url: http://127.0.0.1:8000\n"
+	rawLegacy := "version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    type: llamacpp\n    endpoint:\n      base_url: http://127.0.0.1:8000\n"
 	if _, err := Load([]byte(rawLegacy), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("legacy type key: expected unknown-field decode error, got %v", err)
 	}
@@ -117,7 +117,7 @@ func TestDefaultBaseURLAndDialectsFollowProviderName(t *testing.T) {
 	}
 	for name, tc := range cases {
 
-		raw := "version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  " + name + ":\n    keys: [\"k\"]\n"
+		raw := "version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  " + name + ":\n    keys: [\"k\"]\n"
 
 		cfg, err := Load([]byte(raw), LoadOptions{})
 
@@ -145,7 +145,7 @@ func TestDefaultBaseURLAndDialectsFollowProviderName(t *testing.T) {
 	}
 
 	// Custom provider name requires explicit base_url and defaults dialects to [openai].
-	rawNoURL := "version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  custom-prov:\n    keys: [\"k\"]\n"
+	rawNoURL := "version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  custom-prov:\n    keys: [\"k\"]\n"
 	if _, err := Load([]byte(rawNoURL), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "base_url is required") {
 		t.Fatalf("custom name without base_url: expected base_url is required, got %v", err)
 	}
@@ -161,7 +161,7 @@ func TestDefaultBaseURLAndDialectsFollowProviderName(t *testing.T) {
 // Ollaya serves the TypeSafe wire only: the engine implies that dialect and rejects any other.
 func TestOllayaEngineImpliesTypeSafeDialect(t *testing.T) {
 	load := func(extra string) (*Config, error) {
-		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  \"ollaya[yoshi]\":\n    endpoint:\n      engine: ollaya\n      base_url: http://127.0.0.1:11435\n"+extra), LoadOptions{})
+		return Load([]byte("version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  \"ollaya[yoshi]\":\n    endpoint:\n      engine: ollaya\n      base_url: http://127.0.0.1:11435\n"+extra), LoadOptions{})
 	}
 	for _, extra := range []string{"", "      dialects: [typesafe]\n"} {
 		cfg, err := load(extra)

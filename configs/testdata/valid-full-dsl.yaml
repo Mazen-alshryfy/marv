@@ -1,7 +1,7 @@
 # Mock Config 1: Full DSL Coverage (Valid)
 # Exercises every major configuration primitive to drive parser, validator, and router tests.
 
-version: 1
+version: 2
 
 server:
   listen: ":8080"

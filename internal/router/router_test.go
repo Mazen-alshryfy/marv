@@ -139,19 +139,25 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("route auto: %v", err)
 	}
-	if !dec.UsedTopCatchAll || dec.ClassifierModel != "typesafe/jev-latest" || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
+	if !dec.UsedTopCatchAll || dec.ClassifierModel != "ollaya[yoshi]/jevk5:latest" || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
 		t.Fatalf("unexpected auto decision: %+v %+v", dec, dec.Candidates)
 	}
 
-	// virtual/coder's classifier and its fallback are both remote and it declares no
-	// local_fallback, so `:local-only` fails closed: no classifier call, no candidates.
+	// virtual/coder's primary classifier (ollaya[yoshi]/jevk5:latest) is local, so
+	// `:local-only` classifies locally and prunes remote candidates.
+	if !rt.Snapshot().VirtualModelLocalCapable("virtual/coder") {
+		t.Fatalf("expected virtual/coder to be local-capable")
+	}
 	clf.called = 0
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "virtual/coder:local-only"})
-	if !errors.Is(err, ErrLocalOnlyViolation) {
-		t.Fatalf("expected virtual/coder:local-only to fail closed, got dec=%+v err=%v", dec, err)
+	if err != nil {
+		t.Fatalf("route virtual/coder:local-only: %v", err)
 	}
-	if clf.called != 0 {
-		t.Fatalf("a refused local-only request must not call the classifier, got %d call(s)", clf.called)
+	if clf.called != 1 || dec.ClassifierModel != "ollaya[yoshi]/jevk5:latest" || !clf.lastLocal {
+		t.Fatalf("expected local classifier with localOnly=true, got called=%d model=%q local=%v", clf.called, dec.ClassifierModel, clf.lastLocal)
+	}
+	if len(dec.Candidates) != 1 || !dec.Candidates[0].Local || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
+		t.Fatalf("expected only local candidate under :local-only, got %+v", dec.Candidates)
 	}
 }
 
@@ -202,7 +208,7 @@ func TestTypoedLocalOnlyModifiersFailClosedBeforeCatchAll(t *testing.T) {
 
 func TestServingTierVariantsRouteAsFirstClassModels(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   aggregator:
     endpoint:
@@ -271,7 +277,7 @@ virtual_keys:
 
 func TestVirtualModelRoutesToVariantTarget(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   aggregator:
     endpoint:
@@ -317,7 +323,7 @@ virtual_providers:
 
 func TestLazyComplexVirtualFallbackResolution(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
     endpoint:
@@ -417,7 +423,7 @@ virtual_providers:
 
 func TestClassifierErrorSanitizedAndFallbackCandidatesTried(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
     endpoint:
@@ -506,7 +512,7 @@ virtual_providers:
 
 func TestLocalFallbackPriorityAndDeduplication(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
     endpoint:
@@ -668,7 +674,7 @@ func (s *slowClassifier) Classify(ctx context.Context, _ ResolvedTarget, _ bool,
 
 func TestClassifierSharedTimeoutBudgetAndCELWarnResetOnSwap(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:

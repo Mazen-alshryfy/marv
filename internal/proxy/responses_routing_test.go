@@ -131,7 +131,7 @@ func newResponsesHarness(t *testing.T) *responsesHarness {
 		local: newResponsesMock(t, "local", true),
 	}
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -438,7 +438,7 @@ func TestRewriteNestedResponseModelGatedOnEventType(t *testing.T) {
 // first-token deadline is scaled to the target's input window instead (up to a cap), when known.
 func TestStatefulTTFTTokensUseInputWindow(t *testing.T) {
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -477,7 +477,7 @@ providers:
 // fallback off; a visible estimate above the cap still wins.
 func TestStatefulTTFTTokensCapped(t *testing.T) {
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

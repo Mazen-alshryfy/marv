@@ -87,7 +87,7 @@ extraEnv: []
 # MARV_DEFAULT_KEY (listed in envFromSecrets) and replace the stub provider
 # before production use.
 config: |
-  version: 1
+  version: 2
   server:
     listen: ":8080"
     admin_listen: "127.0.0.1:9090"

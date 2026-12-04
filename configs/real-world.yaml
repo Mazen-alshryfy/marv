@@ -1,7 +1,7 @@
 # marv — Real-World Configuration (v0.2)
 # Grounded in the author's actual providers, consumers, and routing flows.
 
-version: 1
+version: 2
 
 # Opt-in read-only admin dashboard on the isolated admin listener (/dashboard/),
 # gated by GitHub SSO + allow-list. Requires a GitHub OAuth app whose callback
@@ -29,14 +29,14 @@ providers:
     # models work through it. See PR #5.
     # endpoint:
     #   dialects: [openai, anthropic]
-    local: false
     keys:
-      - ${env.OPENROUTER_API_KEY}
+      - "${env.OPENROUTER_API_KEY}"
     # All passed-through models are exposed downstream with the mandatory `<provider>/`
     # prefix, e.g. `openrouter/qwen/qwen3.8-27b`.
     passthrough:
       - prism-ml/ternary-bonsai-2-27b
       - qwen/qwen3.8-27b
+      - qwen/qwen4-35b-a3b
       - qwen/qwen4-max
     # Note: `openrouter/moonshotai/kimi-k3.1-pro` is NOT passed through,
     # but IS referenced by `virtual/reviewer` -> auto-enrolled in health checks (§2.2).
@@ -59,6 +59,14 @@ providers:
           reasoning: true
           context_window: 262144
           max_output_tokens: 235929
+      qwen/qwen4-35b-a3b:
+        capabilities:
+          vision: true
+          tools: true
+          structured_outputs: true
+          reasoning: true
+          context_window: 1048576
+          max_output_tokens: 65536
       qwen/qwen4-max:
         capabilities:
           vision: true
@@ -77,9 +85,8 @@ providers:
           max_output_tokens: 943718
 
   anthropic:
-    local: false
     keys:
-      - ${env.ANTHROPIC_API_KEY}
+      - "${env.ANTHROPIC_API_KEY}"
     passthrough:
       - claude-*-5-5
     # max_input_tokens, as the Models API reports it. A limit set here
@@ -99,29 +106,40 @@ providers:
   # `models[].name`, and POST /v1/systemone answering questions about a piece of content).
   # `endpoint.dialects` ([typesafe]) and `endpoint.base_url` (https://api.typesafe.ai) both
   # default from the provider name `typesafe`. marv uses it two ways:
-  #   - as a classifier (see virtual/coder), called in this dialect whatever the client speaks;
+  #   - as a classifier fallback (see virtual/coder), called in this dialect whatever the client speaks;
   #   - as passthrough: clients may POST /v1/systemone to marv with a passed-through model
   #     (`typesafe/jev-latest`, or `system-1` through the route-system-one rule) and get
   #     virtual keys, key rotation, metrics and logs.
   # An OpenAI or Anthropic request is never routed to it, and a /v1/systemone request is
   # never routed anywhere else.
   typesafe:
-    local: false
     keys:
-      - ${env.TYPESAFE_API_KEY}
+      - "${env.TYPESAFE_API_KEY}"
     passthrough:
       - jev-latest
 
+  # Ollaya is a self-hosted TypeSafe-compatible server; `engine: ollaya` defaults
+  # `endpoint.dialects` to `[typesafe]` and enables `/metrics` queue-depth polling.
+  "ollaya[yoshi]":
+    local: true
+    endpoint:
+      engine: ollaya
+      base_url: "http://yoshi.lab.home.arpa:11435"
+    keys:
+      - "${env.OLLAYA_API_KEY}"
+    passthrough:
+      - "jevk5:latest"
+
   "strata[yoshi]":
+    local: true
+    discover: true
     endpoint:
       engine: llamacpp
-      base_url: http://yoshi.lab.home.arpa:8095
       # Strata (a llama.cpp fork) serves POST /v1/messages on the same host:port as its OpenAI API (0.2.x docs).
       dialects: [openai, anthropic]
-    local: true
+      base_url: "http://yoshi.lab.home.arpa:8095"
     keys:
-      - ${env.STRATA_API_KEY}
-    discover: true
+      - "${env.STRATA_API_KEY}"
     aliases:
       # Ordered first-match-wins glob aliases:
       # qwen3.8-flash-next-unsloth-ud-iq4_xs-v31 -> strata[yoshi]/qwen3.8-flash-next
@@ -138,16 +156,16 @@ providers:
           reasoning: true
 
   "vllm[yoshi]":
+    local: true
+    discover: true
     endpoint:
       engine: vllm
-      base_url: http://yoshi.lab.home.arpa:8000
       # vLLM serves POST /v1/messages on the OpenAI server port (v0.11.1 and later; confirmed on
       # this host at v0.34.0). Its auth middleware accepts only `Authorization: Bearer`.
       dialects: [openai, anthropic]
-    local: true
+      base_url: "http://yoshi.lab.home.arpa:8000"
     keys:
-      - ${env.VLLM_API_KEY}
-    discover: true
+      - "${env.VLLM_API_KEY}"
     # Expected discovered model: vllm[yoshi]/qwen3.8-27b
     # Its /metrics vllm:num_requests_waiting is polled every discover_interval. At >=
     # circuit_breakers.default.queue_depth_open (default 8) it is demoted behind every other
@@ -165,14 +183,14 @@ providers:
           max_output_tokens: 147456
 
   "llamacpp[iapetus]":
+    local: true
+    discover: true
     endpoint:
       engine: llamacpp
-      base_url: http://iapetus.lab.home.arpa:8095
       # llama-server serves POST /v1/messages natively (builds from January 2026 onwards).
       dialects: [openai, anthropic]
-    local: true
+      base_url: "http://iapetus.lab.home.arpa:8095"
     # Keyless provider (no keys block)
-    discover: true
     # Expected discovered model: llamacpp[iapetus]/ternary-bonsai-2.5-27b
     # What a request of each kind got back; the window and vision are
     # discovered. Reasoning is off as served: none comes back even at
@@ -187,19 +205,19 @@ providers:
 virtual_keys:
   github-aw:
     name: GitHub Agentic Workflows
-    key: ${env.GITHUB_AW_VIRTUAL_KEY}
+    key: "${env.GITHUB_AW_VIRTUAL_KEY}"
   atuin-ai:
     name: Atuin AI
-    key: ${env.ATUIN_AI_VIRTUAL_KEY}
+    key: "${env.ATUIN_AI_VIRTUAL_KEY}"
   mike:
-    name: Mike's Agentic Harnesses
-    key: ${env.MIKE_VIRTUAL_KEY}
+    name: "Mike's Agentic Harnesses"
+    key: "${env.MIKE_VIRTUAL_KEY}"
   cluster-agent:
     name: Cluster Agent
-    key: ${env.CLUSTER_AGENT_VIRTUAL_KEY}
+    key: "${env.CLUSTER_AGENT_VIRTUAL_KEY}"
   hermes-agent:
     name: Hermes Agent
-    key: ${env.HERMES_AGENT_VIRTUAL_KEY}
+    key: "${env.HERMES_AGENT_VIRTUAL_KEY}"
 
 # Top-level routing:
 # - `rules` are evaluated in order (first match wins) using CEL expressions.
@@ -210,7 +228,7 @@ routing:
     - name: route-system-one
       scope: all
       when: 'model.matches(r"\bs(?:ystem)?-?(?:1|one)$")'
-      target: typesafe/jev-latest
+      target: "ollaya[yoshi]/jevk5:latest"
 
     - name: route-reviewer
       scope: all
@@ -238,7 +256,7 @@ virtual_providers:
       small:
         type: simple
         route: &route_small
-          target: llamacpp[iapetus]/ternary-bonsai-2.5-27b
+          target: "llamacpp[iapetus]/ternary-bonsai-2.5-27b"
           fallbacks:
             - target: openrouter/prism-ml/ternary-bonsai-2-27b
               weight: 100
@@ -246,15 +264,20 @@ virtual_providers:
       medium:
         type: simple
         route: &route_medium
-          target: vllm[yoshi]/qwen3.8-27b
+          target: "vllm[yoshi]/qwen3.8-27b"
           fallbacks:
+            # Fallbacks are tried in weighted-random order, not as listed, so the
+            # lopsided split is what makes the second one a last resort. It is here
+            # for max_tokens beyond the first's output cap.
+            - target: openrouter/qwen/qwen4-35b-a3b
+              weight: 99
             - target: openrouter/qwen/qwen3.8-27b
-              weight: 100
+              weight: 1
 
       large:
         type: simple
         route: &route_large
-          target: strata[yoshi]/qwen3.8-flash-next
+          target: "strata[yoshi]/qwen3.8-flash-next"
           fallbacks:
             - target: openrouter/qwen/qwen4-max
               weight: 100
@@ -268,15 +291,14 @@ virtual_providers:
         # load-bearing — so opt in explicitly here. Advisory only: routing
         # still capability-checks each concrete target fail-open.
         capabilities_from: large
-        # The classifier is called in its own provider's dialect, whatever the client speaks:
-        # the TypeSafe choice question for the primary, the chat classifier prompt for the
-        # OpenRouter fallback.
-        # No local_fallback: both targets are remote, so `virtual/coder:local-only` fails
-        # closed. Add `local_fallback: <local model>` to classify locally under `:local-only`.
+        # Both classifier targets speak the TypeSafe dialect, whatever the client speaks.
+        # Because the primary (`ollaya[yoshi]`) is `local: true`, `virtual/coder:local-only`
+        # stays local without needing a separate `local_fallback` (the remote `typesafe`
+        # fallback is pruned under `:local-only`).
         classifier:
-          target: typesafe/jev-latest
+          target: "ollaya[yoshi]/jevk5:latest"
           fallbacks:
-            - target: openrouter/typesafe/jev-router
+            - target: typesafe/jev-latest
               weight: 100
         catch_all: *route_medium
         classes:

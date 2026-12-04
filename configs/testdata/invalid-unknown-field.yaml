@@ -1,7 +1,7 @@
 # Mock Config 10: Unknown YAML Field (INVALID — strict decoding must reject typos)
 # Catches privacy-critical typos such as `force_local_onyl` instead of `force_local_only`.
 
-version: 1
+version: 2
 
 providers:
   local:

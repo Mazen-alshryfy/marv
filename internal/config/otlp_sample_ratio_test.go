@@ -8,7 +8,7 @@ import (
 func TestOTLPSampleRatio(t *testing.T) {
 	load := func(ratioLine string) (*Config, error) {
 		return Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:

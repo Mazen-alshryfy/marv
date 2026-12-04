@@ -39,7 +39,7 @@ func TestDashboardStateJSONContract(t *testing.T) {
 		MaxOutputTokens:   &maxOut,
 	}
 	cfg := &config.Config{
-		Version: 1,
+		Version: 2,
 		Server: config.ServerConfig{
 			Listen: ":8080", MaxNestingDepth: 3, ResponseModelMode: "requested",
 			AllowAnonymous: true,

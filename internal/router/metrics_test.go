@@ -20,7 +20,7 @@ import (
 // metricsTestYAML has one local provider with its own shared scope (la), one
 // provider in a gpu_pool (lb) and one cloud provider with no shared scope.
 const metricsTestYAML = `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:

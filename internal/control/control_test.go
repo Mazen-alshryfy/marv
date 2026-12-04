@@ -143,7 +143,7 @@ func TestControlPlaneRetargetUntrackedModelSyncsCatalogAndRejectsUnknown(t *test
 	defer upSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   admin_key: secret-key
@@ -292,7 +292,7 @@ func TestControlPlaneOverrideMergeClearLocalFallbackAndTTL(t *testing.T) {
 func TestControlPlaneToggleAuthCSRFDrainAndRollbackHardening(t *testing.T) {
 	// 1. Both rest_enabled: false and mcp_enabled: false MUST disable BOTH surfaces!
 	bothFalseYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 control_plane:
@@ -325,7 +325,7 @@ providers:
 
 	// 2. Enabling rest_enabled or mcp_enabled on loopback WITHOUT admin_key MUST fail config validation!
 	noKeyYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   admin_listen: "127.0.0.1:9090"
@@ -445,7 +445,7 @@ func TestControlPlaneDoesNotHoldMutexAcrossSlowUpstreamAndDrainHistory(t *testin
 	defer upSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   admin_key: secret-key

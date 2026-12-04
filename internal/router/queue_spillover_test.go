@@ -13,7 +13,7 @@ import (
 func TestVLLMQueueDepthHysteresisStalenessAndSpillover(t *testing.T) {
 	now := time.Now()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
@@ -132,7 +132,7 @@ virtual_providers:
 func newQueueTestBreaker(t *testing.T, breakersYAML, providerExtra string) (*catalog.Catalog, *CircuitBreaker, *config.ProviderConfig, *time.Time) {
 	t.Helper()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 ` + breakersYAML + `
@@ -253,7 +253,7 @@ func TestConfigValidatesEffectiveQueueDepthThresholds(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
@@ -277,7 +277,7 @@ circuit_breakers:
 // to the fallback while keeping the saturated target as a last resort.
 func TestQueueSaturatedStickyPinEscalates(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:

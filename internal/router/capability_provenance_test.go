@@ -26,7 +26,7 @@ func TestCapabilityRejectionProvenance(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   cloud:
     endpoint:

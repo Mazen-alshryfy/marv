@@ -88,7 +88,7 @@ func TestProxyEndToEndStreamingFallbackAndLocalOnly(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   admin_key: secret-admin
 providers:
@@ -328,7 +328,7 @@ func TestNonStreamIgnoresTTFTTimeoutAndStreamEnforcesIdleTimeout(t *testing.T) {
 	defer slowSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -422,7 +422,7 @@ func TestProxyErrorSanitizationTruncationAndRetryAfter(t *testing.T) {
 	defer rlSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -727,7 +727,7 @@ func TestDuplicateModelSmugglingAndUpstream401MappingAndDeferredLocalFallback(t 
 	defer localClfSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -957,7 +957,7 @@ func TestProxyPhase2StickyFallbackRealTTFTAndBreaker503RetryAfter(t *testing.T) 
 	defer slowStreamSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:
@@ -1111,7 +1111,7 @@ func TestAnthropicUserIDPinsSessionFromFirstTurn(t *testing.T) {
 	defer secondary.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:
@@ -1248,7 +1248,7 @@ func TestSSEPreCommitTTFTTimeoutFallsBackAndMeasuresContentDelta(t *testing.T) {
 	defer contentDelaySrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -1349,7 +1349,7 @@ func newTTFTTestServer(t *testing.T, firstEventDelay time.Duration, timeoutsYAML
 	t.Cleanup(upstream.Close)
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -1484,7 +1484,7 @@ func TestNativeMultiDialectProviderPassesThroughWithoutTranslation(t *testing.T)
 	defer alt.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -1623,7 +1623,7 @@ func TestNativeMultiDialectURLAuthLocalOnlyAndDiagnostics(t *testing.T) {
 	defer missing.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

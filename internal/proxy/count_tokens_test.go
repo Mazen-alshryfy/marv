@@ -190,7 +190,7 @@ func TestCountTokensPassesThroughToNativeAnthropicProvider(t *testing.T) {
 	up := newCountUpstream(t, []string{"m"}, answerCount(4242))
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -280,7 +280,7 @@ func TestCountTokensFallsBackToEstimate(t *testing.T) {
 	})
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -382,7 +382,7 @@ func TestCountTokensLocalOnlyNeverReachesNonLocalProvider(t *testing.T) {
 	local := newCountUpstream(t, []string{"m"}, answerCount(2))
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   admin_key: a
 providers:
@@ -458,7 +458,7 @@ virtual_providers:
 func TestCountTokensHonoursVirtualKeyAllowList(t *testing.T) {
 	up := newCountUpstream(t, []string{"m"}, answerCount(9))
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   admin_key: a
 providers:
@@ -504,7 +504,7 @@ func TestCountTokensNeverInvokesClassifierOrPinsSession(t *testing.T) {
 	clf := &countingClassifier{class: "big"}
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:
@@ -614,7 +614,7 @@ func TestCountTokensWarnsOncePerProviderOnUpstreamCredentialFailure(t *testing.T
 	logs := &captureHandler{}
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

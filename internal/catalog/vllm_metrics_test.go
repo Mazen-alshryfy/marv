@@ -62,7 +62,7 @@ func TestRefreshProviderProbesVLLMMetrics(t *testing.T) {
 	defer vllmSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -130,7 +130,7 @@ func TestVLLMMetricsProbeRunsAfterPublishWithoutRotatingKeys(t *testing.T) {
 	defer srv.Close()
 
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -213,7 +213,7 @@ func TestEngineProbesRunForNonLocalProviders(t *testing.T) {
 	defer llamaSrv.Close()
 
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

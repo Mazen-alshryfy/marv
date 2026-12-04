@@ -16,7 +16,7 @@ import (
 // capability is unknown is still used (fail open), and catch_all is never capability-blocked.
 func TestAnthropicStructuredOutputPruning(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
     endpoint:

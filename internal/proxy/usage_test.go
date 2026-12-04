@@ -24,7 +24,7 @@ const (
 	respTextDelta  = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
 	respCompleted  = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"m\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":6,\"total_tokens\":26}}}\n\n"
 	usageTestYAML1 = `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

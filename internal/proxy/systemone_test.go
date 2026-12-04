@@ -40,7 +40,7 @@ func TestSystemOnePassthrough(t *testing.T) {
 	}))
 	t.Cleanup(chat.Close)
 	srv, _ := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

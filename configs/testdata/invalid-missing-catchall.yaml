@@ -1,6 +1,6 @@
 # Mock Config 8: Complex Model Missing Catch-All & Too Few Classes (INVALID — must be rejected)
 
-version: 1
+version: 2
 
 providers:
   local:

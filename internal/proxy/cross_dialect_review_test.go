@@ -103,7 +103,7 @@ func TestCrossDialectTruncatedStreamIsAFailure(t *testing.T) {
 	oai := sseUpstream(t, "m", oaiRole, oaiText) // no finish_reason, no [DONE]
 	anth := sseUpstream(t, "c", anthStart, anthText)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -144,7 +144,7 @@ func TestCrossDialectInBandStreamErrors(t *testing.T) {
 	lateFail := sseUpstream(t, "c", anthStart, anthText, anthError) // error after commit
 	good := sseUpstream(t, "m", oaiRole, oaiText, oaiStop)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -194,7 +194,7 @@ func TestCrossDialectUntranslatableRequestFallsBack(t *testing.T) {
 	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"from oai"},"finish_reason":"stop"}]}`)
 	anth := jsonUpstream(t, "c", `{"id":"x","type":"message","role":"assistant","model":"c","content":[{"type":"text","text":"from anth"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -240,7 +240,7 @@ func TestCrossDialectMalformedSuccessFallsBack(t *testing.T) {
 	bad := jsonUpstream(t, "m", `{"error":{"message":"boom"}}`)
 	good := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"fine"},"finish_reason":"stop"}]}`)
 	srv, _ := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -278,7 +278,7 @@ func TestCrossDialectKeepalivesHoldStreamIdle(t *testing.T) {
 	chunks = append(chunks, oaiText, oaiStop)
 	oai := sseUpstream(t, "m", chunks...)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -344,7 +344,7 @@ func TestCrossDialectUntranslatableDoesNotMaskRetryableFailure(t *testing.T) {
 	})
 	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -403,7 +403,7 @@ virtual_providers:
 func TestCrossDialectUntranslatableClientMessageHidesInternals(t *testing.T) {
 	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

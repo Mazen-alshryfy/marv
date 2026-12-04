@@ -26,7 +26,7 @@ func TestDashboardAccessorsListAllDiscoveredAndProviderHealth(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &config.Config{
-		Version: 1,
+		Version: 2,
 		Server: config.ServerConfig{
 			Listen:            ":8080",
 			MaxNestingDepth:   3,
@@ -93,7 +93,7 @@ func TestDashboardAccessorsListAllDiscoveredAndProviderHealth(t *testing.T) {
 
 func TestDashboardAccessorsUnhealthyProvider(t *testing.T) {
 	cfg := &config.Config{
-		Version: 1,
+		Version: 2,
 		Server: config.ServerConfig{
 			Listen:            ":8080",
 			MaxNestingDepth:   3,

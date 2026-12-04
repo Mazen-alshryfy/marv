@@ -4,7 +4,7 @@
 #   - 1 surviving class   -> 2-way classify (sole class vs bail_out -> catch_all)
 #   - Primary-only capability pruning + healthy-and-capable fallback liveness check
 
-version: 1
+version: 2
 
 providers:
   local:

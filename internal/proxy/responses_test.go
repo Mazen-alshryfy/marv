@@ -115,7 +115,7 @@ func TestResponsesEndToEndNonStreamStreamingFallbackAndPruning(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   timeouts:
     ttft: 120ms

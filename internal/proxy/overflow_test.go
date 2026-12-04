@@ -103,7 +103,7 @@ func TestContextOverflow400FallsBackWithoutPoisoningHealthOrBreaker(t *testing.T
 	defer fallbackSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -260,7 +260,7 @@ func overflowMaskFixture(t *testing.T, bMode string) (*httptest.Server, *telemet
 		return "  " + name + ":\n    endpoint:\n      dialects: [openai]\n      base_url: " + url + "\n    local: true\n    passthrough: [\"" + model + "\"]\n"
 	}
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
@@ -406,7 +406,7 @@ func TestStreamingOverflow400HeldOpenFallsBack(t *testing.T) {
 			}))
 			defer b.Close()
 			rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:

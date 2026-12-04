@@ -16,7 +16,7 @@ func TestCapabilityRejectionFromTableInErrorAndDecisionRecord(t *testing.T) {
 		t.Errorf("a rejected request reached the upstream: %s", r.URL.Path)
 	})
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:

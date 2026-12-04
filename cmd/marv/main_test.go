@@ -68,7 +68,7 @@ func TestListenerBindFailureReturnsError(t *testing.T) {
 	defer ln.Close()
 
 	cfgYAML := `
-version: 1
+version: 2
 server:
   listen: "` + ln.Addr().String() + `"
   admin_listen: "127.0.0.1:0"

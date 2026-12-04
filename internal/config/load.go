@@ -254,7 +254,7 @@ func NormalizeBaseURL(raw string) string {
 	return u
 }
 
-// UnimplementedWarnings reports configured sections that are parsed by the v1
+// UnimplementedWarnings reports configured sections that are parsed by the v2
 // schema but not yet active in this build, so operators are warned at startup.
 // Nothing qualifies at present: OTLP export and sessions.escalation_policy
 // 'reclassify_on_trigger' are both implemented. The hook stays for the next one.
