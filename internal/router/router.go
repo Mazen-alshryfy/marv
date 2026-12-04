@@ -86,7 +86,9 @@ type Request struct {
 	// empty. That state can be served from nowhere else, so when the request would be
 	// routed through a virtual model it is sent straight to this target instead: no
 	// classification, no fallbacks, and sticky sessions are neither read nor written.
-	// A request that resolves to a concrete model is not redirected.
+	// That happens only when the virtual model is configured to route to this target;
+	// otherwise the request is routed as if StateTarget were empty. A request that
+	// resolves to a concrete model is not redirected.
 	StateTarget string
 }
 
@@ -252,6 +254,76 @@ func (r *Router) SetLogger(logger *slog.Logger) {
 // Breaker returns the router's live circuit-breaker & drain controller.
 func (r *Router) Breaker() *CircuitBreaker {
 	return r.breaker
+}
+
+// stateTargetError replaces the reason a state target could not be used with one that
+// keeps its kind (and so its HTTP status) but names no upstream provider or model.
+func stateTargetError(err error) error {
+	if errors.Is(err, ErrLocalOnlyViolation) {
+		return fmt.Errorf("%w: the request continues state held by a non-local target", ErrLocalOnlyViolation)
+	}
+	kind := ErrNoEligibleTarget
+	for _, k := range []error{ErrDialectMismatch, ErrCapabilityMismatch, ErrModelNotFound} {
+		if errors.Is(err, k) {
+			kind = k
+			break
+		}
+	}
+	return fmt.Errorf("%w: the request continues state held by a target that cannot serve this request, and no other target holds that state", kind)
+}
+
+// virtualModelRoutesTo reports whether target is a concrete target the virtual model is
+// configured to route to: its own route, catch_all and classes (primary, fallbacks and
+// local fallback), and those of any virtual model they name, within
+// server.max_nesting_depth. Classifier routes do not count: they serve the classifier,
+// not the request. It says nothing about health or eligibility.
+func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
+	if s == nil || s.Cfg == nil || target == "" {
+		return false
+	}
+	if _, targetIsVM := s.VirtualModels[target]; targetIsVM {
+		return false
+	}
+	visited := map[string]bool{}
+	var walkVM func(id string, depth int) bool
+	walkRoute := func(route *config.RouteSpec, depth int) bool {
+		if route == nil {
+			return false
+		}
+		ids := []string{route.Target, route.LocalFallback}
+		for _, fb := range route.Fallbacks {
+			ids = append(ids, fb.Target)
+		}
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if id == target {
+				return true
+			}
+			if _, isVM := s.VirtualModels[id]; isVM && walkVM(id, depth) {
+				return true
+			}
+		}
+		return false
+	}
+	walkVM = func(id string, depth int) bool {
+		vm := s.VirtualModels[id]
+		if vm == nil || visited[id] || depth > s.Cfg.Server.MaxNestingDepth {
+			return false
+		}
+		visited[id] = true
+		if walkRoute(vm.Route, depth+1) || walkRoute(vm.CatchAll, depth+1) {
+			return true
+		}
+		for _, cls := range vm.Classes {
+			if walkRoute(cls.Route, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	return walkVM(vmID, 0)
 }
 
 // ResponseStates returns the store that maps Responses API state to the upstream holding it.
@@ -518,26 +590,32 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	dec.RouteModel = targetID
 
 	// 5b. Upstream-held state decides the target of a request that would otherwise go
-	// through a virtual model. The usual checks on a concrete target still apply
+	// through a virtual model, but only among the targets that virtual model is
+	// configured to route to: state never widens what a requested model can reach, and
+	// a request that switches to a virtual model without that target is not quietly
+	// sent back to the old one. The usual checks on a concrete target still apply
 	// (local-only, dialect, capabilities), and a failure is final: there is nowhere
 	// else the state could be served from.
-	if vm, isVM := s.VirtualModels[targetID]; isVM && req.StateTarget != "" {
-		if _, pinIsVM := s.VirtualModels[req.StateTarget]; !pinIsVM {
-			if vm.ResponseModelMode != "" {
-				dec.ResponseModelMode = vm.ResponseModelMode
-			}
-			dec.StateTarget = req.StateTarget
-			plan, err := r.resolveTarget(ctx, s, req.StateTarget, req, dec, map[string]bool{}, 0, false, nil, nil)
-			if err != nil {
-				return dec, fmt.Errorf("%w (the request continues state held by %q and cannot be served by another target)", err, req.StateTarget)
-			}
-			if err := enforceLocalOnlyPlan(dec.LocalOnly, plan); err != nil {
-				return dec, err
-			}
-			dec.Plan = plan
-			dec.Candidates = concreteCandidates(plan)
-			return dec, nil
+	if vm, isVM := s.VirtualModels[targetID]; isVM && req.StateTarget != "" && s.virtualModelRoutesTo(targetID, req.StateTarget) {
+		if vm.ResponseModelMode != "" {
+			dec.ResponseModelMode = vm.ResponseModelMode
 		}
+		dec.StateTarget = req.StateTarget
+		plan, err := r.resolveTarget(ctx, s, req.StateTarget, req, dec, map[string]bool{}, 0, false, nil, nil)
+		if err == nil {
+			err = enforceLocalOnlyPlan(dec.LocalOnly, plan)
+		}
+		if err != nil {
+			// The error text reaches the client, which asked for a virtual model and
+			// must not learn the concrete target from it; dec.StateTarget and this log
+			// line carry it for the operator.
+			r.logger.Info("request cannot be sent to the target holding its state",
+				"state_target", req.StateTarget, "route_model", targetID, "error", err.Error())
+			return dec, stateTargetError(err)
+		}
+		dec.Plan = plan
+		dec.Candidates = concreteCandidates(plan)
+		return dec, nil
 	}
 
 	// 6. Resolve target (real or virtual DAG) with visited-set and max_nesting_depth guard.

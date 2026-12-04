@@ -197,6 +197,10 @@ virtual_providers:
             - target: other/m
               weight: 100
           local_fallback: home/m
+      multi-only:
+        type: simple
+        route:
+          target: multi/m
 `), config.LoadOptions{})
 	if err != nil {
 		t.Fatalf("load config: %v", err)
@@ -423,11 +427,43 @@ func TestResponsesStateTargetUnavailable(t *testing.T) {
 
 	otherBefore, homeBefore := h.other.hits(), h.home.hits()
 	a = h.post("vk-a", `{"model":"virtual/auto:local-only",`+follow)
-	if a.status != http.StatusForbidden || !strings.Contains(a.body, "other/m") {
-		t.Fatalf("local-only: expected 403 naming the non-local target, got %d %s", a.status, a.body)
+	if a.status != http.StatusForbidden || !strings.Contains(a.body, "non-local target") || strings.Contains(a.body, "other") {
+		t.Fatalf("local-only: expected a 403 that does not name the target, got %d %s", a.status, a.body)
+	}
+	if rec := h.lastRecord(); rec.StatusCode != http.StatusForbidden {
+		t.Fatalf("local-only record: %+v", rec.StatusCode)
 	}
 	if h.other.hits() != otherBefore || h.home.hits() != homeBefore {
 		t.Fatalf("a refused local-only follow-up reached an upstream")
+	}
+}
+
+// State never widens what a requested model can reach, and a switch to a virtual model
+// that does not route to the state's target is not quietly sent back to the old one.
+func TestResponsesStateDoesNotLeaveTheVirtualModel(t *testing.T) {
+	h := newStateHarness(t)
+	h.multi.down.Store(true)
+	first := h.post("vk-a", `{"model":"virtual/auto","input":"hi"}`)
+	if first.model != "other/m" {
+		t.Fatalf("first turn: %d model=%q", first.status, first.model)
+	}
+	h.multi.down.Store(false)
+	multiBefore, otherBefore := h.multi.hits(), h.other.hits()
+
+	// virtual/multi-only routes only to multi/m; the state is on other/m.
+	a := h.post("vk-a", fmt.Sprintf(`{"model":"virtual/multi-only","input":"more","previous_response_id":%q}`, first.id))
+	if a.status != http.StatusBadRequest || !strings.Contains(a.body, "must name a concrete model") || strings.Contains(a.body, "other") {
+		t.Fatalf("expected the 400 for state the virtual model cannot reach, got %d %s", a.status, a.body)
+	}
+	if h.multi.hits() != multiBefore || h.other.hits() != otherBefore {
+		t.Fatalf("the refused request reached an upstream")
+	}
+	if rec := h.lastRecord(); rec.StatePin != "" {
+		t.Fatalf("record state_pin = %q", rec.StatePin)
+	}
+	// The virtual model that does route there still follows the state.
+	if b := h.post("vk-a", fmt.Sprintf(`{"model":"virtual/auto","input":"more","previous_response_id":%q}`, first.id)); b.status != http.StatusOK || b.model != "other/m" {
+		t.Fatalf("virtual/auto: %d model=%q", b.status, b.model)
 	}
 }
 
@@ -558,6 +594,12 @@ func TestResponsesStateObserver(t *testing.T) {
 	if *o != (responsesStateObserver{id: "resp_1", conversation: "conv_9", tokens: 77}) {
 		t.Fatalf("observer = %+v", *o)
 	}
+	// The conversation may come back as the bare ID.
+	str := &responsesStateObserver{}
+	str.noteBody([]byte(`{"id":"resp_2","status":"completed","conversation":" conv_s "}`))
+	if str.conversation != "conv_s" {
+		t.Fatalf("string-form conversation = %q", str.conversation)
+	}
 	var nilObserver *responsesStateObserver
 	nilObserver.noteLine([]byte(`data: {"type":"response.created","response":{"id":"x"}}`))
 
@@ -575,6 +617,14 @@ func TestResponsesStateObserver(t *testing.T) {
 	failedStream.noteLine([]byte(`data: {"type":"response.created","response":{"id":"resp_s","status":"in_progress","store":true}}`))
 	failedStream.noteLine([]byte(`data: {"type":"response.failed","response":{"id":"resp_s"}}`))
 	h.server.rememberResponsesState("a", tokenest.Inspection{}, failedStream, cand, "ko")
+	// A cancelled stream: the event decides even though its response object says nothing.
+	cancelled := &responsesStateObserver{}
+	cancelled.noteLine([]byte(`data: {"type":"response.created","response":{"id":"resp_x","status":"in_progress","store":true}}`))
+	cancelled.noteLine([]byte(`data: {"type":"response.cancelled","response":{"id":"resp_x"}}`))
+	if !cancelled.failed {
+		t.Fatalf("response.cancelled was not seen: %+v", *cancelled)
+	}
+	h.server.rememberResponsesState("a", tokenest.Inspection{}, cancelled, cand, "ko")
 	if n := h.server.router.ResponseStates().Len(); n != 0 {
 		t.Fatalf("%d failed or cancelled responses were remembered", n)
 	}
@@ -583,5 +633,21 @@ func TestResponsesStateObserver(t *testing.T) {
 	h.server.rememberResponsesState("a", tokenest.Inspection{}, ok, cand, "ko")
 	if _, known := h.state("a", store.ResponseStateResponse, "resp_ok"); !known {
 		t.Fatalf("a completed response was not remembered")
+	}
+
+	// A turn that reports no usage keeps the size last known for its conversation.
+	for _, body := range []string{
+		`{"id":"resp_c1","status":"completed","conversation":{"id":"conv_k"},"usage":{"total_tokens":640}}`,
+		`{"id":"resp_c2","status":"completed","conversation":{"id":"conv_k"}}`,
+	} {
+		obs := &responsesStateObserver{}
+		obs.noteBody([]byte(body))
+		h.server.rememberResponsesState("a", tokenest.Inspection{}, obs, cand, "ko")
+	}
+	if st, _ := h.state("a", store.ResponseStateConversation, "conv_k"); st.Tokens != 640 {
+		t.Fatalf("conversation size after a turn without usage = %d, want 640", st.Tokens)
+	}
+	if st, _ := h.state("a", store.ResponseStateResponse, "resp_c2"); st.Tokens != 0 {
+		t.Fatalf("a response that reported no size has size %d", st.Tokens)
 	}
 }

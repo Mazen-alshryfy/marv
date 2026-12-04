@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/router"
@@ -17,8 +18,8 @@ import (
 // target when the request asks for a virtual model.
 //
 // The memory is bounded and lost on restart. A request whose state marv does not know
-// (created elsewhere, forgotten, or named only by an item_reference) is handled as
-// before: it must name a concrete model, and the provider's keys are used in rotation.
+// (created elsewhere, forgotten, or named only by an item_reference), or whose target the
+// requested virtual model is not configured to route to, is handled as before: it must name a concrete model, and the provider's keys are used in rotation.
 
 // lookupResponsesState returns where the state a /v1/responses request continues is held,
 // if marv knows. A previous response is the more specific reference, so it wins.
@@ -73,11 +74,18 @@ func (o *responsesStateObserver) note(f responseStateFields) {
 	if f.Status != "" {
 		o.failed = f.Status == "failed" || f.Status == "cancelled"
 	}
+	// An object carrying the ID, or (as a request may spell it) the ID itself.
 	var conv struct {
 		ID string `json:"id"`
 	}
-	if len(f.Conversation) > 0 && json.Unmarshal(f.Conversation, &conv) == nil && conv.ID != "" {
-		o.conversation = conv.ID
+	var convID string
+	if len(f.Conversation) > 0 {
+		if json.Unmarshal(f.Conversation, &convID) != nil && json.Unmarshal(f.Conversation, &conv) == nil {
+			convID = conv.ID
+		}
+	}
+	if convID = strings.TrimSpace(convID); convID != "" {
+		o.conversation = convID
 	}
 	if f.Usage != nil && f.Usage.TotalTokens > 0 {
 		o.tokens = f.Usage.TotalTokens
@@ -99,6 +107,7 @@ var responsesStateEventTypes = [][]byte{
 	[]byte(`"response.completed"`),
 	[]byte(`"response.incomplete"`),
 	[]byte(`"response.failed"`),
+	[]byte(`"response.cancelled"`),
 }
 
 // noteLine reads one line of a streamed answer. Only the few lifecycle events are parsed.
@@ -128,10 +137,11 @@ func (o *responsesStateObserver) noteLine(line []byte) {
 		return
 	}
 	switch ev.Type {
-	case "response.created", "response.completed", "response.incomplete", "response.failed":
-		if ev.Type == "response.failed" {
-			ev.Response.Status = "failed"
-		}
+	case "response.failed", "response.cancelled":
+		// The event decides, whatever status its response object carries.
+		ev.Response.Status = strings.TrimPrefix(ev.Type, "response.")
+		o.note(ev.Response)
+	case "response.created", "response.completed", "response.incomplete":
 		o.note(ev.Response)
 	}
 }
@@ -163,7 +173,14 @@ func (s *Server) rememberResponsesState(virtualKeyID string, ins tokenest.Inspec
 		conversation = ins.Responses.ConversationID
 	}
 	if conversation != "" {
-		states.Set(key(store.ResponseStateConversation, conversation), st)
+		convState := st
+		if convState.Tokens == 0 {
+			// This turn reported no size: keep the last one known for the conversation.
+			if known, ok := states.Get(key(store.ResponseStateConversation, conversation)); ok {
+				convState.Tokens = known.Tokens
+			}
+		}
+		states.Set(key(store.ResponseStateConversation, conversation), convState)
 	}
 	if prev := ins.Responses.PreviousResponseID; prev != "" {
 		if _, known := states.Get(key(store.ResponseStateResponse, prev)); !known {
