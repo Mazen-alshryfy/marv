@@ -141,6 +141,9 @@ type ModelView struct {
 	// embedded table (with its rule and source URL), provider
 	// default_capabilities, discovery, or per-model config.
 	CapabilitySources config.CapabilityProvenance `json:"capability_sources,omitempty"`
+	// CapabilitiesFrom is virtual-model only: the canonical target from which
+	// this virtual model inherits capabilities.
+	CapabilitiesFrom string `json:"capabilities_from,omitempty"`
 }
 
 // AttrGap is a capability attribute that is unknown (nil) for a model and may
@@ -151,15 +154,19 @@ type AttrGap struct {
 }
 
 type VirtualModelView struct {
-	ID                string      `json:"id"`
-	Type              string      `json:"type"` // "simple" | "complex"
-	ResponseModelMode string      `json:"response_model_mode,omitempty"`
-	LocalCapable      bool        `json:"local_capable"`
-	Route             *RouteView  `json:"route,omitempty"`
-	Classifier        *RouteView  `json:"classifier,omitempty"`
-	CatchAll          *RouteView  `json:"catch_all,omitempty"`
-	Classes           []ClassView `json:"classes,omitempty"`
-	Summary           []string    `json:"summary"` // rendered routing-rule summary lines
+	ID                string `json:"id"`
+	Type              string `json:"type"` // "simple" | "complex"
+	ResponseModelMode string `json:"response_model_mode,omitempty"`
+	LocalCapable      bool   `json:"local_capable"`
+	// CapabilitiesFrom is the resolved canonical `<provider>/<model>` target
+	// from which this virtual model inherits capabilities (same semantics as
+	// ModelView.CapabilitiesFrom; empty when no target is inherited).
+	CapabilitiesFrom string      `json:"capabilities_from,omitempty"`
+	Route            *RouteView  `json:"route,omitempty"`
+	Classifier       *RouteView  `json:"classifier,omitempty"`
+	CatchAll         *RouteView  `json:"catch_all,omitempty"`
+	Classes          []ClassView `json:"classes,omitempty"`
+	Summary          []string    `json:"summary"` // rendered routing-rule summary lines
 }
 
 // RouteView is one rendered route (target + weighted fallbacks + local_fallback),

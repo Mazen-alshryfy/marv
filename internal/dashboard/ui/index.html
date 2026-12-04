@@ -240,6 +240,7 @@ function routeBlock(title, r) {
 function vmDetail(vm) {
   let h = '<div class="mono" style="color:var(--muted);margin-bottom:10px">rendered routing rules:</div>';
   for (const line of (vm.summary || [])) h += '<div class="mono">&nbsp;&nbsp;' + esc(line) + "</div>";
+  if (vm.capabilities_from) h += '<div class="mono">&nbsp;&nbsp;capabilities_from: ' + esc(vm.capabilities_from) + "</div>";
   h += '<div style="margin-top:10px">';
   if (vm.type === "simple") {
     h += routeBlock("route", vm.route);
@@ -396,7 +397,15 @@ function renderModels() {
     html += '<tr class="' + cls + " " + hidden + '" data-id="' + esc(m.id) + '"' + (vmx ? ' data-vmx="' + vmx + '"' : "") + ">";
     html += "<td><code>" + esc(m.id) + "</code>" + (isVM ? ' <span class="vm-toggle reason">' + (expanded.has(m.id) ? "▾" : "▸") + " expand</span>" : "") + "</td>";
     html += "<td>" + modelBadges(m) + "</td>";
-    html += "<td>" + (m.virtual ? '<span class="reason">routes fail-open (no caps tracking)</span>' : capsCompact(m.capabilities, m.capability_sources)) + "</td>";
+    let capCell;
+    if (m.virtual) {
+      capCell = m.capabilities
+        ? capsCompact(m.capabilities, m.capability_sources) + (m.capabilities_from ? '<div class="reason">from <code>' + esc(m.capabilities_from) + "</code></div>" : "")
+        : '<span class="reason">none (routes check targets fail-open)</span>';
+    } else {
+      capCell = capsCompact(m.capabilities, m.capability_sources);
+    }
+    html += "<td>" + capCell + "</td>";
     html += "<td>" + (m.status === "healthy"
       ? (m.visible ? '<span class="reason">ok</span>' : '<span class="reason">' + esc(m.status_reason || "hidden") + "</span>")
       : esc(m.status_reason || m.status)) + "</td>";

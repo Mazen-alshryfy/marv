@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -314,9 +315,13 @@ func Validate(cfg *Config) error {
 		if vm.ResponseModelMode != "" && vm.ResponseModelMode != "requested" && vm.ResponseModelMode != "upstream" {
 			errs = append(errs, fmt.Errorf("virtual model %q: response_model_mode must be 'requested' or 'upstream'", fullID))
 		}
+		errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("virtual model %q: capabilities", fullID), vm.Capabilities)...)
 		switch vm.Type {
 		case "simple":
 			validateRoute(fullID+".route", vm.Route, false)
+			if vm.CapabilitiesFrom != "" {
+				validateCapabilitiesFrom(fullID, vm, nil, cfg.Providers, vmIndex, &errs)
+			}
 		case "complex":
 			if vm.Classifier == nil || vm.Classifier.Target == "" {
 				errs = append(errs, fmt.Errorf("virtual model %q: complex model requires classifier.target", fullID))
@@ -337,8 +342,11 @@ func Validate(cfg *Config) error {
 				if strings.TrimSpace(cls.Name) == "" {
 					errs = append(errs, fmt.Errorf("%s: name is required", cCtx))
 				} else {
-					if cls.Name == "bail_out" {
-						errs = append(errs, fmt.Errorf("%s: class name 'bail_out' is reserved", cCtx))
+					if cls.Name == "bail_out" || cls.Name == "catch_all" {
+						errs = append(errs, fmt.Errorf("%s: class name %q is reserved", cCtx, cls.Name))
+					}
+					if strings.ContainsRune(cls.Name, '/') {
+						errs = append(errs, fmt.Errorf("%s: class name %q must not contain '/'", cCtx, cls.Name))
 					}
 					if _, dup := seenClassNames[cls.Name]; dup {
 						errs = append(errs, fmt.Errorf("%s: duplicate class name %q", cCtx, cls.Name))
@@ -353,6 +361,9 @@ func Validate(cfg *Config) error {
 				}
 				validateRoute(cCtx+".route", cls.Route, false)
 			}
+			if vm.CapabilitiesFrom != "" {
+				validateCapabilitiesFrom(fullID, vm, seenClassNames, cfg.Providers, vmIndex, &errs)
+			}
 		default:
 			errs = append(errs, fmt.Errorf("virtual model %q: invalid type %q (expected 'simple' or 'complex')", fullID, vm.Type))
 		}
@@ -362,6 +373,7 @@ func Validate(cfg *Config) error {
 	if err := validateDAG(vmIndex, cfg.Server.MaxNestingDepth); err != nil {
 		errs = append(errs, err)
 	}
+	errs = append(errs, validateCapabilitiesCycles(vmIndex)...)
 
 	return errors.Join(errs...)
 }
@@ -651,6 +663,106 @@ func validateQueueDepth(path string, def CircuitBreakerPolicy, pool *CircuitBrea
 	open, closeAt := EffectiveQueueDepth(def, pool)
 	if open > 0 && closeAt >= open {
 		errs = append(errs, fmt.Errorf("%s: effective queue_depth_close (%d) must be < queue_depth_open (%d); unset values default to queue_depth_open %d and queue_depth_close = open/2", path, closeAt, open, DefaultQueueDepthOpen))
+	}
+	return errs
+}
+
+// validateCapabilitiesFrom checks VirtualModel.CapabilitiesFrom. Complex models
+// accept "catch_all", any declared class name, or a canonical `<provider>/<model>`
+// target (real or another virtual model). Simple models accept a canonical
+// `<provider>/<model>` target. Self-references are rejected; indirect cycles are
+// caught by validateCapabilitiesCycles.
+func validateCapabilitiesFrom(
+	fullID string,
+	vm *VirtualModel,
+	classNames map[string]struct{},
+	providers map[string]*ProviderConfig,
+	vmIndex map[string]*VirtualModel,
+	errs *[]error,
+) {
+	raw := vm.CapabilitiesFrom
+	if strings.TrimSpace(raw) == "" {
+		*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from must not be whitespace", fullID))
+		return
+	}
+	if vm.Type == "complex" {
+		if raw == "catch_all" {
+			return
+		}
+		if _, ok := classNames[raw]; ok {
+			return
+		}
+	}
+	ref, err := ParseModelRef(raw)
+	if err != nil {
+		if vm.Type == "complex" {
+			*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from %q must be a class name, \"catch_all\", or a valid <provider>/<model> reference", fullID, raw))
+		} else {
+			*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from %q must be a valid <provider>/<model> reference", fullID, raw))
+		}
+		return
+	}
+	if ref.String() == fullID {
+		*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from cannot reference itself", fullID))
+		return
+	}
+	if _, isReal := providers[ref.Provider]; isReal {
+		return
+	}
+	if _, isVirtual := vmIndex[ref.String()]; isVirtual {
+		return
+	}
+	*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from references unknown provider or virtual model %q", fullID, raw))
+}
+
+// validateCapabilitiesCycles detects every cycle in the virtual model
+// capability inheritance graph (formed via default targets and/or explicit
+// capabilities_from). IDs are traversed in sorted order so reported cycle paths
+// are deterministic, and all independent cycles are accumulated into the
+// returned error slice.
+func validateCapabilitiesCycles(vmIndex map[string]*VirtualModel) []error {
+	ids := make([]string, 0, len(vmIndex))
+	for id := range vmIndex {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	// 0 = unvisited, 1 = on recursion stack, 2 = finished
+	state := make(map[string]int, len(vmIndex))
+	var errs []error
+
+	var dfs func(node string, path []string)
+	dfs = func(node string, path []string) {
+		if state[node] == 1 {
+			start := 0
+			for i, p := range path {
+				if p == node {
+					start = i
+					break
+				}
+			}
+			cycle := append(append([]string(nil), path[start:]...), node)
+			errs = append(errs, fmt.Errorf("virtual model %q: capability inheritance cycle detected: %s", node, strings.Join(cycle, " -> ")))
+			return
+		}
+		if state[node] == 2 {
+			return
+		}
+		state[node] = 1
+		path = append(path, node)
+		if vm := vmIndex[node]; vm != nil {
+			next := vm.ResolveCapabilitiesTarget()
+			if _, isVM := vmIndex[next]; isVM {
+				dfs(next, path)
+			}
+		}
+		state[node] = 2
+	}
+
+	for _, id := range ids {
+		if state[id] == 0 {
+			dfs(id, nil)
+		}
 	}
 	return errs
 }
