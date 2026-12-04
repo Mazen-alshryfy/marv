@@ -21,7 +21,7 @@ providers:
     type: anthropic
     dialect: anthropic
     keys: [sk-test]
-    passthrough: [claude-opus-5-6, claude-sonnet-4-5, claude-sonnet-4-6]
+    passthrough: [claude-opus-5-6, claude-haiku-4-5, claude-sonnet-4-6]
 virtual_keys:
   tester:
     name: Tester
@@ -56,7 +56,7 @@ virtual_keys:
 		t.Fatalf("claude-sonnet-4-6 500k request rejected: %v", err)
 	}
 	// In the table at 200k / 64k: an over-limit request is a capability mismatch.
-	if err := route("cloud/claude-sonnet-4-5", catalog.RequestCapabilities{RequestedMaxOutput: 100000}); !errors.Is(err, ErrCapabilityMismatch) {
-		t.Fatalf("claude-sonnet-4-5 100k max_tokens: want ErrCapabilityMismatch, got %v", err)
+	if err := route("cloud/claude-haiku-4-5", catalog.RequestCapabilities{RequestedMaxOutput: 100000}); !errors.Is(err, ErrCapabilityMismatch) {
+		t.Fatalf("claude-haiku-4-5 100k max_tokens: want ErrCapabilityMismatch, got %v", err)
 	}
 }

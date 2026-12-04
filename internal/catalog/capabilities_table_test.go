@@ -21,9 +21,9 @@ func TestEmbeddedCapabilitiesTableLoadsCleanly(t *testing.T) {
 
 func TestLookupEmbeddedCapabilitiesMatchingAndFailOpen(t *testing.T) {
 	// Direct Anthropic snapshot ID.
-	claude := LookupEmbeddedCapabilities("claude-sonnet-4-5-20250929")
+	claude := LookupEmbeddedCapabilities("claude-haiku-4-5-20251001")
 	if claude == nil || claude.Vision == nil || !*claude.Vision || claude.ContextWindow == nil || *claude.ContextWindow != 200000 {
-		t.Fatalf("unexpected claude-sonnet-4-5 caps: %+v", claude)
+		t.Fatalf("unexpected claude-haiku-4-5 caps: %+v", claude)
 	}
 
 	// OpenRouter org-prefixed + :free suffix.
@@ -52,7 +52,7 @@ func TestLookupEmbeddedCapabilitiesMatchingAndFailOpen(t *testing.T) {
 	// Mutating a returned *Capabilities must not corrupt the table.
 	*claude.Vision = false
 	*claude.ContextWindow = 1
-	claudeAgain := LookupEmbeddedCapabilities("claude-sonnet-4-5-20250929")
+	claudeAgain := LookupEmbeddedCapabilities("claude-haiku-4-5-20251001")
 	if !*claudeAgain.Vision || *claudeAgain.ContextWindow != 200000 {
 		t.Fatalf("mutating returned Capabilities corrupted embedded table: %+v", claudeAgain)
 	}
@@ -177,6 +177,14 @@ func TestEmbeddedCapabilitiesNearMissesFailOpen(t *testing.T) {
 		"claude-haiku-5", "claude-haiku-5-6", "claude-haiku-6",
 		"claude-fable-5-3", "claude-fable-6", "anthropic/claude-fable-5.3",
 		"claude-mythos-5-3", "claude-mythos-6", "claude-mythos-preview",
+		// Removed from the table: verification-gated (Mythos), retired, shut down or rerouted.
+		"claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2",
+		"claude-sonnet-4-5", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5@20250929", "anthropic/claude-sonnet-4.5",
+		"claude-opus-4-1", "claude-opus-4-1-20250805", "claude-opus-4-0", "claude-opus-4-20250514",
+		"claude-sonnet-4-0", "claude-sonnet-4-20250514",
+		"gpt-4.1-nano", "gpt-4.1-nano-2025-04-14", "o1", "o1-2024-12-17", "o3-mini", "o3-mini-2025-01-31",
+		"o4-mini", "o4-mini-2025-04-16",
+		"gemini-2.5-pro", "google/gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-001",
 		"anthropic/claude-opus-4.8:batch", "anthropic/claude-opus-5.5:batch", "anthropic/claude-3.7-sonnet:thinking",
 		"gpt-4o-audio-preview", "gpt-4o-transcribe", "gpt-4o-mini-tts", "gpt-4o-mini-realtime-preview",
 		"gpt-4o-2024-05-13", "gpt-4.1-turbo", "o3-pro", "o1-mini", "o1-preview",
@@ -249,9 +257,9 @@ func TestResolveCapsLooksUpUpstreamIDOnly(t *testing.T) {
 	}
 
 	// Familiar alias name -> unknown upstream: nothing from the table.
-	c = resolveCaps(remote, "claude-sonnet-4-5", "my-private-finetune", nil)
+	c = resolveCaps(remote, "claude-haiku-4-5", "my-private-finetune", nil)
 	if *c != (config.Capabilities{}) {
-		t.Fatalf("alias claude-sonnet-4-5 -> unknown upstream: want empty caps, got %+v", c)
+		t.Fatalf("alias claude-haiku-4-5 -> unknown upstream: want empty caps, got %+v", c)
 	}
 
 	// Alias with no resolved upstream (zero hits): nothing from the table either.
@@ -267,7 +275,7 @@ func TestResolveCapsDoesNotMixTokenLimitSources(t *testing.T) {
 
 	// Provider default sets only context_window.
 	p := &config.ProviderConfig{DefaultCapabilities: &config.Capabilities{ContextWindow: intp(1000000)}}
-	c := resolveCaps(p, "claude-sonnet-4-5", "claude-sonnet-4-5", nil)
+	c := resolveCaps(p, "claude-haiku-4-5", "claude-haiku-4-5", nil)
 	if c.MaxInputTokens != nil || c.MaxOutputTokens != nil || *c.ContextWindow != 1000000 {
 		t.Fatalf("default context_window override: want only cw=1000000, got cw=%v in=%v out=%v", c.ContextWindow, c.MaxInputTokens, c.MaxOutputTokens)
 	}
@@ -294,7 +302,7 @@ func TestResolveCapsDoesNotMixTokenLimitSources(t *testing.T) {
 	}
 
 	// No higher layer sets a limit: the table's limits apply.
-	c = resolveCaps(&config.ProviderConfig{}, "claude-sonnet-4-5", "claude-sonnet-4-5", nil)
+	c = resolveCaps(&config.ProviderConfig{}, "claude-haiku-4-5", "claude-haiku-4-5", nil)
 	if c.ContextWindow == nil || *c.ContextWindow != 200000 || c.MaxOutputTokens == nil || *c.MaxOutputTokens != 64000 {
 		t.Fatalf("table limits missing: %+v", c)
 	}
@@ -329,7 +337,7 @@ providers:
 	if p.UseEmbeddedCapabilities() {
 		t.Fatalf("embedded_capabilities: false not honoured by UseEmbeddedCapabilities")
 	}
-	c := resolveCaps(p, "claude-sonnet-4-5", "claude-sonnet-4-5", nil)
+	c := resolveCaps(p, "claude-haiku-4-5", "claude-haiku-4-5", nil)
 	if *c != (config.Capabilities{}) {
 		t.Fatalf("embedded_capabilities: false still applied the table: %+v", c)
 	}
@@ -369,7 +377,6 @@ func TestEmbeddedCapabilitiesCurrentClaudeLimits(t *testing.T) {
 		"claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5",
 		"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
 		"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2",
-		"claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2",
 		"anthropic/claude-sonnet-5.5",
 	} {
 		c := LookupEmbeddedCapabilities(id)
@@ -379,13 +386,6 @@ func TestEmbeddedCapabilitiesCurrentClaudeLimits(t *testing.T) {
 		}
 		if err := CheckCapabilities(c, RequestCapabilities{RequestedMaxOutput: 128001}); err == nil {
 			t.Errorf("%s: 128001 max_tokens should exceed the documented 128K", id)
-		}
-	}
-	// Gemini 2.5 Pro/Flash are rerouted by Google: flags only, no limits.
-	for _, id := range []string{"gemini-2.5-pro", "gemini-2.5-flash"} {
-		c := LookupEmbeddedCapabilities(id)
-		if c == nil || c.ContextWindow != nil || c.MaxOutputTokens != nil || c.Vision == nil || !*c.Vision {
-			t.Errorf("%s: want vision flag and no token limits, got %+v", id, c)
 		}
 	}
 }
