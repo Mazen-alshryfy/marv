@@ -45,9 +45,13 @@ type responsesStreamItem struct {
 	text    strings.Builder
 	callID  string
 	name    string
-	closed  bool
 	started bool // output_item.added has been sent (function calls wait for a name)
+	// status is "in_progress" until the item is closed, then "completed", or
+	// "incomplete" for the item generation stopped in.
+	status string
 }
+
+func (it *responsesStreamItem) closed() bool { return it.status != "in_progress" }
 
 func (t *ResponsesTranslation) newChatStream(responseModel string) *chatToResponsesStream {
 	return &chatToResponsesStream{
@@ -191,7 +195,7 @@ func (s *chatToResponsesStream) snapshot(status, incompleteReason string, usage 
 	var output []any
 	for _, it := range s.output {
 		if it.started {
-			output = append(output, it.item("completed"))
+			output = append(output, it.item(it.status, true))
 		}
 	}
 	return s.t.responseObject(s.respID, s.createdAt, s.modelName(), status, incompleteReason, output, usage)
@@ -209,13 +213,19 @@ func (s *chatToResponsesStream) start() [][]byte {
 	}
 }
 
-func (it *responsesStreamItem) item(status string) map[string]any {
+// item renders the output item with the given status. withContent is false only for
+// the opening output_item.added event, which carries an empty item.
+func (it *responsesStreamItem) item(status string, withContent bool) map[string]any {
 	switch it.kind {
 	case "function_call":
-		return responsesFunctionCallItem(it.id, status, it.callID, it.name, it.text.String())
+		args := ""
+		if withContent {
+			args = it.text.String()
+		}
+		return responsesFunctionCallItem(it.id, status, it.callID, it.name, args)
 	default:
 		var parts []any
-		if status == "completed" {
+		if withContent {
 			parts = []any{it.part()}
 		}
 		return responsesMessageItem(it.id, status, parts)
@@ -230,7 +240,7 @@ func (it *responsesStreamItem) part() map[string]any {
 }
 
 func (s *chatToResponsesStream) newItem(kind, prefix string) *responsesStreamItem {
-	it := &responsesStreamItem{index: len(s.output), id: newResponsesID(prefix), kind: kind}
+	it := &responsesStreamItem{index: len(s.output), id: newResponsesID(prefix), kind: kind, status: "in_progress"}
 	s.output = append(s.output, it)
 	return it
 }
@@ -240,7 +250,7 @@ func (s *chatToResponsesStream) newItem(kind, prefix string) *responsesStreamIte
 func (s *chatToResponsesStream) textDelta(kind, delta string) [][]byte {
 	frames := s.start()
 	if s.msg != nil && s.msg.kind != kind {
-		frames = append(frames, s.closeItem(s.msg)...)
+		frames = append(frames, s.closeItem(s.msg, "completed")...)
 	}
 	if s.msg == nil {
 		it := s.newItem(kind, "msg")
@@ -251,7 +261,7 @@ func (s *chatToResponsesStream) textDelta(kind, delta string) [][]byte {
 			emptyPart = responsesRefusalPart("")
 		}
 		frames = append(frames,
-			s.event("response.output_item.added", map[string]any{"output_index": it.index, "item": it.item("in_progress")}),
+			s.event("response.output_item.added", map[string]any{"output_index": it.index, "item": it.item("in_progress", false)}),
 			s.event("response.content_part.added", map[string]any{"item_id": it.id, "output_index": it.index, "content_index": 0, "part": emptyPart}),
 		)
 	}
@@ -273,12 +283,12 @@ func (s *chatToResponsesStream) toolDelta(tc openAIToolCall) [][]byte {
 	if !ok {
 		// Tool calls follow the text they were announced with.
 		if s.msg != nil {
-			frames = append(frames, s.closeItem(s.msg)...)
+			frames = append(frames, s.closeItem(s.msg, "completed")...)
 		}
 		it = s.newItem("function_call", "fc")
 		s.tools[idx] = it
 	}
-	if it.closed {
+	if it.closed() {
 		return frames
 	}
 	if it.callID == "" {
@@ -333,12 +343,12 @@ func (s *chatToResponsesStream) toolIndex(tc openAIToolCall) int {
 	return 0
 }
 
-// closeItem emits the done events for an open item.
-func (s *chatToResponsesStream) closeItem(it *responsesStreamItem) [][]byte {
-	if it.closed {
+// closeItem emits the done events for an open item, which ends with the given status.
+func (s *chatToResponsesStream) closeItem(it *responsesStreamItem, status string) [][]byte {
+	if it.closed() {
 		return nil
 	}
-	it.closed = true
+	it.status = status
 	var frames [][]byte
 	switch it.kind {
 	case "function_call":
@@ -358,7 +368,7 @@ func (s *chatToResponsesStream) closeItem(it *responsesStreamItem) [][]byte {
 		}
 		frames = append(frames, s.event("response.content_part.done", map[string]any{"item_id": it.id, "output_index": it.index, "content_index": 0, "part": it.part()}))
 	}
-	return append(frames, s.event("response.output_item.done", map[string]any{"output_index": it.index, "item": it.item("completed")}))
+	return append(frames, s.event("response.output_item.done", map[string]any{"output_index": it.index, "item": it.item(status, true)}))
 }
 
 // fail ends the stream with a response.failed event carrying message.
@@ -368,6 +378,12 @@ func (s *chatToResponsesStream) fail(message string) [][]byte {
 	}
 	s.finished = true
 	frames := s.start()
+	// Whatever was still being generated never finished.
+	for _, it := range s.output {
+		if !it.closed() {
+			it.status = "incomplete"
+		}
+	}
 	resp := s.snapshot("failed", "", responsesUsage(s.usage))
 	resp["error"] = map[string]any{"code": "server_error", "message": message}
 	return append(frames, s.event("response.failed", map[string]any{"response": resp}))
@@ -397,10 +413,17 @@ func (s *chatToResponsesStream) Finish() ([][]byte, error) {
 	s.finished = true
 
 	frames := s.start()
-	for _, it := range s.output {
-		frames = append(frames, s.closeItem(it)...)
-	}
 	status, incompleteReason := responsesStatusForFinish(s.finishReason)
+	// Generation is sequential, so when the response was cut short it is the last item
+	// that is incomplete (a function call's arguments may stop mid-object); the items
+	// before it finished.
+	for i, it := range s.output {
+		itemStatus := "completed"
+		if i == len(s.output)-1 {
+			itemStatus = status
+		}
+		frames = append(frames, s.closeItem(it, itemStatus)...)
+	}
 	typ := "response.completed"
 	if status == "incomplete" {
 		typ = "response.incomplete"

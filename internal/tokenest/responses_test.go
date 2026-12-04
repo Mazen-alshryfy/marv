@@ -346,4 +346,24 @@ func TestInspectResponsesHostedTools(t *testing.T) {
 	if len(ins.Responses.HostedTools) != 0 {
 		t.Fatalf("function tools are not hosted tools: %v", ins.Responses.HostedTools)
 	}
+	// A custom tool is not a hosted tool, but it is flagged: only the Responses API has
+	// them. An explicit store: true is flagged too; leaving store out, or false, is not.
+	for body, want := range map[string][2]bool{
+		`{"model":"m","input":"x","tools":[{"type":"custom","name":"c"}]}`:                {true, false},
+		`{"model":"m","input":"x","tools":[{"type":"function","name":"f"}],"store":true}`: {false, true},
+		`{"model":"m","input":"x","store":false}`:                                         {false, false},
+		`{"model":"m","input":"x","store":"true"}`:                                        {false, false},
+		`{"model":"m","input":"x"}`:                                                       {false, false},
+	} {
+		ins, err := est.InspectBody([]byte(body))
+		if err != nil {
+			t.Fatalf("InspectBody: %v", err)
+		}
+		if got := [2]bool{ins.Responses.CustomTools, ins.Responses.StoreRequested}; got != want {
+			t.Errorf("%s: custom/store = %v, want %v", body, got, want)
+		}
+		if len(ins.Responses.HostedTools) != 0 {
+			t.Errorf("%s: custom and function tools are not hosted tools: %v", body, ins.Responses.HostedTools)
+		}
+	}
 }

@@ -63,6 +63,13 @@ type ResponsesFeatures struct {
 	// `type` other than "function" and "custom", which the client executes itself. The
 	// upstream model has to support each one.
 	HostedTools []string
+	// CustomTools is set when the request declares a `custom` tool. The client runs
+	// those itself, so they are not hosted tools, but only the Responses API has them.
+	CustomTools bool
+	// StoreRequested is set for an explicit `store: true`: the client asked for the
+	// response to be kept by the server, which only a Responses API server can do.
+	// Leaving `store` out (the API then defaults to storing) does not set it.
+	StoreRequested bool
 }
 
 // Estimator wraps infinigence/tokenestimate (zero-alloc linear regression over character classes,
@@ -133,6 +140,8 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	ins.Responses.Background = jsonTrue(top["background"])
 	ins.Responses.NetworkTools = networkHostedTools(tools)
 	ins.Responses.HostedTools = hostedToolTypes(tools)
+	ins.Responses.CustomTools = hasToolType(tools, "custom")
+	ins.Responses.StoreRequested = jsonTrue(top["store"])
 	ins.Responses.Stateful = nonEmptyJSONValue(top["previous_response_id"]) || nonEmptyJSONValue(top["conversation"])
 
 	imageCount := 0
@@ -607,6 +616,21 @@ func networkHostedTools(tools []json.RawMessage) []string {
 		}
 	}
 	return out
+}
+
+// hasToolType reports whether tools has an entry of the given type.
+func hasToolType(tools []json.RawMessage, want string) bool {
+	for _, t := range tools {
+		tool := jsonObject(t)
+		if tool == nil {
+			continue
+		}
+		var typ string
+		if json.Unmarshal(tool["type"], &typ) == nil && typ == want {
+			return true
+		}
+	}
+	return false
 }
 
 // hostedToolTypes returns the distinct built-in tool types in tools, in first-use order:

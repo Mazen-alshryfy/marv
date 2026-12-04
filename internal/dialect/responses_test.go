@@ -46,7 +46,7 @@ func TestResponsesRequestToChatCompletions(t *testing.T) {
 		"parallel_tool_calls": false,
 		"text": {"format": {"type": "json_schema", "name": "answer", "schema": {"type": "object"}, "strict": true}},
 		"reasoning": {"effort": "High", "summary": "auto"},
-		"store": true,
+		"store": false,
 		"include": ["reasoning.encrypted_content"],
 		"truncation": "auto",
 		"user": "u1",
@@ -253,6 +253,7 @@ func TestResponsesRequestUntranslatable(t *testing.T) {
 		`{"input":"hi","conversation":"conv_1"}`:                                                                              "conversation",
 		`{"input":"hi","prompt":{"id":"pmpt_1"}}`:                                                                             "prompt",
 		`{"input":"hi","background":true}`:                                                                                    "background",
+		`{"input":"hi","store":true}`:                                                                                         "store: true",
 		`{"input":[{"type":"item_reference","id":"msg_1"}]}`:                                                                  "item_reference",
 		`{"input":[{"type":"web_search_call","id":"ws_1"}]}`:                                                                  `"web_search_call"`,
 		`{"input":"hi","tools":[{"type":"web_search"}]}`:                                                                      `"web_search"`,
@@ -300,7 +301,7 @@ func decodeResponse(t *testing.T, b []byte) map[string]any {
 func TestChatCompletionToResponse(t *testing.T) {
 	tr, _ := translateResponses(t, OpenAI, "m", `{"instructions":"Be brief.","input":"hi","max_output_tokens":99,"temperature":0.3,
 		"tools":[{"type":"function","name":"get_weather"}],"tool_choice":"required","parallel_tool_calls":false,
-		"reasoning":{"effort":"low"},"metadata":{"k":"v"},"user":"u1","store":true,
+		"reasoning":{"effort":"low"},"metadata":{"k":"v"},"user":"u1",
 		"text":{"format":{"type":"json_object"}}}`, nil)
 	out, err := tr.Response([]byte(`{"id":"c1","model":"upstream-m","choices":[{"index":0,"message":{"role":"assistant","content":"Hello",
 		"tool_calls":[{"id":"call_9","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}}]},"finish_reason":"tool_calls"}],
@@ -720,5 +721,162 @@ func TestAnthropicStreamToResponsesEvents(t *testing.T) {
 	}
 	if evs := parseResponsesFrames(t, frames); len(evs) == 0 || evs[len(evs)-1].name != "response.failed" {
 		t.Fatalf("truncated stream frames: %v", eventNames(evs))
+	}
+}
+
+// tool_choice allowed_tools limits the turn to a subset of the declared tools. The
+// subset is what gets sent, so the model cannot call a tool the caller left out, and
+// the mode is carried as it is.
+func TestResponsesAllowedToolsLimitsTheToolsSent(t *testing.T) {
+	const tools = `"tools":[{"type":"function","name":"read"},{"type":"function","name":"write"},{"type":"function","name":"delete"}]`
+	sentTools := func(m map[string]any) []string {
+		var names []string
+		list, _ := m["tools"].([]any)
+		for _, raw := range list {
+			names = append(names, raw.(map[string]any)["function"].(map[string]any)["name"].(string))
+		}
+		return names
+	}
+	for _, upstream := range []string{OpenAI, Anthropic} {
+		for _, mode := range []string{"auto", "required", "none"} {
+			tr, out, err := TranslateResponsesRequest([]byte(`{"input":"hi",`+tools+`,"parallel_tool_calls":false,
+				"tool_choice":{"type":"allowed_tools","mode":"`+mode+`","tools":[{"type":"function","name":"read"},{"type":"function","name":"write"}]}}`), OpenAI, "m", nil)
+			if err != nil {
+				t.Fatalf("%s/%s: %v", upstream, mode, err)
+			}
+			m := decodeTranslatable(t, out)
+			if got := sentTools(m); strings.Join(got, ",") != "read,write" {
+				t.Fatalf("mode %s: tools sent = %v, want only the allowed ones", mode, got)
+			}
+			if m["tool_choice"] != mode {
+				t.Fatalf("mode %s: tool_choice = %v", mode, m["tool_choice"])
+			}
+			// The Response still echoes the tools and choice the client declared.
+			resp, err := tr.Response([]byte(`{"model":"m","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`), "")
+			if err != nil {
+				t.Fatalf("Response: %v", err)
+			}
+			echoed := decodeResponse(t, resp)
+			if len(echoed["tools"].([]any)) != 3 || echoed["tool_choice"].(map[string]any)["type"] != "allowed_tools" {
+				t.Fatalf("echo: %v / %v", echoed["tools"], echoed["tool_choice"])
+			}
+		}
+		// The same cut reaches an Anthropic upstream.
+		_, out, err := TranslateResponsesRequest([]byte(`{"input":"hi",`+tools+`,
+			"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"read"}]}}`), Anthropic, "claude-opus-5-5", nil)
+		if err != nil {
+			t.Fatalf("anthropic: %v", err)
+		}
+		if list := decodeTranslatable(t, out)["tools"].([]any); len(list) != 1 || list[0].(map[string]any)["name"] != "read" {
+			t.Fatalf("anthropic tools sent = %v", list)
+		}
+	}
+
+	// Nothing allowed: no tools go out at all.
+	_, m := translateResponses(t, OpenAI, "m", `{"input":"hi",`+tools+`,"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[]}}`, nil)
+	if m["tools"] != nil || m["tool_choice"] != nil || m["parallel_tool_calls"] != nil {
+		t.Fatalf("an empty allowlist must send no tools: %v", m)
+	}
+
+	for body, want := range map[string]string{
+		`{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"nope"}]}`: "not among the tools",
+		`{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search"}]}`:             `"web_search"`,
+		`{"type":"allowed_tools","mode":"sometimes","tools":[]}`:                             `"sometimes"`,
+		`{"type":"allowed_tools","tools":[{"type":"function","name":"read"}]}`:               "mode",
+		`{"type":"allowed_tools","mode":"required","tools":[]}`:                              "allows no tools",
+	} {
+		_, _, err := TranslateResponsesRequest([]byte(`{"input":"hi",`+tools+`,"tool_choice":`+body+`}`), OpenAI, "m", nil)
+		if !errors.Is(err, ErrUntranslatable) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want ErrUntranslatable containing %q, got %v", body, want, err)
+		}
+	}
+}
+
+// When a response is cut short it is the last output item that is incomplete; a
+// truncated function call must not be reported as completed.
+func TestResponsesItemStatusWhenCutShort(t *testing.T) {
+	tr, _ := translateResponses(t, OpenAI, "m", `{"input":"hi"}`, nil)
+	statuses := func(resp map[string]any) string {
+		var out []string
+		for _, raw := range resp["output"].([]any) {
+			out = append(out, raw.(map[string]any)["status"].(string))
+		}
+		return strings.Join(out, ",")
+	}
+
+	out, err := tr.Response([]byte(`{"model":"m","choices":[{"message":{"role":"assistant","content":"Calling.",
+		"tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"g","arguments":"{\"city\":\"Os"}}]},
+		"finish_reason":"length"}]}`), "")
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	if m := decodeResponse(t, out); m["status"] != "incomplete" || statuses(m) != "completed,completed,incomplete" {
+		t.Fatalf("non-streaming: status=%v items=%s", m["status"], statuses(m))
+	}
+	out, _ = tr.Response([]byte(`{"model":"m","choices":[{"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}]}`), "")
+	if m := decodeResponse(t, out); statuses(m) != "incomplete" {
+		t.Fatalf("non-streaming text only: items=%s", statuses(m))
+	}
+	out, _ = tr.Response([]byte(`{"model":"m","choices":[{"message":{"role":"assistant","content":"done","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`), "")
+	if m := decodeResponse(t, out); statuses(m) != "completed,completed" {
+		t.Fatalf("non-streaming complete: items=%s", statuses(m))
+	}
+
+	// Streaming, truncated in the second function call's arguments.
+	evs, _ := feedAll(t, tr.Stream(""),
+		`{"model":"m","choices":[{"delta":{"content":"Calling."}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"g","arguments":"{\"city\":\"Os"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"length"}]}`, `[DONE]`)
+	last := evs[len(evs)-1]
+	if last.name != "response.incomplete" || statuses(last.data["response"].(map[string]any)) != "completed,completed,incomplete" {
+		t.Fatalf("streaming: %s items=%s", last.name, statuses(last.data["response"].(map[string]any)))
+	}
+	var doneStatuses []string
+	for _, e := range evs {
+		if e.name == "response.output_item.done" {
+			doneStatuses = append(doneStatuses, e.data["item"].(map[string]any)["status"].(string))
+		}
+	}
+	if strings.Join(doneStatuses, ",") != "completed,completed,incomplete" {
+		t.Fatalf("output_item.done statuses = %v", doneStatuses)
+	}
+
+	// A stream that fails mid-item: what was closed stays completed, what was open is
+	// incomplete, and neither is reported as completed after the fact.
+	st := tr.Stream("")
+	for _, c := range []string{
+		`{"model":"m","choices":[{"delta":{"content":"Calling."}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{\"x"}}]}}]}`,
+	} {
+		if _, _, err := st.Feed("", []byte(c)); err != nil {
+			t.Fatalf("Feed: %v", err)
+		}
+	}
+	frames, _, err := st.Feed("", []byte(`{"error":{"message":"boom"}}`))
+	if err == nil {
+		t.Fatalf("expected an upstream error")
+	}
+	failed := parseResponsesFrames(t, frames)
+	resp := failed[len(failed)-1].data["response"].(map[string]any)
+	if resp["status"] != "failed" || statuses(resp) != "completed,incomplete" {
+		t.Fatalf("failed stream: status=%v items=%s", resp["status"], statuses(resp))
+	}
+	if args := resp["output"].([]any)[1].(map[string]any)["arguments"]; args != `{"x` {
+		t.Fatalf("the partial arguments received so far must be reported: %v", args)
+	}
+}
+
+// A blank string is not a value, here as in request inspection, and when several
+// untranslatable fields are set the error names the same one every time.
+func TestResponsesBlankAndRepeatedFields(t *testing.T) {
+	if _, _, err := TranslateResponsesRequest([]byte(`{"input":"hi","previous_response_id":"","conversation":"  ","prompt":null,"instructions":""}`), OpenAI, "m", nil); err != nil {
+		t.Fatalf("blank fields must not make a request untranslatable: %v", err)
+	}
+	for i := 0; i < 50; i++ {
+		_, _, err := TranslateResponsesRequest([]byte(`{"input":"hi","prompt":{"id":"p"},"conversation":"c","previous_response_id":"r"}`), OpenAI, "m", nil)
+		if err == nil || !strings.Contains(err.Error(), "previous_response_id") {
+			t.Fatalf("the error must name previous_response_id every time, got %v", err)
+		}
 	}
 }

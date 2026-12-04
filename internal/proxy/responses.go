@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/router"
@@ -54,20 +55,51 @@ func checkResponsesEgress(endpointPath string, translated bool, p *config.Provid
 }
 
 // responsesTranslatable reports whether a /v1/responses request can be served by an
-// upstream without the Responses API. State held by the server that created it and
-// built-in tools (every tool type but "function") cannot be translated.
+// upstream without the Responses API. State held by the server that created it, an
+// explicit request to store the response, and every tool type but "function" (built-in
+// tools and custom tools alike) cannot be translated.
 func responsesTranslatable(ins tokenest.Inspection) bool {
-	return !ins.Responses.Stateful && !ins.Responses.Background && len(ins.Responses.HostedTools) == 0
+	r := ins.Responses
+	return !r.Stateful && !r.Background && !r.StoreRequested && !r.CustomTools && len(r.HostedTools) == 0
 }
 
-// responsesAPIDeclaredOff reports whether the model is known not to be served through
-// the Responses API (capabilities.responses_api: false).
-func (s *Server) responsesAPIDeclaredOff(canonicalID string) bool {
+// responsesAPIDeclared returns the model's declared capabilities.responses_api, or nil
+// when nothing is declared.
+func (s *Server) responsesAPIDeclared(canonicalID string) *bool {
 	if s.catalog == nil {
+		return nil
+	}
+	if e, ok := s.catalog.Get(canonicalID); ok && e != nil && e.Capabilities != nil {
+		return e.Capabilities.ResponsesAPI
+	}
+	return nil
+}
+
+// responsesMissingTTL is how long marv remembers that a model's server answered 404/405
+// for /v1/responses and then served the same request as Chat Completions. Until it
+// lapses, translatable requests skip the failed attempt; after it, the route is asked
+// for again, so a server upgraded to serve it is noticed without a restart.
+const responsesMissingTTL = 10 * time.Minute
+
+// responsesKnownMissing reports whether canonicalID's server is remembered not to serve
+// /v1/responses (see responsesMissingTTL).
+func (s *Server) responsesKnownMissing(canonicalID string) bool {
+	v, ok := s.responsesMissing.Load(canonicalID)
+	if !ok {
 		return false
 	}
-	e, ok := s.catalog.Get(canonicalID)
-	return ok && e != nil && e.Capabilities != nil && e.Capabilities.ResponsesAPI != nil && !*e.Capabilities.ResponsesAPI
+	if time.Now().After(v.(time.Time)) {
+		s.responsesMissing.Delete(canonicalID)
+		return false
+	}
+	return true
+}
+
+// noteResponsesMissing remembers that canonicalID's server does not serve /v1/responses.
+// It is called only on proof: a 404/405 from that route followed by a successful answer
+// to the same request as Chat Completions, which rules out an unknown model.
+func (s *Server) noteResponsesMissing(canonicalID string) {
+	s.responsesMissing.Store(canonicalID, time.Now().Add(responsesMissingTTL))
 }
 
 // responsesRequestError returns a client-facing reason to reject a /v1/responses request
@@ -109,7 +141,7 @@ func (s *Server) noteResponsesUnsupported(providerID, upstreamURL string, status
 		"provider", providerID,
 		"url", upstreamURL,
 		"status", status,
-		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv retries a request that needs no server-held state or built-in tools as Chat Completions, and otherwise tries the next candidate; declare responses_api: false in the provider's default_capabilities to skip the failed attempt (an unknown model can also cause this)",
+		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv retries a request that needs nothing only the Responses API has as Chat Completions and, when that works, skips the route for that model for 10 minutes; otherwise it tries the next candidate. Declare responses_api: false in the provider's default_capabilities to settle it (an unknown model can also cause this)",
 	)
 }
 

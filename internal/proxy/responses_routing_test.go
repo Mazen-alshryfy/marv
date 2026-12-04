@@ -166,6 +166,13 @@ func (m *responsesMock) pathsSeen() []string {
 	return out
 }
 
+// resetPaths forgets the paths seen so far.
+func (m *responsesMock) resetPaths() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.paths = nil
+}
+
 func (m *responsesMock) lastBody() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -177,6 +184,7 @@ func (m *responsesMock) lastBody() string {
 
 type responsesHarness struct {
 	t                        *testing.T
+	server                   *Server
 	url                      string
 	tel                      *telemetry.Collector
 	good, flaky, nores, anth *responsesMock
@@ -261,7 +269,8 @@ virtual_providers:
 		t.Fatalf("router: %v", err)
 	}
 	h.tel = telemetry.New(cfg.Telemetry, nil)
-	srv := httptest.NewServer(New(rt, cat, h.tel).DataHandler())
+	h.server = New(rt, cat, h.tel)
+	srv := httptest.NewServer(h.server.DataHandler())
 	t.Cleanup(srv.Close)
 	h.url = srv.URL
 	return h
@@ -287,12 +296,13 @@ func (h *responsesHarness) lastRecord() telemetry.DecisionRecord {
 	return recent[0]
 }
 
-// A server that speaks OpenAI but not /v1/responses answers 404; that must not stop a
-// configured fallback from serving the request.
+// A server that speaks OpenAI but not /v1/responses answers 404. For a request that needs
+// the Responses API itself (here a built-in tool) that must not stop a configured
+// fallback from serving it.
 func TestResponsesEndpointMissingFallsBack(t *testing.T) {
 	h := newResponsesHarness(t)
 	for _, stream := range []bool{false, true} {
-		body := fmt.Sprintf(`{"model":"virtual/nores-first","input":"hi","stream":%v}`, stream)
+		body := fmt.Sprintf(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}],"stream":%v}`, stream)
 		status, hdr, resp := h.post(body)
 		if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" || !strings.Contains(resp, "from-good") {
 			t.Fatalf("stream=%v: expected fallback to good/m, got status=%d model=%q body=%s", stream, status, hdr.Get("X-Marv-Model"), resp)
@@ -302,7 +312,7 @@ func TestResponsesEndpointMissingFallsBack(t *testing.T) {
 		t.Fatalf("primary was never tried")
 	}
 	// With no other candidate the upstream 404 is still relayed as-is.
-	if status, _, _ := h.post(`{"model":"nores/m","input":"hi"}`); status != http.StatusNotFound {
+	if status, _, _ := h.post(`{"model":"nores/m","input":"hi","tools":[{"type":"web_search"}]}`); status != http.StatusNotFound {
 		t.Fatalf("expected the upstream 404 to be relayed for a lone candidate, got %d", status)
 	}
 	if got := h.lastRecord().Endpoint; got != responsesPath {

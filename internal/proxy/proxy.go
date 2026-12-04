@@ -46,13 +46,16 @@ var (
 
 // Server wires the inference data plane and isolated admin control plane.
 type Server struct {
-	router          *router.Router
-	catalog         *catalog.Catalog
-	estimator       *tokenest.Estimator
-	telemetry       *telemetry.Collector
-	control         *control.Manager
-	dialectWarned   sync.Map // provider+dialect pairs already warned about
-	countAuthWarned sync.Map // providers already warned about for a count_tokens 401/402/403
+	router        *router.Router
+	catalog       *catalog.Catalog
+	estimator     *tokenest.Estimator
+	telemetry     *telemetry.Collector
+	control       *control.Manager
+	dialectWarned sync.Map // provider+dialect pairs already warned about
+	// responsesMissing remembers, per canonical model ID and until the stored time,
+	// that the model's server does not serve /v1/responses (see responsesMissingTTL).
+	responsesMissing sync.Map
+	countAuthWarned  sync.Map // providers already warned about for a count_tokens 401/402/403
 	// logger carries count_tokens logs; New sets slog.Default() and tests may replace it.
 	logger          *slog.Logger
 	dashboard       *dashboard.Dashboard
@@ -404,6 +407,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	attempts := 0
 	// responsesViaChat marks candidates whose server answered 404/405 for /v1/responses
 	// during this request: they are tried once more, translated to Chat Completions.
+	// From then on such a candidate is an ordinary translated one, so whatever it answers
+	// (a second 404 included) is handled as for any Chat Completions request.
 	responsesViaChat := map[string]bool{}
 
 	for len(queue) > 0 {
@@ -462,7 +467,17 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		translateResponses := false
 		if endpointPath == responsesPath {
 			clientWire = dialect.Responses
-			native := cand.ProviderCfg.Speaks(dialect.OpenAI) && !responsesViaChat[cand.CanonicalID] && !s.responsesAPIDeclaredOff(cand.CanonicalID)
+			// An explicit responses_api decides; undeclared, the route is asked for unless
+			// it was missing a moment ago.
+			declared := s.responsesAPIDeclared(cand.CanonicalID)
+			native := cand.ProviderCfg.Speaks(dialect.OpenAI)
+			switch {
+			case !native:
+			case declared != nil:
+				native = *declared
+			default:
+				native = !responsesViaChat[cand.CanonicalID] && (responsesNativeOnly || !s.responsesKnownMissing(cand.CanonicalID))
+			}
 			if !native {
 				if responsesNativeOnly {
 					// Routing prunes these; a catch-all target, which is never
@@ -679,14 +694,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 			// A server without /v1/responses says nothing about the model or the provider's
 			// health: try the next candidate, and relay this answer only if none serves it.
-			// The same goes for the Chat Completions retry of such a server: a second
-			// 404/405 more likely means an unknown model, and still says nothing about health.
-			retriedViaChat := responsesViaChat[cand.CanonicalID] && responsesEndpointMissing(responsesPath, upResp.StatusCode)
-			if responsesEndpointMissing(upstreamPath, upResp.StatusCode) || retriedViaChat {
+			if responsesEndpointMissing(upstreamPath, upResp.StatusCode) {
 				stopTTFTTimer()
-				if !retriedViaChat && !responsesNativeOnly {
-					// The request does not need the Responses API: try this same candidate
-					// again as Chat Completions before moving on to another.
+				if !responsesNativeOnly && s.responsesAPIDeclared(cand.CanonicalID) == nil {
+					// The request does not need the Responses API and nothing says this
+					// model has it: try this same candidate again as Chat Completions
+					// before moving on to another. A model declared responses_api: true
+					// is taken at its word, so its 404 is about the model, not the route.
 					responsesViaChat[cand.CanonicalID] = true
 					queue = append([]router.PlanStep{step}, queue...)
 				}
@@ -806,6 +820,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					// First translated SSE frame arrived — commit boundary reached!
 					if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 						s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
+						if responsesViaChat[cand.CanonicalID] {
+							s.noteResponsesMissing(cand.CanonicalID)
+						}
 						s.router.CommitSessionPin(dec, cand.CanonicalID)
 					}
 					rec.UpstreamProvider = cand.ProviderID
@@ -1066,6 +1083,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 				s.router.CommitSessionPin(dec, cand.CanonicalID)
+				if responsesViaChat[cand.CanonicalID] {
+					s.noteResponsesMissing(cand.CanonicalID)
+				}
 			}
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel

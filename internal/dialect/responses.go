@@ -25,10 +25,11 @@ import (
 //
 // What cannot be translated is refused as ErrUntranslatable rather than dropped: state
 // held by the upstream that created it (previous_response_id, conversation,
-// item_reference), background mode, stored prompt templates, built-in tools (every
-// tool type but "function"), and files and images passed by ID. A translated response
-// is never stored: it reports store: false and its ID cannot be used as a later
-// previous_response_id.
+// item_reference), background mode, stored prompt templates, an explicit store: true,
+// built-in tools (every tool type but "function"), and files and images passed by ID.
+// A translated response is never stored: it reports store: false and its ID cannot be
+// used as a later previous_response_id. A request that leaves `store` out is still
+// translated, since clients that never use stored state leave it out too.
 
 // CanTranslateResponses reports whether a Responses API request can be translated
 // for an upstream speaking upstreamDialect (as Chat Completions for OpenAI).
@@ -78,6 +79,7 @@ type responsesRequest struct {
 	Conversation       json.RawMessage   `json:"conversation"`
 	Prompt             json.RawMessage   `json:"prompt"`
 	Background         json.RawMessage   `json:"background"`
+	Store              json.RawMessage   `json:"store"`
 }
 
 type responsesInputItem struct {
@@ -130,17 +132,23 @@ func TranslateResponsesRequest(body []byte, upstreamDialect, upstreamModel strin
 		return nil, nil, fmt.Errorf("decode responses request: %w", err)
 	}
 
-	for field, raw := range map[string]json.RawMessage{
-		"previous_response_id": in.PreviousResponseID,
-		"conversation":         in.Conversation,
-		"prompt":               in.Prompt,
+	for _, f := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"previous_response_id", in.PreviousResponseID},
+		{"conversation", in.Conversation},
+		{"prompt", in.Prompt},
 	} {
-		if isSetJSON(raw) {
-			return nil, nil, untranslatable("%s refers to state or a template held by an OpenAI Responses API server", field)
+		if isSetJSON(f.raw) {
+			return nil, nil, untranslatable("%s refers to state or a template held by an OpenAI Responses API server", f.name)
 		}
 	}
 	if jsonIsTrue(in.Background) {
 		return nil, nil, untranslatable("background mode needs an OpenAI Responses API server")
+	}
+	if jsonIsTrue(in.Store) {
+		return nil, nil, untranslatable("store: true needs an OpenAI Responses API server to keep the response")
 	}
 
 	var msgs []chatMessage
@@ -214,18 +222,29 @@ func TranslateResponsesRequest(body []byte, upstreamDialect, upstreamModel strin
 		}})
 		toolNames[t.Name] = true
 	}
+	choice, allowed, err := responsesToolChoiceToChat(in.ToolChoice, toolNames)
+	if err != nil {
+		return nil, nil, err
+	}
+	if allowed != nil {
+		// tool_choice allowed_tools limits this turn to a subset of the declared tools.
+		// Chat Completions has no such choice, so only the allowed tools are sent.
+		kept := tools[:0:0]
+		for _, t := range tools {
+			if allowed[t.Function.Name] {
+				kept = append(kept, t)
+			}
+		}
+		tools = kept
+	}
 	if len(tools) > 0 {
 		out["tools"] = tools
 		if in.ParallelToolCalls != nil {
 			out["parallel_tool_calls"] = *in.ParallelToolCalls
 		}
-	}
-	choice, err := responsesToolChoiceToChat(in.ToolChoice, toolNames)
-	if err != nil {
-		return nil, nil, err
-	}
-	if choice != nil && len(tools) > 0 {
-		out["tool_choice"] = choice
+		if choice != nil {
+			out["tool_choice"] = choice
+		}
 	}
 
 	format, err := responsesTextFormatToChat(in.Text)
@@ -451,45 +470,65 @@ func responsesToolOutputText(raw json.RawMessage) (string, error) {
 	return strings.Join(texts, "\n"), nil
 }
 
-// responsesToolChoiceToChat translates tool_choice; nil means "leave it out".
-func responsesToolChoiceToChat(raw json.RawMessage, toolNames map[string]bool) (any, error) {
+// responsesToolChoiceToChat translates tool_choice. A nil choice means "leave it out".
+// allowed is non-nil only for an allowed_tools choice: the names of the tools the model
+// may use this turn, to which the caller must cut the tools it sends.
+func responsesToolChoiceToChat(raw json.RawMessage, toolNames map[string]bool) (choice any, allowed map[string]bool, err error) {
 	if !isSetJSON(raw) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if trimmed[0] == '"' {
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return nil, fmt.Errorf("decode tool_choice: %w", err)
+			return nil, nil, fmt.Errorf("decode tool_choice: %w", err)
 		}
 		switch s {
 		case "auto", "none", "required":
-			return s, nil
+			return s, nil, nil
 		}
-		return nil, untranslatable("tool_choice %s is not supported", featureName(s))
+		return nil, nil, untranslatable("tool_choice %s is not supported", featureName(s))
 	}
-	var choice struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
-		Mode string `json:"mode"`
+	var tc struct {
+		Type  string `json:"type"`
+		Name  string `json:"name"`
+		Mode  string `json:"mode"`
+		Tools []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"tools"`
 	}
-	if err := json.Unmarshal(trimmed, &choice); err != nil {
-		return nil, fmt.Errorf("decode tool_choice: %w", err)
+	if err := json.Unmarshal(trimmed, &tc); err != nil {
+		return nil, nil, fmt.Errorf("decode tool_choice: %w", err)
 	}
-	switch choice.Type {
+	switch tc.Type {
 	case "function":
-		if !toolNames[choice.Name] {
-			return nil, untranslatable("tool_choice names a function that is not among the tools")
+		if !toolNames[tc.Name] {
+			return nil, nil, untranslatable("tool_choice names a function that is not among the tools")
 		}
-		return map[string]any{"type": "function", "function": map[string]any{"name": choice.Name}}, nil
+		return map[string]any{"type": "function", "function": map[string]any{"name": tc.Name}}, nil, nil
 	case "allowed_tools":
-		// The allowed subset cannot be expressed everywhere; its mode can.
-		if choice.Mode == "required" {
-			return "required", nil
+		switch tc.Mode {
+		case "auto", "required", "none":
+		default:
+			return nil, nil, untranslatable("tool_choice allowed_tools mode %s is not supported", featureName(tc.Mode))
 		}
-		return "auto", nil
+		allowed = map[string]bool{}
+		for _, t := range tc.Tools {
+			if t.Type != "function" {
+				return nil, nil, untranslatable("tool_choice allows tool type %s, which needs an OpenAI Responses API server", featureName(t.Type))
+			}
+			if !toolNames[t.Name] {
+				return nil, nil, untranslatable("tool_choice allows a function that is not among the tools")
+			}
+			allowed[t.Name] = true
+		}
+		if tc.Mode == "required" && len(allowed) == 0 {
+			return nil, nil, untranslatable("tool_choice requires a tool call but allows no tools")
+		}
+		return tc.Mode, allowed, nil
 	}
-	return nil, untranslatable("tool_choice type %s needs an OpenAI Responses API server", featureName(choice.Type))
+	return nil, nil, untranslatable("tool_choice type %s needs an OpenAI Responses API server", featureName(tc.Type))
 }
 
 // responsesTextFormatToChat translates text.format into a Chat Completions
@@ -733,15 +772,24 @@ func (t *ResponsesTranslation) Response(body []byte, responseModel string) ([]by
 		calls = []openAIToolCall{{Function: *msg.FunctionCall}}
 	}
 	status, incompleteReason := responsesStatusForFinish(choice.FinishReason)
+	// Generation is sequential, so when the response was cut short it is the last item
+	// that is incomplete (a function call's arguments may stop mid-object); the items
+	// before it finished.
+	itemStatus := func(last bool) string {
+		if last {
+			return status
+		}
+		return "completed"
+	}
 	if len(parts) > 0 {
-		output = append(output, responsesMessageItem(newResponsesID("msg"), status, parts))
+		output = append(output, responsesMessageItem(newResponsesID("msg"), itemStatus(len(calls) == 0), parts))
 	}
 	for i, tc := range calls {
 		callID := tc.ID
 		if callID == "" {
 			callID = fmt.Sprintf("call_marv_%d", i+1)
 		}
-		output = append(output, responsesFunctionCallItem(newResponsesID("fc"), "completed", callID, tc.Function.Name, tc.Function.Arguments))
+		output = append(output, responsesFunctionCallItem(newResponsesID("fc"), itemStatus(i == len(calls)-1), callID, tc.Function.Name, tc.Function.Arguments))
 	}
 
 	model := responseModel
@@ -768,9 +816,21 @@ func newResponsesID(prefix string) string {
 	return prefix + "_marv" + hex.EncodeToString(b[:])
 }
 
+// isSetJSON reports whether raw carries a value: present, not null and not a blank
+// string. Request inspection (tokenest) reads the same fields the same way, so routing
+// and translation agree on whether, say, `"previous_response_id": ""` is set.
 func isSetJSON(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return strings.TrimSpace(s) != ""
+		}
+	}
+	return true
 }
 
 func jsonIsTrue(raw json.RawMessage) bool {

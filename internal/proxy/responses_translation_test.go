@@ -2,11 +2,11 @@ package proxy
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // responseOutput decodes a Response object and returns its text and function calls.
@@ -99,42 +99,89 @@ func TestResponsesTranslatedStream(t *testing.T) {
 }
 
 // A server that does not say whether it serves /v1/responses is asked; when it answers
-// 404 the same candidate is retried as Chat Completions before any fallback.
+// 404 the same candidate is retried as Chat Completions before any fallback. Once that
+// has worked, the route is not asked for again until the memory of it lapses.
 func TestResponsesMissingEndpointRetriedAsChatCompletions(t *testing.T) {
 	h := newResponsesHarness(t)
 	h.nores.serveChat.Store(true)
+	post := func(body string, wantModel string, wantPaths ...string) {
+		t.Helper()
+		h.nores.resetPaths()
+		status, hdr, resp := h.post(body)
+		if status != http.StatusOK || hdr.Get("X-Marv-Model") != wantModel {
+			t.Fatalf("%s: status=%d model=%q body=%s", body, status, hdr.Get("X-Marv-Model"), resp)
+		}
+		if wantModel == "nores/m" && !strings.Contains(resp, "chat-nores") {
+			t.Fatalf("%s: expected the Chat Completions answer, got %s", body, resp)
+		}
+		if got := h.nores.pathsSeen(); !slices.Equal(got, wantPaths) {
+			t.Fatalf("%s: upstream paths = %v, want %v", body, got, wantPaths)
+		}
+	}
 
-	for _, stream := range []bool{false, true} {
-		h.nores.mu.Lock()
-		h.nores.paths = nil
-		h.nores.mu.Unlock()
-		status, hdr, body := h.post(fmt.Sprintf(`{"model":"virtual/nores-first","input":"hi","stream":%v}`, stream))
-		if status != http.StatusOK || hdr.Get("X-Marv-Model") != "nores/m" || !strings.Contains(body, "chat-nores") {
-			t.Fatalf("stream=%v: expected nores/m to serve through Chat Completions, got status=%d model=%q body=%s", stream, status, hdr.Get("X-Marv-Model"), body)
-		}
-		if got := h.nores.pathsSeen(); !slices.Equal(got, []string{responsesPath, "/v1/chat/completions"}) {
-			t.Fatalf("stream=%v: upstream paths = %v", stream, got)
-		}
-	}
-	if n := h.good.hits.Load(); n != 0 {
-		t.Fatalf("the fallback was used although the primary can serve the request (%d hits)", n)
-	}
+	post(`{"model":"virtual/nores-first","input":"hi"}`, "nores/m", responsesPath, "/v1/chat/completions")
 	rec := h.lastRecord()
 	if !rec.Translated || rec.UpstreamDialect != "openai" || rec.UpstreamModel != "m" || rec.Attempts != 2 {
 		t.Fatalf("decision record: translated=%v dialect=%q model=%q attempts=%d", rec.Translated, rec.UpstreamDialect, rec.UpstreamModel, rec.Attempts)
 	}
-
-	// A request that needs the Responses API itself is not retried in another form: it
-	// moves on to a candidate that serves the endpoint.
-	h.nores.mu.Lock()
-	h.nores.paths = nil
-	h.nores.mu.Unlock()
-	status, hdr, _ := h.post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}]}`)
-	if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" {
-		t.Fatalf("native-only request: status=%d model=%q", status, hdr.Get("X-Marv-Model"))
+	// The 404 followed by a served Chat Completions request is proof: the next requests
+	// skip the route, streaming or not.
+	post(`{"model":"virtual/nores-first","input":"hi","stream":true}`, "nores/m", "/v1/chat/completions")
+	post(`{"model":"nores/m","input":"hi"}`, "nores/m", "/v1/chat/completions")
+	if n := h.good.hits.Load(); n != 0 {
+		t.Fatalf("the fallback was used although the primary can serve the request (%d hits)", n)
 	}
-	if got := h.nores.pathsSeen(); !slices.Equal(got, []string{responsesPath}) {
-		t.Fatalf("native-only request must not be retried as Chat Completions: %v", got)
+
+	// A request that needs the Responses API itself is never sent in another form, and
+	// still asks for the route whatever is remembered: it moves on to a candidate that
+	// serves it.
+	post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}]}`, "good/m", responsesPath)
+	post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"custom","name":"c"}]}`, "good/m", responsesPath)
+	post(`{"model":"virtual/nores-first","input":"hi","store":true}`, "good/m", responsesPath)
+
+	// Once the memory lapses the route is asked for again, so an upgraded server is noticed.
+	h.server.responsesMissing.Store("nores/m", time.Now().Add(-time.Second))
+	post(`{"model":"nores/m","input":"hi"}`, "nores/m", responsesPath, "/v1/chat/completions")
+}
+
+// When the Chat Completions retry fails too, nothing is learned and its answer is
+// handled like any Chat Completions answer: a 404 is the upstream's word on the model
+// and is relayed, exactly as for a model declared responses_api: false.
+func TestResponsesRetryThatFailsIsNotRemembered(t *testing.T) {
+	h := newResponsesHarness(t) // nores answers 404 on every route
+	for i := 0; i < 2; i++ {
+		h.nores.resetPaths()
+		if status, hdr, body := h.post(`{"model":"virtual/nores-first","input":"hi"}`); status != http.StatusNotFound || hdr.Get("X-Marv-Model") == "good/m" {
+			t.Fatalf("expected the upstream 404 to be relayed, got status=%d model=%q body=%s", status, hdr.Get("X-Marv-Model"), body)
+		}
+		if got := h.nores.pathsSeen(); !slices.Equal(got, []string{responsesPath, "/v1/chat/completions"}) {
+			t.Fatalf("try %d: upstream paths = %v (a failed retry must not be remembered)", i, got)
+		}
+	}
+
+	caps := newResponsesCapsHarness(t) // declared answers 404 on every route too
+	if status, _, _ := caps.post(t, responsesPath, `{"model":"virtual/declared-first","input":"hi"}`); status != http.StatusNotFound {
+		t.Fatalf("declared responses_api: false: expected the same relayed 404, got %d", status)
+	}
+	if got := caps.declared.pathsSeen(); !slices.Equal(got, []string{"/v1/chat/completions"}) {
+		t.Fatalf("declared responses_api: false: upstream paths = %v", got)
+	}
+}
+
+// A model declared responses_api: true is taken at its word: a 404 from the route is
+// about the model, so the request is not retried in another form even though the
+// server would answer it as Chat Completions.
+func TestResponsesDeclaredOnIsNotRetriedAsChatCompletions(t *testing.T) {
+	h := newResponsesCapsHarness(t)
+	h.claims.serveChat.Store(true)
+	for i := 0; i < 2; i++ {
+		h.claims.resetPaths()
+		if status, _, body := h.post(t, responsesPath, `{"model":"claims/m","input":"hi"}`); status != http.StatusNotFound {
+			t.Fatalf("expected the route's 404 to be relayed, got %d: %s", status, body)
+		}
+		if got := h.claims.pathsSeen(); !slices.Equal(got, []string{responsesPath}) {
+			t.Fatalf("declared responses_api: true: upstream paths = %v, want only %s", got, responsesPath)
+		}
 	}
 }
 

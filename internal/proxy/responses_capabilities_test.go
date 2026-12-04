@@ -19,6 +19,8 @@ import (
 type responsesCapsHarness struct {
 	url                         string
 	declared, good, tools, bare *responsesMock
+	// claims is declared responses_api: true but does not serve the route.
+	claims *responsesMock
 }
 
 func newResponsesCapsHarness(t *testing.T) *responsesCapsHarness {
@@ -28,6 +30,7 @@ func newResponsesCapsHarness(t *testing.T) *responsesCapsHarness {
 		good:     newResponsesMock(t, "good", true),
 		tools:    newResponsesMock(t, "tools", true),
 		bare:     newResponsesMock(t, "bare", true),
+		claims:   newResponsesMock(t, "claims", false),
 	}
 	rawYAML := `
 version: 2
@@ -63,6 +66,13 @@ providers:
     passthrough: ["m"]
     default_capabilities:
       hosted_tools: []
+  claims:
+    endpoint:
+      base_url: ` + h.claims.srv.URL + `
+    keys: ["k"]
+    passthrough: ["m"]
+    default_capabilities:
+      responses_api: true
 virtual_providers:
   virtual:
     models:
