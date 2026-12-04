@@ -50,15 +50,21 @@ providers:
     passthrough:
       - claude-*-5-5
 
-  # TypeSafe is not a chat API: `type: typesafe-compatible` selects its own dialect (GET /v1/models
-  # listing `models[].name`, and POST /v1/systemone answering choice questions). marv uses
-  # it only as a classifier; an OpenAI or Anthropic request is never routed to it, so it
-  # needs no `passthrough`. base_url defaults to https://api.typesafe.ai.
+  # TypeSafe is not a chat API: `type: typesafe-compatible` selects its own dialect (GET
+  # /v1/models listing `models[].name`, and POST /v1/systemone answering questions about a
+  # piece of content). base_url defaults to https://api.typesafe.ai. marv uses it two ways:
+  #   - as a classifier (see virtual/coder), called in this dialect whatever the client speaks;
+  #   - as passthrough: clients may POST /v1/systemone to marv with a passed-through model
+  #     (`typesafe/jev-latest`) and get virtual keys, key rotation, metrics and logs.
+  # An OpenAI or Anthropic request is never routed to it, and a /v1/systemone request is
+  # never routed anywhere else.
   typesafe:
     type: typesafe-compatible
     local: false
     keys:
       - ${env.TYPESAFE_API_KEY}
+    passthrough:
+      - jev-latest
 
   "strata[yoshi]":
     type: strata
@@ -127,11 +133,6 @@ virtual_keys:
 #   an explicitly known model (discovered, passed-through, aliased, or virtual).
 routing:
   rules:
-    - name: route-system-1
-      scope: all
-      when: 'model.matches("\\bs(?:ystem)?-?(?:1|one)$")'
-      target: virtual/system-1
-
     - name: route-reviewer
       scope: all
       when: 'model.matches("\\breview$")'
@@ -147,13 +148,6 @@ routing:
 virtual_providers:
   virtual:
     models:
-      system-1:
-        type: simple
-        # A fast local chat model. (TypeSafe's "system one" model cannot serve this route:
-        # it is not a chat API, see the provider above.)
-        route:
-          target: llamacpp[iapetus]/ternary-bonsai-2.5-27b
-
       reviewer:
         type: simple
         route: &route_reviewer

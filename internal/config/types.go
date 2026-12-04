@@ -556,7 +556,8 @@ func (p *ProviderConfig) Speaks(dialect string) bool {
 // DialectTypeSafe is TypeSafe's wire format: GET /v1/models listing {models:[{name}]} and
 // POST /v1/systemone, which answers named questions about a piece of content. It is not a
 // chat API and marv has no translation to or from it, so the router never sends an OpenAI
-// or Anthropic request to a provider of this dialect; marv uses it for classification.
+// or Anthropic request to a provider of this dialect. marv uses it for classification and
+// serves POST /v1/systemone as passthrough to providers of this dialect only.
 const DialectTypeSafe = "typesafe"
 
 // Provider types that select a dialect and a default base_url. They are named
