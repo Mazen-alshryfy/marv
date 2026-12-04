@@ -8,4 +8,4 @@
 # job, inside that image) fails unless this, go.mod and `go env GOVERSION`
 # agree.
 go = "1.27.4"
-shellcheck = "0.11.0"  # CI installs the same pin (ci.yaml lint job); `scripts/lint.sh` requires it and checks the two match
+shellcheck = "0.12.0"  # CI installs the same pin (ci.yaml lint job); `scripts/lint.sh` requires it and checks the two match
