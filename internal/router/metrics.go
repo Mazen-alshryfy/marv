@@ -60,7 +60,7 @@ var (
 	)
 	providerQueueDesc = prometheus.NewDesc(
 		"marv_provider_queue_requests",
-		"Requests the provider reported on its last /metrics poll, by state: waiting (vllm:num_requests_waiting) or running (vllm:num_requests_running), including work marv did not send. Only providers whose queue depth marv polls (engine: vllm) have this series.",
+		"Requests the provider reported on its last /metrics poll, by state: waiting (vllm:num_requests_waiting; ollaya_requests_queued) or running (vllm:num_requests_running; ollaya_requests_in_flight minus queued), including work marv did not send. Only providers whose queue depth marv polls (engine: vllm or ollaya) have this series.",
 		[]string{"provider", "state"}, nil,
 	)
 	providerQueuePollDesc = prometheus.NewDesc(
@@ -252,7 +252,7 @@ func (c *StateCollector) collectProviders(ch chan<- prometheus.Metric, cfg *conf
 	}
 }
 
-// collectQueue exports the provider's polled request-queue depth (vLLM /metrics), when the
+// collectQueue exports the provider's polled request-queue depth (vLLM or Ollaya /metrics), when the
 // catalog has a reading for it.
 func (c *StateCollector) collectQueue(ch chan<- prometheus.Metric, cb *CircuitBreaker, id string, pCfg *config.ProviderConfig, ps ProviderSlotStatus) {
 	q, ok := c.r.catalog.ProviderQueue(id)

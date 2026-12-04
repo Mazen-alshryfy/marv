@@ -389,7 +389,7 @@ func (cb *CircuitBreaker) queueThresholds(pCfg *config.ProviderConfig) (open, cl
 	return config.EffectiveQueueDepth(cb.cfg.Default, pool)
 }
 
-// evaluateQueueLocked checks live polled queue depth (e.g. vLLM `vllm:num_requests_waiting`)
+// evaluateQueueLocked checks live polled queue depth (vLLM `vllm:num_requests_waiting`, Ollaya `ollaya_requests_queued`)
 // with open/close hysteresis. The latch moves only when a new poll arrives, so repeated reads
 // of the same poll are idempotent. A reading older than queueFreshWindow clears the latch so
 // a stopped /metrics endpoint cannot wedge a provider.

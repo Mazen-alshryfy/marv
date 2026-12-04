@@ -87,8 +87,12 @@ func Validate(cfg *Config) error {
 			}
 			errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
 		}
-		if p.Engine != "" && p.Engine != EngineLlamaCpp && p.Engine != EngineVLLM {
-			errs = append(errs, fmt.Errorf("provider %q: unsupported engine %q (expected 'llamacpp' or 'vllm')", id, p.Engine))
+		if p.Engine != "" && p.Engine != EngineLlamaCpp && p.Engine != EngineVLLM && p.Engine != EngineOllaya {
+			errs = append(errs, fmt.Errorf("provider %q: unsupported engine %q (expected 'llamacpp', 'vllm' or 'ollaya')", id, p.Engine))
+		}
+		if p.Engine == EngineOllaya && len(p.Dialects) > 0 && p.Dialects[0] != DialectTypeSafe {
+			// Ollaya serves no chat API: discovery and inference would both hit endpoints it lacks.
+			errs = append(errs, fmt.Errorf("provider %q: engine 'ollaya' serves only the 'typesafe' dialect (got dialects %v)", id, p.Dialects))
 		}
 		if len(p.Dialects) == 0 {
 			errs = append(errs, fmt.Errorf("provider %q: dialects must not be empty", id))

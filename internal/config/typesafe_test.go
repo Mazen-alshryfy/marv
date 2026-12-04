@@ -66,6 +66,8 @@ func TestProviderEngineValidation(t *testing.T) {
 		"vllm":       EngineVLLM,
 		" LlamaCpp ": EngineLlamaCpp,
 		"VLLM":       EngineVLLM,
+		"ollaya":     EngineOllaya,
+		" Ollaya ":   EngineOllaya,
 	} {
 		line := ""
 		if rawEngine != "" {
@@ -141,5 +143,26 @@ func TestDefaultBaseURLAndDialectsFollowProviderName(t *testing.T) {
 	}
 	if p := cfg.Providers["custom-prov"]; len(p.Dialects) != 1 || p.Dialects[0] != "openai" {
 		t.Fatalf("custom name: expected default dialects [openai], got %v", p.Dialects)
+	}
+}
+
+// Ollaya serves the TypeSafe wire only: the engine implies that dialect and rejects any other.
+func TestOllayaEngineImpliesTypeSafeDialect(t *testing.T) {
+	load := func(extra string) (*Config, error) {
+		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  \"ollaya[yoshi]\":\n    engine: ollaya\n    base_url: http://127.0.0.1:11435\n"+extra), LoadOptions{})
+	}
+	for _, extra := range []string{"", "    dialects: [typesafe]\n"} {
+		cfg, err := load(extra)
+		if err != nil {
+			t.Fatalf("dialects %q: unexpected error: %v", extra, err)
+		}
+		if got := cfg.Providers["ollaya[yoshi]"].Dialects; len(got) != 1 || got[0] != DialectTypeSafe {
+			t.Fatalf("dialects %q: got %v, want [typesafe]", extra, got)
+		}
+	}
+	for _, extra := range []string{"    dialects: [openai]\n", "    dialects: [anthropic, openai]\n"} {
+		if _, err := load(extra); err == nil || !strings.Contains(err.Error(), "serves only the 'typesafe' dialect") {
+			t.Fatalf("dialects %q: expected a dialect error, got %v", extra, err)
+		}
 	}
 }

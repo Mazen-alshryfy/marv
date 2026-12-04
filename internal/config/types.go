@@ -198,17 +198,19 @@ func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (
 }
 
 type ProviderConfig struct {
-	// Engine optionally identifies the inference server engine ("llamacpp" | "vllm")
-	// so marv can run its engine-specific zero-cost metadata and capacity probes
-	// (llama.cpp /props & /slots; vLLM Prometheus /metrics queue depth), whether the
-	// provider is local or non-local. Omit for hosted APIs or generic servers.
+	// Engine optionally identifies the inference server engine ("llamacpp" | "vllm" |
+	// "ollaya") so marv can run its engine-specific zero-cost metadata and capacity probes
+	// (llama.cpp /props & /slots; vLLM and Ollaya Prometheus /metrics queue depth), whether
+	// the provider is local or non-local. Omit for hosted APIs or generic servers.
+	// Ollaya serves the TypeSafe wire only, so "ollaya" requires dialects [typesafe] and
+	// makes that the default when dialects is omitted.
 	Engine string `yaml:"engine"`
 	// Dialects lists every wire dialect ("openai" | "anthropic" | "typesafe") the provider
 	// serves natively, primary first. The primary dialect (Dialects[0]) is used for
 	// discovery, health checks, classifier calls, and as the cross-dialect translation
 	// target. A request arriving in any listed dialect is passed through losslessly with
 	// no translation. When omitted, defaults from the provider name (anthropic -> [anthropic],
-	// typesafe -> [typesafe], otherwise [openai]).
+	// typesafe -> [typesafe]) or from engine "ollaya" (-> [typesafe]), otherwise [openai].
 	Dialects []string `yaml:"dialects"`
 	// DialectBaseURLs optionally overrides base_url for a natively served dialect, for
 	// providers that expose their second dialect under a different URL prefix.
@@ -661,6 +663,9 @@ const DialectTypeSafe = "typesafe"
 const (
 	EngineLlamaCpp = "llamacpp"
 	EngineVLLM     = "vllm"
+	// EngineOllaya is Ollaya, a self-hosted server for decision models that speaks the
+	// TypeSafe wire (/v1/systemone, /v1/models) and reports queue depth on /metrics.
+	EngineOllaya = "ollaya"
 )
 
 // Upstream auth header styles accepted in dialect_auth.

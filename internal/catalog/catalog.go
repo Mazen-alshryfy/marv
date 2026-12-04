@@ -81,7 +81,7 @@ func (s SlotStats) Utilization() float64 {
 	return float64(s.Busy) / float64(s.Total)
 }
 
-// QueueStats captures live request queue depth for local servers (e.g. vLLM /metrics).
+// QueueStats captures live request queue depth for local servers (vLLM or Ollaya /metrics).
 type QueueStats struct {
 	Waiting   int
 	Running   int
@@ -574,7 +574,7 @@ func (c *Catalog) ProbeTimeout() time.Duration {
 	return c.client.Timeout
 }
 
-// ProviderQueue returns the latest polled queue depth for a local provider (e.g. vLLM /metrics), if known.
+// ProviderQueue returns the latest polled queue depth for a provider (vLLM or Ollaya /metrics), if known.
 func (c *Catalog) ProviderQueue(providerID string) (QueueStats, bool) {
 	pr, ok := c.providers[providerID]
 	if !ok {
@@ -869,12 +869,13 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	pr.mu.Unlock()
 }
 
-// refreshQueue polls live queue depth for vLLM providers. It runs after the
+// refreshQueue polls live queue depth for vLLM and Ollaya providers. It runs after the
 // provider's discovery result has been published (see StartPolling and RefreshAll), so a
 // slow or hanging /metrics never delays a /v1/models status change. It is skipped while
 // the provider is unhealthy or backing off from a rate-limited probe.
 func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
-	if pr.cfg.Engine != config.EngineVLLM || pr.cfg.BaseURL == "" {
+	parse := queueMetricsParser(pr.cfg.Engine)
+	if parse == nil || pr.cfg.BaseURL == "" {
 		return
 	}
 	pr.mu.RLock()
@@ -883,7 +884,7 @@ func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
 	if skip {
 		return
 	}
-	if q, ok := c.probeVLLMMetrics(ctx, pr); ok {
+	if q, ok := c.probeQueueMetrics(ctx, pr, parse); ok {
 		pr.mu.Lock()
 		pr.queue = q
 		pr.hasQueue = true
@@ -1073,10 +1074,24 @@ func (c *Catalog) probeLlamaSlots(ctx context.Context, pr *providerRuntime) (Slo
 	return SlotStats{Total: len(rawSlots), Busy: busy, UpdatedAt: time.Now()}, len(rawSlots) > 0
 }
 
-// probeVLLMMetrics polls vLLM's zero-cost Prometheus /metrics endpoint for live queue depth
-// (`vllm:num_requests_waiting` and `vllm:num_requests_running`). Failures are ignored cleanly
-// so vLLM deployments that do not expose /metrics keep working without degradation.
-func (c *Catalog) probeVLLMMetrics(ctx context.Context, pr *providerRuntime) (QueueStats, bool) {
+// queueMetricsParser returns the parser for the engine's Prometheus queue-depth gauges, or
+// nil when marv polls no queue depth for the engine.
+func queueMetricsParser(engine string) func(body []byte) (waiting int, running int, ok bool) {
+	switch engine {
+	case config.EngineVLLM:
+		return parseVLLMMetrics
+	case config.EngineOllaya:
+		return parseOllayaMetrics
+	default:
+		return nil
+	}
+}
+
+// probeQueueMetrics polls the provider's zero-cost Prometheus /metrics endpoint for live
+// queue depth (vLLM `vllm:num_requests_waiting` and `vllm:num_requests_running`; Ollaya
+// `ollaya_requests_queued` and `ollaya_requests_in_flight`). Failures are ignored cleanly
+// so deployments that do not expose /metrics keep working without degradation.
+func (c *Catalog) probeQueueMetrics(ctx context.Context, pr *providerRuntime, parse func([]byte) (int, int, bool)) (QueueStats, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/metrics", nil)
 	if err != nil {
 		return QueueStats{}, false
@@ -1097,7 +1112,7 @@ func (c *Catalog) probeVLLMMetrics(ctx context.Context, pr *providerRuntime) (Qu
 	if err != nil {
 		return QueueStats{}, false
 	}
-	waiting, running, ok := parseVLLMMetrics(body)
+	waiting, running, ok := parse(body)
 	if !ok {
 		return QueueStats{}, false
 	}
@@ -1136,6 +1151,45 @@ func parseVLLMMetrics(body []byte) (waiting int, running int, ok bool) {
 		return 0, 0, false
 	}
 	return int(math.Round(waitingSum)), int(math.Round(runningSum)), true
+}
+
+// parseOllayaMetrics extracts queue depth from Ollaya's Prometheus text exposition.
+// `ollaya_requests_queued{model}` counts the requests waiting (for a load, a slot or the
+// forward pass ahead of them) and `ollaya_requests_in_flight{model}` counts waiting plus
+// running, so running is the difference. Both are summed over models. Ollaya emits a
+// model's samples only once the model has been requested, so on an idle server the
+// family's `# TYPE` line is the only sign of it and reads as an empty queue.
+func parseOllayaMetrics(body []byte) (waiting int, running int, ok bool) {
+	var queuedSum, inFlightSum float64
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if line[0] == '#' {
+			if f := strings.Fields(line); len(f) >= 3 && f[1] == "TYPE" && f[2] == "ollaya_requests_queued" {
+				ok = true
+			}
+			continue
+		}
+		name, val, parsed := parsePromSampleLine(line)
+		if !parsed || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+			continue
+		}
+		switch name {
+		case "ollaya_requests_queued":
+			queuedSum += val
+			ok = true
+		case "ollaya_requests_in_flight":
+			inFlightSum += val
+		}
+	}
+	if !ok {
+		return 0, 0, false
+	}
+	return int(math.Round(queuedSum)), int(math.Round(math.Max(inFlightSum-queuedSum, 0))), true
 }
 
 func parsePromSampleLine(line string) (name string, val float64, ok bool) {

@@ -191,10 +191,10 @@ func applyDefaults(cfg *Config) {
 		p.DialectBaseURLs = normalizeDialectMap(p.DialectBaseURLs, NormalizeBaseURL)
 		p.DialectAuth = normalizeDialectMap(p.DialectAuth, normalizeDialectName)
 		if p.Dialects == nil {
-			switch id {
-			case "anthropic":
+			switch {
+			case id == "anthropic":
 				p.Dialects = []string{"anthropic"}
-			case "typesafe":
+			case id == "typesafe", p.Engine == EngineOllaya:
 				p.Dialects = []string{DialectTypeSafe}
 			default:
 				p.Dialects = []string{"openai"}
