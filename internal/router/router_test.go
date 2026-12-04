@@ -202,6 +202,12 @@ virtual_keys:
 		}
 	}
 
+	// :local-only composing onto an EXPOSED non-local variant must fail closed at
+	// the privacy layer (not at the modifier check).
+	if _, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "aggregator/google/gemini-2.5-pro:free:local-only"}); !errors.Is(err, ErrLocalOnlyViolation) {
+		t.Fatalf("expected ErrLocalOnlyViolation for non-local variant :local-only, got err=%v", err)
+	}
+
 	// A ":suffix" ID that no provider lists and nothing references still fails closed.
 	for _, bad := range []string{
 		"aggregator/google/gemini-2.5-pro:nitro",
@@ -211,6 +217,51 @@ virtual_keys:
 		if !errors.Is(err, config.ErrUnknownModifier) {
 			t.Fatalf("PRIVACY LEAK: %q expected ErrUnknownModifier, got dec=%+v err=%v", bad, dec, err)
 		}
+	}
+}
+
+func TestVirtualModelRoutesToVariantTarget(t *testing.T) {
+	rawYAML := `
+version: 1
+providers:
+  aggregator:
+    dialect: openai
+    local: false
+    base_url: https://aggregator.example.com
+virtual_keys:
+  k1: { name: k1, key: s1 }
+virtual_providers:
+  virtual:
+    models:
+      tiered:
+        type: simple
+        route:
+          target: aggregator/google/gemini-2.5-pro:free
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, _ := catalog.New(cfg, nil)
+	// Route-referenced variant: tracked by the catalog but NOT exposed downstream.
+	cat.SetModelHealthForTest("aggregator/google/gemini-2.5-pro:free", catalog.StatusHealthy, nil)
+	rt, err := New(cfg, cat, &stubClassifier{returnClass: "x"})
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+
+	key := cfg.VirtualKeys["k1"].Key
+	dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "virtual/tiered"})
+	if err != nil {
+		t.Fatalf("route virtual targeting a variant: %v", err)
+	}
+	if len(dec.Candidates) == 0 || dec.Candidates[0].CanonicalID != "aggregator/google/gemini-2.5-pro:free" || dec.Candidates[0].UpstreamModel != "google/gemini-2.5-pro:free" {
+		t.Fatalf("unexpected virtual->variant decision: %+v", dec.Candidates)
+	}
+
+	// The variant itself is not requestable directly while unexposed.
+	if _, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "aggregator/google/gemini-2.5-pro:free"}); !errors.Is(err, config.ErrUnknownModifier) {
+		t.Fatalf("expected unexposed variant to fail closed when requested directly, got err=%v", err)
 	}
 }
 

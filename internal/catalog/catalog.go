@@ -45,10 +45,10 @@ const (
 
 // ModelEntry represents the live discovered/configured state of a real or virtual model.
 type ModelEntry struct {
-	ID           string               `json:"id"`                        // Canonical `<provider>/<model>`
-	Provider     string               `json:"provider"`                  // Real or virtual provider ID
-	UpstreamID   string               `json:"upstream_id"`               // Raw upstream model ID (may differ when aliased)
-	VariantOf    string               `json:"marv_variant_of,omitempty"` // Canonical ID of this model's base, when it is a serving-tier variant (`base:tier`, e.g. OpenRouter's `:free`)
+	ID           string               `json:"id"`                   // Canonical `<provider>/<model>`
+	Provider     string               `json:"provider"`             // Real or virtual provider ID
+	UpstreamID   string               `json:"upstream_id"`          // Raw upstream model ID (may differ when aliased)
+	VariantOf    string               `json:"variant_of,omitempty"` // Canonical ID of this model's base, when it is a serving-tier variant (`base:tier`, e.g. OpenRouter's `:free`). Serialized unprefixed like the rest of ModelEntry; proxy.modelObject renames it to marv_variant_of for /v1/models.
 	Local        bool                 `json:"local"`
 	Virtual      bool                 `json:"virtual"`
 	Exposed      bool                 `json:"exposed"` // Visible in downstream /v1/models
@@ -94,8 +94,12 @@ type providerRuntime struct {
 	id               string
 	cfg              *config.ProviderConfig
 	passthroughGlobs []*glob.Pattern
-	aliases          []compiledAlias
-	referencedModels map[string]struct{} // upstream model names referenced in routes
+	// passthroughWildcards is the wildcard-only subset of passthroughGlobs:
+	// serving-tier variant exposure inherits ONLY through these, so an exact
+	// passthrough enumeration never drags in :suffix siblings.
+	passthroughWildcards []*glob.Pattern
+	aliases              []compiledAlias
+	referencedModels     map[string]struct{} // upstream model names referenced in routes
 
 	mu                sync.RWMutex
 	status            HealthStatus
@@ -189,6 +193,9 @@ func New(cfg *config.Config, logger *slog.Logger) (*Catalog, error) {
 				return nil, fmt.Errorf("provider %q passthrough glob %q: %w", id, pat, err)
 			}
 			pr.passthroughGlobs = append(pr.passthroughGlobs, g)
+			if isGlobPattern(pat) {
+				pr.passthroughWildcards = append(pr.passthroughWildcards, g)
+			}
 		}
 		for _, a := range pCfg.Aliases {
 			g, err := glob.Compile(a.Match)
@@ -1279,11 +1286,15 @@ func (c *Catalog) rebuildEntries() {
 
 		// Track alias collisions on this provider: aliasName -> matched upstream IDs.
 		aliasHits := make(map[string][]*discoveredModel)
-		// Precompute per-upstream-ID alias match and configured exposure so that a
-		// serving-tier variant ("base:tier", e.g. OpenRouter's "google/gemini-2.5-pro:free")
-		// can inherit its base model's exposure instead of needing its own glob hit.
+		// Precompute per-upstream-ID alias match, wildcard glob hit, and configured
+		// exposure. A serving-tier variant ("base:tier", e.g. OpenRouter's
+		// "google/gemini-2.5-pro:free") inherits exposure ONLY from a base that a
+		// wildcard passthrough glob named: listing a base exactly must not drag in
+		// every :suffix sibling upstream publishes (:online add-ons, fail-open
+		// tiers like :thinking, different parameter sizes like llama3:70b).
 		uidAlias := make(map[string]string, len(discovered))
 		uidExposed := make(map[string]bool, len(discovered))
+		uidGlobHit := make(map[string]bool, len(discovered))
 		// Sort upstream IDs so processing is deterministic.
 		upstreamIDs := make([]string, 0, len(discovered))
 		for uid := range discovered {
@@ -1307,7 +1318,31 @@ func (c *Catalog) rebuildEntries() {
 					}
 				}
 			}
+			for _, g := range pr.passthroughWildcards {
+				if g.Match(uid) {
+					uidGlobHit[uid] = true
+					break
+				}
+			}
 			uidExposed[uid] = exp
+		}
+
+		// Resolve variant exposure over the sorted IDs so a stacked "a:free:online"
+		// sees its parent "a:free" already resolved (every prefix sorts before its
+		// extensions). Aliased IDs never inherit: their exposure is governed solely
+		// by the alias rules below.
+		variantExposed := make(map[string]bool, len(uidExposed))
+		for uid, exp := range uidExposed {
+			variantExposed[uid] = exp
+		}
+		for _, uid := range upstreamIDs {
+			if variantExposed[uid] || uidAlias[uid] != "" {
+				continue
+			}
+			root, isVariant := variantRootBase(discovered, uid)
+			if isVariant && uidGlobHit[root] && variantExposed[root] {
+				variantExposed[uid] = true
+			}
 		}
 
 		for _, uid := range upstreamIDs {
@@ -1317,18 +1352,12 @@ func (c *Catalog) rebuildEntries() {
 				aliasHits[matchedAlias] = append(aliasHits[matchedAlias], dm)
 			}
 
-			// Determine if raw upstream model should be exposed downstream. A known
-			// variant of an exposed base inherits that exposure; aliased IDs never do
-			// (their exposure is governed by the alias rules below).
-			exposed := uidExposed[uid]
-			if !exposed && matchedAlias == "" {
-				if base, isVariant := variantBase(discovered, uid); isVariant && uidExposed[base] {
-					exposed = true
-				}
-			}
+			// Determine if raw upstream model should be exposed downstream
+			// (including variant exposure inherited from a glob-named base above).
+			exposed := variantExposed[uid]
 			_, referenced := refModels[uid]
 			if exposed || referenced {
-				caps, capSrc := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
+				caps, capSrc := resolveCaps(pr.cfg, capabilityOverrideName(pr.cfg, uid), uid, dm.capabilities)
 				canon := id + "/" + uid
 				next[canon] = &ModelEntry{
 					ID:           canon,
@@ -1464,22 +1493,28 @@ func (c *Catalog) rebuildEntries() {
 
 	// Annotate every entry whose upstream ID names a serving-tier variant
 	// ("<model>:<suffix>" with the colon inside the final path segment) whose base
-	// is another catalog entry, giving /v1/models clients an explicit link back to
-	// the base model. Covers discovered, aliased, passthrough-listed and
-	// routing-referenced IDs uniformly.
+	// is ANOTHER EXPOSED entry, giving /v1/models clients an explicit link back to
+	// the base model. Covers discovered, passthrough-listed and routing-referenced
+	// IDs uniformly; aliased entries are skipped so a variant behind an alias can
+	// never leak its raw upstream ID (§2.1), and a link to an unexposed base would
+	// dangle (absent from /v1/models, 404 on GET /v1/models/{id}).
 	for canon, e := range next {
 		if e.Virtual || e.VariantOf != "" {
 			continue
 		}
-		slash := strings.LastIndexByte(e.UpstreamID, '/')
-		colon := strings.LastIndexByte(e.UpstreamID, ':')
-		if colon <= slash || colon == len(e.UpstreamID)-1 {
+		if canon != e.Provider+"/"+e.UpstreamID {
 			continue
 		}
-		if baseCanon := e.Provider + "/" + e.UpstreamID[:colon]; baseCanon != canon {
-			if _, ok := next[baseCanon]; ok {
-				e.VariantOf = baseCanon
-			}
+		baseUID, ok := splitVariantSuffix(e.UpstreamID)
+		if !ok {
+			continue
+		}
+		baseCanon := e.Provider + "/" + baseUID
+		if baseCanon == canon {
+			continue
+		}
+		if base, ok := next[baseCanon]; ok && base.Exposed {
+			e.VariantOf = baseCanon
 		}
 	}
 
@@ -1507,25 +1542,68 @@ func (c *Catalog) rebuildEntries() {
 	c.mu.Unlock()
 }
 
-// variantBase reports base when uid names a serving-tier variant "<base>:<suffix>"
-// (e.g. OpenRouter's "google/gemini-2.5-pro:free") whose base is itself a model
-// discovered on the same provider. The colon must sit inside the final path
-// segment, so org-style slashes in the model ID are never split and bare model
-// tags without a discovered base (e.g. ollama's "llama3:8b") are not variants.
-func variantBase(discovered map[string]*discoveredModel, uid string) (string, bool) {
+// splitVariantSuffix splits uid at the last ':' inside its final path segment,
+// reporting the candidate base. It returns ok=false when there is no such colon
+// (org-style slashes are never split, and bare model tags like "llama3:8b" without
+// a discovered base are ordinary IDs) or when the suffix is ":local-only": marv
+// reserves that token as a downstream request modifier stripped before catalog
+// lookup, so an upstream literally listing "<base>:local-only" must not become a
+// routable variant identity.
+func splitVariantSuffix(uid string) (base string, ok bool) {
 	slash := strings.LastIndexByte(uid, '/')
 	colon := strings.LastIndexByte(uid, ':')
 	if colon <= slash || colon == len(uid)-1 {
 		return "", false
 	}
-	base := uid[:colon]
-	if base == "" {
+	base = uid[:colon]
+	if base == "" || base+":local-only" == uid {
 		return "", false
 	}
-	if _, ok := discovered[base]; ok {
-		return base, true
+	return base, true
+}
+
+// variantRootBase walks the "<model>:<tier>" chain of a discovered model up to
+// its deepest non-variant ancestor on the same provider ("a:free:online" roots at
+// "a"). The second result reports whether uid was a variant at all.
+func variantRootBase(discovered map[string]*discoveredModel, uid string) (string, bool) {
+	cur := uid
+	for {
+		base, ok := splitVariantSuffix(cur)
+		if !ok {
+			return cur, cur != uid
+		}
+		if _, exists := discovered[base]; !exists {
+			return cur, cur != uid
+		}
+		cur = base
 	}
-	return "", false
+}
+
+// capabilityOverrideName picks the config key whose operator capabilities
+// override applies to uid: uid itself when it defines one, otherwise the nearest
+// variant base in the "<model>:<tier>" chain that does — an exposed variant must
+// not bypass guardrails (token caps, vision: false, ...) configured on its base.
+// Returns "" when no override anywhere in the chain applies, which resolveCaps
+// treats as "no override".
+func capabilityOverrideName(pCfg *config.ProviderConfig, uid string) string {
+	if pCfg.Models != nil {
+		if _, ok := pCfg.Models[uid]; ok {
+			return uid
+		}
+	}
+	cur := uid
+	for {
+		base, ok := splitVariantSuffix(cur)
+		if !ok {
+			return ""
+		}
+		if pCfg.Models != nil {
+			if _, ok := pCfg.Models[base]; ok {
+				return base
+			}
+		}
+		cur = base
+	}
 }
 
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded

@@ -400,7 +400,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	isKnownExposed := r.catalog.IsKnownExposedModel(baseModel)
 	if !isKnownVM && !isKnownExposed {
 		if suffix, hasColon := config.HasTrailingColonSuffix(baseModel); hasColon {
-			return dec, fmt.Errorf("%w: unrecognized modifier suffix %q in %q (':suffix' IDs must be listed by their provider or referenced in routing; ':local-only' works on any model)", config.ErrUnknownModifier, suffix, req.RequestedModel)
+			return dec, fmt.Errorf("%w: unrecognized modifier suffix %q in %q (':suffix' IDs must be an exposed model in /v1/models; supported modifier: ':local-only')", config.ErrUnknownModifier, suffix, req.RequestedModel)
 		}
 	}
 

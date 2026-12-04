@@ -354,7 +354,9 @@ func buildModels(
 			if mv.Aliased {
 				mv.Passthrough = passthroughMatches(pi.passthrough, modelPart)
 			} else {
-				mv.Passthrough = passthroughMatches(pi.passthrough, e.UpstreamID)
+				// A variant exposed by inheriting its glob-named base's exposure has no
+				// passthrough pattern of its own; it is still listed via passthrough.
+				mv.Passthrough = passthroughMatches(pi.passthrough, e.UpstreamID) || (e.Exposed && e.VariantOf != "")
 			}
 		}
 		mv.Metrics = metricsIdx.forModel(e.Provider, e.UpstreamID, e.ID)

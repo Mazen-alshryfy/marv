@@ -124,7 +124,14 @@ func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []mode
 		if healthyOnly && e.Status != catalog.StatusHealthy {
 			continue
 		}
-		data = append(data, newModelObject(e))
+		obj := newModelObject(e)
+		// Never hand a key a link to a base model it may not itself see: the
+		// variant annotation must not reveal IDs absent from this key's own
+		// listing (GET /v1/models/{id} reveals nothing the list does not).
+		if obj.MarvVariantOf != "" && !auth.AllowsModel(obj.MarvVariantOf) {
+			obj.MarvVariantOf = ""
+		}
+		data = append(data, obj)
 	}
 	return data
 }
