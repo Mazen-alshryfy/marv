@@ -29,8 +29,13 @@ trap 'rm -rf "${scratch}"' EXIT
 (
     cd "${scratch}"
     go mod init govulncheck-build >/dev/null
-    go get "golang.org/x/vuln/cmd/govulncheck@${vuln_version}"
-    go get "golang.org/x/tools@${tools_version}"
+    # ONE `go get` for both, on purpose. Two in a row let the second one
+    # satisfy its own request by DOWNGRADING the first: if an x/vuln release
+    # ever requires an x/tools newer than tools_version, `go get x/tools@old`
+    # quietly moves x/vuln back to a release that accepts it, and the audit
+    # runs an older scanner than the pin says. Asked together, the same
+    # conflict is an error ("x/vuln@A requires x/tools@C, not x/tools@B").
+    go get "golang.org/x/vuln/cmd/govulncheck@${vuln_version}" "golang.org/x/tools@${tools_version}"
     go build -o govulncheck golang.org/x/vuln/cmd/govulncheck
 )
 "${scratch}/govulncheck" ./...

@@ -65,6 +65,10 @@ func (c *Config) Clone() *Config {
 				pc.Aliases = append([]AliasRule(nil), p.Aliases...)
 			}
 			pc.DefaultCapabilities = cloneCapabilities(p.DefaultCapabilities)
+			if p.EmbeddedCapabilities != nil {
+				v := *p.EmbeddedCapabilities
+				pc.EmbeddedCapabilities = &v
+			}
 			if p.Models != nil {
 				pc.Models = make(map[string]*ModelOverrideCfg, len(p.Models))
 				for mk, mv := range p.Models {
