@@ -125,7 +125,7 @@ type SessionsConfig struct {
 	Enabled          bool     `yaml:"enabled"`
 	TTL              Duration `yaml:"ttl"`
 	MaxEntries       int      `yaml:"max_entries"`
-	EscalationPolicy string   `yaml:"escalation_policy"` // "high_water_mark" | "reclassify_on_trigger"
+	EscalationPolicy string   `yaml:"escalation_policy"` // "high_water_mark" (default; "reclassify_on_trigger" is planned, #23)
 }
 
 type CircuitBreakersConfig struct {

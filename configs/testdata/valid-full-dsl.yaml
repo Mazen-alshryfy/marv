@@ -38,7 +38,7 @@ sessions:
   enabled: true
   ttl: 45m
   max_entries: 10000
-  escalation_policy: high_water_mark # high_water_mark | reclassify_on_trigger
+  escalation_policy: high_water_mark # the only policy in this release (reclassify_on_trigger is planned, #23)
 
 circuit_breakers:
   default:
