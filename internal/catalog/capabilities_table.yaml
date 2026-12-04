@@ -36,7 +36,8 @@
 # and rerouted IDs (an ID that still answers but is served by a different model)
 # are removed; partner platforms (Bedrock, Vertex) do not keep a row alive.
 # Deprecated models with an announced retirement date stay until that date, which
-# is noted on the row. Verification-gated models (e.g. Claude Mythos) are not listed.
+# is noted on the row; one whose shutdown is days away may be dropped early.
+# Verification-gated models (e.g. Claude Mythos) are not listed.
 # Open-weights rows have no vendor retirement and are not subject to this.
 #
 # `examples` are IDs that must select this rule (and not an earlier one); the
@@ -257,18 +258,6 @@ models:
       reasoning: false
       context_window: 128000
       max_output_tokens: 16384
-
-  # Deprecated 2026-06-11; o3 and o3-2025-04-16 shut down 2026-12-11 (https://developers.openai.com/api/docs/deprecations). Remove then.
-  - match: "{o3,o3-2025-04-16}"
-    source: https://developers.openai.com/api/docs/models/o3
-    examples: ["o3", "o3-2025-04-16"]
-    capabilities:
-      vision: true
-      tools: true
-      structured_outputs: true
-      reasoning: true
-      context_window: 200000
-      max_output_tokens: 100000
 
   # --- Google Gemini ---
   # No rows (checked 2026-12-03): gemini-2.0-flash is shut down

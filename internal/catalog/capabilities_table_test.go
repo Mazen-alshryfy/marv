@@ -183,7 +183,7 @@ func TestEmbeddedCapabilitiesNearMissesFailOpen(t *testing.T) {
 		"claude-opus-4-1", "claude-opus-4-1-20250805", "claude-opus-4-0", "claude-opus-4-20250514",
 		"claude-sonnet-4-0", "claude-sonnet-4-20250514",
 		"gpt-4.1-nano", "gpt-4.1-nano-2025-04-14", "o1", "o1-2024-12-17", "o3-mini", "o3-mini-2025-01-31",
-		"o4-mini", "o4-mini-2025-04-16",
+		"o4-mini", "o4-mini-2025-04-16", "o3", "o3-2025-04-16",
 		"gemini-2.5-pro", "google/gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-001",
 		"anthropic/claude-opus-4.8:batch", "anthropic/claude-opus-5.5:batch", "anthropic/claude-3.7-sonnet:thinking",
 		"gpt-4o-audio-preview", "gpt-4o-transcribe", "gpt-4o-mini-tts", "gpt-4o-mini-realtime-preview",
