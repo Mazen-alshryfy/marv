@@ -299,13 +299,20 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		sessionID = ins.SessionHint
 	}
 
+	reqCaps := ins.Capabilities
+	if endpointPath == responsesPath {
+		// Only this endpoint needs a model reachable through the Responses API, and only
+		// here are non-function tool types Responses API built-in tools.
+		reqCaps.ResponsesAPI = true
+		reqCaps.HostedTools = ins.Responses.HostedTools
+	}
 	routeReq := router.Request{
 		Auth:           auth,
 		RequestedModel: ins.Model,
 		Dialect:        clientDialect,
 		SessionID:      sessionID,
 		Headers:        headers,
-		Capabilities:   ins.Capabilities,
+		Capabilities:   reqCaps,
 		PromptExcerpt:  ins.ClassifierExcerpt,
 		// The Responses API has no translation: route only to providers that natively
 		// speak OpenAI, so others are pruned up front (checkResponsesEgress is the backstop).
@@ -458,15 +465,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		var rewritten []byte
 		var rewriteErr error
 		if translated {
-			rOpts := &dialect.RequestOptions{
-				ThinkingLevels: s.thinkingLevelsFor(cand.CanonicalID),
-				OnThinkingAdjustment: func(requested, effective string) {
-					// Make a level mapping visible: per-attempt record field and debug log.
-					rec.ThinkingMapping = requested + "->" + effective
-					s.logger.Debug("translated thinking level",
-						"request_id", reqID, "model", cand.CanonicalID,
-						"requested", requested, "effective", effective)
-				},
+			rOpts := s.requestOptionsFor(cand.CanonicalID)
+			rOpts.OnThinkingAdjustment = func(requested, effective string) {
+				// Make a level mapping visible: per-attempt record field and debug log.
+				rec.ThinkingMapping = requested + "->" + effective
+				s.logger.Debug("translated thinking level",
+					"request_id", reqID, "model", cand.CanonicalID,
+					"requested", requested, "effective", effective)
 			}
 			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamDialect, body, cand.UpstreamModel, rOpts)
 			if rewriteErr != nil {
@@ -1204,15 +1209,22 @@ func copySafeResponseHeaders(dst, src http.Header) {
 	}
 }
 
-// thinkingLevelsFor returns the target model's resolved thinking-level set from
-// the catalog (empty when unknown, which leaves translation to its per-model
-// defaults). Virtual targets never reach here with their own ID: translation
-// runs only on the resolved real model, so levels are always the upstream's.
-func (s *Server) thinkingLevelsFor(canonicalID string) []string {
+// requestOptionsFor returns the translation options for a target model from its
+// resolved catalog capabilities: the thinking-level set and the declared request
+// forms. Every field is empty when unknown, which leaves translation to its
+// per-model defaults. Virtual targets never reach here with their own ID:
+// translation runs only on the resolved real model, so the values are always the
+// upstream's.
+func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
+	opts := &dialect.RequestOptions{}
 	if e, ok := s.catalog.Get(canonicalID); ok && e != nil && e.Capabilities != nil {
-		return e.Capabilities.ThinkingLevels
+		c := e.Capabilities
+		opts.ThinkingLevels = c.ThinkingLevels
+		opts.ThinkingForm = c.ThinkingForm
+		opts.SamplingParams = c.SamplingParams
+		opts.OutputLimitField = c.OutputLimitField
 	}
-	return nil
+	return opts
 }
 
 func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {

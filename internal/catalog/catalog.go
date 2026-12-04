@@ -1922,4 +1922,10 @@ type RequestCapabilities struct {
 	HasStructuredOutput  bool
 	EstimatedInputTokens int
 	RequestedMaxOutput   int
+	// ResponsesAPI is set for a request that arrived on POST /v1/responses and
+	// can only be served by a model reachable through that endpoint.
+	ResponsesAPI bool
+	// HostedTools lists the Responses API built-in tool types the request
+	// uses (set only together with ResponsesAPI).
+	HostedTools []string
 }

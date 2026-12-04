@@ -386,6 +386,10 @@ assert.ok(modelsHTML.includes("from per-model config"), "config value title must
 // claude-opus-5-5 declares thinking_levels [low, medium, high] in the fixture;
 // capsCompact must render the ordered set (the separator is HTML-escaped).
 assert.ok(modelsHTML.includes("levels low &lt; medium &lt; high"), "capsCompact must render thinking_levels: " + modelsHTML);
+// The same fixture model declares the request forms and Responses API fields.
+for (const want of ["thinking adaptive", "no sampling", "limit max_tokens", "no responses", "no hosted tools"]) {
+  assert.ok(modelsHTML.includes(want), "capsCompact must render " + JSON.stringify(want) + ": " + modelsHTML);
+}
 // Virtual models display inherited capabilities and their source target.
 assert.ok(modelsHTML.includes("from <code>anthropic/claude-opus-5-5</code>"), "virtual model must render capabilities_from: " + modelsHTML);
 assert.ok(modelsHTML.includes("capabilities_from: anthropic/claude-opus-5-5"), "expanded virtual model detail must include capabilities_from: " + modelsHTML);

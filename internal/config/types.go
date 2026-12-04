@@ -275,6 +275,73 @@ type Capabilities struct {
 	ContextWindow   *int     `yaml:"context_window,omitempty" json:"context_window,omitempty"`
 	MaxInputTokens  *int     `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
 	MaxOutputTokens *int     `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+
+	// The three request-form fields below say how the upstream model wants a
+	// translated request spelled. Each overrides the rule cross-dialect
+	// translation otherwise derives from the upstream model name, which cannot
+	// recognise a deployment name, a gateway alias or a privately named
+	// fine-tune. Unset keeps the name rule. They never reject a request and
+	// have no effect on same-dialect passthrough.
+
+	// ThinkingForm is the thinking configuration an Anthropic-dialect upstream
+	// takes: "adaptive" (thinking {type: adaptive} steered by
+	// output_config.effort), "manual" (thinking {type: enabled} with
+	// budget_tokens) or "none" (no thinking configuration is ever sent).
+	ThinkingForm string `yaml:"thinking_form,omitempty" json:"thinking_form,omitempty"`
+	// SamplingParams says whether the upstream accepts non-default temperature
+	// and top_p. False drops both from requests translated to the Anthropic
+	// dialect.
+	SamplingParams *bool `yaml:"sampling_params,omitempty" json:"sampling_params,omitempty"`
+	// OutputLimitField is the output-limit field an OpenAI-dialect upstream
+	// takes on /v1/chat/completions: "max_tokens" or "max_completion_tokens".
+	OutputLimitField string `yaml:"output_limit_field,omitempty" json:"output_limit_field,omitempty"`
+
+	// ResponsesAPI says whether the model can be reached through the OpenAI
+	// Responses API (POST /v1/responses) on its provider. False prunes the
+	// model for /v1/responses requests before dispatch; unknown is found out at
+	// request time (a 404/405 falls back to the next candidate).
+	ResponsesAPI *bool `yaml:"responses_api,omitempty" json:"responses_api,omitempty"`
+	// HostedTools is the set of Responses API built-in tool types (every tool
+	// type other than "function" and "custom") the model supports on its
+	// provider. An entry also covers the versioned and preview spellings that
+	// extend it with an underscore: "web_search" covers "web_search_preview"
+	// and "web_search_2025_08_26". Nil means unknown; an explicit empty list
+	// means none are supported, which is why this is a pointer.
+	HostedTools *[]string `yaml:"hosted_tools,omitempty" json:"hosted_tools,omitempty"`
+}
+
+// Thinking forms (Capabilities.ThinkingForm) and output-limit fields
+// (Capabilities.OutputLimitField).
+const (
+	ThinkingFormAdaptive = "adaptive"
+	ThinkingFormManual   = "manual"
+	ThinkingFormNone     = "none"
+
+	OutputLimitMaxTokens           = "max_tokens"
+	OutputLimitMaxCompletionTokens = "max_completion_tokens"
+)
+
+// SupportsHostedTool reports whether tools, a declared hosted_tools set,
+// covers the requested Responses API tool type: an entry matches the type
+// itself and any spelling that extends it with an underscore.
+func SupportsHostedTool(tools []string, toolType string) bool {
+	for _, t := range tools {
+		if toolType == t || (len(toolType) > len(t) && strings.HasPrefix(toolType, t) && toolType[len(t)] == '_') {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneStringsPtr(p *[]string) *[]string {
+	if p == nil {
+		return nil
+	}
+	var v []string
+	if *p != nil {
+		v = append([]string{}, (*p)...)
+	}
+	return &v
 }
 
 // Merge returns a new Capabilities where non-nil fields in override take precedence over base.
@@ -282,6 +349,8 @@ type Capabilities struct {
 // unset so callers cannot alias the base's backing array or record provenance
 // for a field whose merged value is nil. (Config validation rejects explicit
 // empty thinking_levels lists, so this cannot swallow an operator's intent.)
+// HostedTools is the exception: it is a pointer, and a non-nil pointer to an
+// empty list is a set value ("none supported") that overrides like any other.
 func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	out := &Capabilities{}
 	if c != nil {
@@ -291,6 +360,9 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 		} else {
 			out.ThinkingLevels = nil
 		}
+		out.SamplingParams = cloneBoolPtr(c.SamplingParams)
+		out.ResponsesAPI = cloneBoolPtr(c.ResponsesAPI)
+		out.HostedTools = cloneStringsPtr(c.HostedTools)
 	}
 	if override == nil {
 		return out
@@ -325,6 +397,21 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	if override.MaxOutputTokens != nil {
 		v := *override.MaxOutputTokens
 		out.MaxOutputTokens = &v
+	}
+	if override.ThinkingForm != "" {
+		out.ThinkingForm = override.ThinkingForm
+	}
+	if override.SamplingParams != nil {
+		out.SamplingParams = cloneBoolPtr(override.SamplingParams)
+	}
+	if override.OutputLimitField != "" {
+		out.OutputLimitField = override.OutputLimitField
+	}
+	if override.ResponsesAPI != nil {
+		out.ResponsesAPI = cloneBoolPtr(override.ResponsesAPI)
+	}
+	if override.HostedTools != nil {
+		out.HostedTools = cloneStringsPtr(override.HostedTools)
 	}
 	return out
 }

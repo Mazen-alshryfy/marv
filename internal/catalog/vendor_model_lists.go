@@ -92,6 +92,37 @@ type anthropicEffortStates struct {
 	Max       *capabilitySupport `json:"max"`
 }
 
+// anthropicThinkingStates mirrors the thinking capability: an overall support
+// gate plus the thinking type configurations the model accepts.
+type anthropicThinkingStates struct {
+	Supported *bool `json:"supported"`
+	Types     *struct {
+		Adaptive *capabilitySupport `json:"adaptive"`
+		Enabled  *capabilitySupport `json:"enabled"`
+	} `json:"types"`
+}
+
+// form maps the stated thinking types onto Capabilities.ThinkingForm, or ""
+// when the answer is not fully stated. Adaptive wins when the model accepts
+// it (a model that accepts both has the manual budget deprecated); "manual"
+// and "none" need adaptive stated false, and "none" needs enabled stated
+// false too, so a missing member never turns thinking off.
+func (t anthropicThinkingStates) form() string {
+	if t.Types == nil || t.Types.Adaptive == nil || t.Types.Adaptive.Supported == nil {
+		return ""
+	}
+	if *t.Types.Adaptive.Supported {
+		return config.ThinkingFormAdaptive
+	}
+	if t.Types.Enabled == nil || t.Types.Enabled.Supported == nil {
+		return ""
+	}
+	if *t.Types.Enabled.Supported {
+		return config.ThinkingFormManual
+	}
+	return config.ThinkingFormNone
+}
+
 // canonicalThinkingLevels filters candidate level names down to the canonical
 // scale, emitted in scale order. "none" is dropped even when upstream lists
 // it: asking for no thinking stays an explicit request-level decision, so a
@@ -173,6 +204,8 @@ type openRouterReasoning struct {
 //   - Anthropic capabilities.image_input / structured_outputs / thinking
 //     .supported -> Vision / StructuredOutputs / Reasoning; capabilities.effort
 //     per-level flags (gated on effort.supported) -> ThinkingLevels;
+//     capabilities.thinking.types.adaptive / .enabled -> ThinkingForm (see
+//     anthropicThinkingStates.form);
 //   - OpenRouter top-level context_length -> ContextWindow ONLY.
 //     top_provider.max_completion_tokens is deliberately NOT mapped: it
 //     describes a single endpoint whose fan-out marv does not see, and 124 of
@@ -252,11 +285,17 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 				caps.StructuredOutputs = &v
 				stated = true
 			}
-			var th capabilitySupport
-			if tryDecodeLenient(wire.Thinking, &th) && th.Supported != nil {
-				v := *th.Supported
-				caps.Reasoning = &v
-				stated = true
+			var th anthropicThinkingStates
+			if tryDecodeLenient(wire.Thinking, &th) {
+				if th.Supported != nil {
+					v := *th.Supported
+					caps.Reasoning = &v
+					stated = true
+				}
+				if form := th.form(); form != "" {
+					caps.ThinkingForm = form
+					stated = true
+				}
 			}
 			var effort anthropicEffortStates
 			if tryDecodeLenient(wire.Effort, &effort) && effort.Supported != nil && *effort.Supported {

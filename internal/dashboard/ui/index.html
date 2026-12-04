@@ -229,6 +229,11 @@ function capsCompact(c, src) {
   if (c.context_window) add("context_window", "ctx " + c.context_window.toLocaleString());
   if (c.max_input_tokens) add("max_input_tokens", "maxin " + c.max_input_tokens.toLocaleString());
   if (c.max_output_tokens) add("max_output_tokens", "maxout " + c.max_output_tokens.toLocaleString());
+  if (c.thinking_form) add("thinking_form", "thinking " + c.thinking_form);
+  if (c.sampling_params != null) add("sampling_params", c.sampling_params ? "sampling" : "no sampling");
+  if (c.output_limit_field) add("output_limit_field", "limit " + c.output_limit_field);
+  if (c.responses_api != null) add("responses_api", c.responses_api ? "responses" : "no responses");
+  if (Array.isArray(c.hosted_tools)) add("hosted_tools", c.hosted_tools.length ? "hosted " + c.hosted_tools.join(", ") : "no hosted tools");
   return items.length ? '<span class="reason">' + items.join(" · ") + "</span>" : '<span class="reason">unknown</span>';
 }
 

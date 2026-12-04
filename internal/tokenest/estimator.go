@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/infinigence/tokenestimate"
@@ -58,6 +59,10 @@ type ResponsesFeatures struct {
 	// NetworkTools lists hosted tool types that make the upstream itself contact the network
 	// (web search, remote MCP servers).
 	NetworkTools []string
+	// HostedTools lists the distinct built-in tool types the request uses: every tool
+	// `type` other than "function" and "custom", which the client executes itself. The
+	// upstream model has to support each one.
+	HostedTools []string
 }
 
 // Estimator wraps infinigence/tokenestimate (zero-alloc linear regression over character classes,
@@ -127,6 +132,7 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	ins.Capabilities.HasStructuredOutput = needsStructuredOutput(top, tools)
 	ins.Responses.Background = jsonTrue(top["background"])
 	ins.Responses.NetworkTools = networkHostedTools(tools)
+	ins.Responses.HostedTools = hostedToolTypes(tools)
 	ins.Responses.Stateful = nonEmptyJSONValue(top["previous_response_id"]) || nonEmptyJSONValue(top["conversation"])
 
 	imageCount := 0
@@ -597,6 +603,26 @@ func networkHostedTools(tools []json.RawMessage) []string {
 			continue
 		}
 		if typ == "mcp" || strings.HasPrefix(typ, "web_search") {
+			out = append(out, typ)
+		}
+	}
+	return out
+}
+
+// hostedToolTypes returns the distinct built-in tool types in tools, in first-use order:
+// every non-empty `type` other than "function" and "custom".
+func hostedToolTypes(tools []json.RawMessage) []string {
+	var out []string
+	for _, t := range tools {
+		tool := jsonObject(t)
+		if tool == nil {
+			continue
+		}
+		var typ string
+		if json.Unmarshal(tool["type"], &typ) != nil || typ == "" || typ == "function" || typ == "custom" {
+			continue
+		}
+		if !slices.Contains(out, typ) {
 			out = append(out, typ)
 		}
 	}

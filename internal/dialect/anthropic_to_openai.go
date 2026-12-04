@@ -212,8 +212,9 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 		Stream:      in.Stream,
 	}
 	// OpenAI reasoning models (o-series, GPT-5 family) reject max_tokens and require
-	// max_completion_tokens; many OpenAI-compatible servers only know max_tokens.
-	if usesMaxCompletionTokens(upstreamModel) {
+	// max_completion_tokens; many OpenAI-compatible servers only know max_tokens. A
+	// declared output_limit_field overrides the model-name rule.
+	if opts.takesMaxCompletionTokens(upstreamModel) {
 		out.MaxCompletionTokens = parseTolerantPositiveInt(in.MaxTokens)
 	} else {
 		out.MaxTokens = parseTolerantPositiveInt(in.MaxTokens)

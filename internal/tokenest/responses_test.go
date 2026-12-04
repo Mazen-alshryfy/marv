@@ -2,6 +2,7 @@ package tokenest
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -320,5 +321,29 @@ func TestInspectBodyResponsesFeatures(t *testing.T) {
 				t.Fatalf("got %+v, want stateful=%v background=%v networkTools=%d", r, tc.stateful, tc.background, tc.networkTools)
 			}
 		})
+	}
+}
+
+// HostedTools lists each built-in tool type once, in first-use order: everything but the
+// client-executed function and custom tools, and tools with no usable type.
+func TestInspectResponsesHostedTools(t *testing.T) {
+	est := New()
+	ins, err := est.InspectBody([]byte(`{"model":"m","input":"x","tools":[
+		{"type":"web_search_preview"},{"type":"function","name":"f"},{"type":"mcp","server_url":"https://x"},
+		{"type":"custom","name":"c"},{"type":"web_search_preview"},{"type":"code_interpreter"},
+		{"name":"untyped"},{"type":7},{"type":""},"not an object"]}`))
+	if err != nil {
+		t.Fatalf("InspectBody: %v", err)
+	}
+	want := []string{"web_search_preview", "mcp", "code_interpreter"}
+	if got := ins.Responses.HostedTools; !slices.Equal(got, want) {
+		t.Fatalf("HostedTools = %v, want %v", got, want)
+	}
+	ins, err = est.InspectBody([]byte(`{"model":"m","input":"x","tools":[{"type":"function","name":"f"}]}`))
+	if err != nil {
+		t.Fatalf("InspectBody: %v", err)
+	}
+	if len(ins.Responses.HostedTools) != 0 {
+		t.Fatalf("function tools are not hosted tools: %v", ins.Responses.HostedTools)
 	}
 }

@@ -174,6 +174,11 @@ func cloneCapabilities(c *Capabilities) *Capabilities {
 		ContextWindow:     cloneIntPtr(c.ContextWindow),
 		MaxInputTokens:    cloneIntPtr(c.MaxInputTokens),
 		MaxOutputTokens:   cloneIntPtr(c.MaxOutputTokens),
+		ThinkingForm:      c.ThinkingForm,
+		SamplingParams:    cloneBoolPtr(c.SamplingParams),
+		OutputLimitField:  c.OutputLimitField,
+		ResponsesAPI:      cloneBoolPtr(c.ResponsesAPI),
+		HostedTools:       cloneStringsPtr(c.HostedTools),
 	}
 }
 

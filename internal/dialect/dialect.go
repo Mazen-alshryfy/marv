@@ -93,6 +93,63 @@ type RequestOptions struct {
 	// whenever translation maps a requested thinking level to a different
 	// supported level (e.g. xhigh -> high on a model that does not accept it).
 	OnThinkingAdjustment func(requested, effective string)
+	// ThinkingForm, SamplingParams and OutputLimitField are the target model's
+	// declared request forms (config.Capabilities fields of the same names).
+	// Each overrides the rule otherwise derived from the upstream model name;
+	// the zero value keeps that rule.
+	//
+	// ThinkingForm is "adaptive", "manual" or "none" for an Anthropic upstream.
+	ThinkingForm string
+	// SamplingParams says whether an Anthropic upstream accepts non-default
+	// temperature and top_p.
+	SamplingParams *bool
+	// OutputLimitField is "max_tokens" or "max_completion_tokens" for an
+	// OpenAI upstream.
+	OutputLimitField string
+}
+
+// Declared request forms, spelled as config.Capabilities spells them.
+const (
+	thinkingFormAdaptive = "adaptive"
+	thinkingFormManual   = "manual"
+	thinkingFormNone     = "none"
+
+	outputLimitMaxTokens           = "max_tokens"
+	outputLimitMaxCompletionTokens = "max_completion_tokens"
+)
+
+// thinkingFormFor resolves the thinking form for an Anthropic upstream model:
+// the declared form when there is one, otherwise the model-name rule.
+func (o *RequestOptions) thinkingFormFor(model string) string {
+	switch o.ThinkingForm {
+	case thinkingFormAdaptive, thinkingFormManual, thinkingFormNone:
+		return o.ThinkingForm
+	}
+	if usesAdaptiveThinking(model) {
+		return thinkingFormAdaptive
+	}
+	return thinkingFormManual
+}
+
+// dropsSamplingParams reports whether temperature and top_p must be left out
+// of a request to an Anthropic upstream model.
+func (o *RequestOptions) dropsSamplingParams(model string) bool {
+	if o.SamplingParams != nil {
+		return !*o.SamplingParams
+	}
+	return rejectsSamplingParams(model)
+}
+
+// takesMaxCompletionTokens reports whether an OpenAI upstream model takes
+// max_completion_tokens instead of max_tokens.
+func (o *RequestOptions) takesMaxCompletionTokens(model string) bool {
+	switch o.OutputLimitField {
+	case outputLimitMaxCompletionTokens:
+		return true
+	case outputLimitMaxTokens:
+		return false
+	}
+	return usesMaxCompletionTokens(model)
 }
 
 func (o *RequestOptions) orEmpty() *RequestOptions {
@@ -104,7 +161,7 @@ func (o *RequestOptions) orEmpty() *RequestOptions {
 
 // TranslateRequest translates an inference request JSON body from fromDialect into
 // toDialect, setting the upstream model name. opts supplies the target model's
-// declared thinking levels (see RequestOptions); nil uses defaults.
+// declared thinking levels and request forms (see RequestOptions); nil uses defaults.
 func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel string, opts *RequestOptions) ([]byte, error) {
 	switch {
 	case fromDialect == OpenAI && toDialect == Anthropic:
