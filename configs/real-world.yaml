@@ -266,6 +266,13 @@ virtual_providers:
 
       coder:
         type: complex
+        # Publish capabilities on /v1/models + the dashboard from the "large"
+        # class target (qwen3.8-flash-next, where the long-context coding work
+        # this endpoint mostly serves lands). Complex models deliberately do
+        # NOT inherit by default — classes[0] would make YAML class order
+        # load-bearing — so opt in explicitly here. Advisory only: routing
+        # still capability-checks each concrete target fail-open.
+        capabilities_from: large
         # The classifier is called in its own provider's dialect, whatever the client speaks:
         # the TypeSafe choice question for the primary, the chat classifier prompt for the
         # OpenRouter fallback.
