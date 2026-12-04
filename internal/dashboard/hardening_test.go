@@ -847,6 +847,36 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		}
 	})
 
+	// A model known to have no reasoning support cannot declare thinking levels:
+	// flagging a gap there would be un-clearable noise for operators.
+	t.Run("missingCapabilities skips thinking_levels when reasoning is off", func(t *testing.T) {
+		no, yes := false, true
+		off := missingCapabilities("openai", &config.Capabilities{Reasoning: &no})
+		for _, g := range off {
+			if g.Name == "thinking_levels" {
+				t.Fatalf("reasoning:false must not report a thinking_levels gap: %+v", off)
+			}
+		}
+		// Unknown or true reasoning still reports it when unset.
+		trueCaps := missingCapabilities("openai", &config.Capabilities{Reasoning: &yes})
+		found := false
+		for _, g := range trueCaps {
+			if g.Name == "thinking_levels" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("reasoning:true with unset levels must report the gap: %+v", trueCaps)
+		}
+		// Reasoning set but off does clear it even though other fields are unset.
+		offFull := missingCapabilities("openai", &config.Capabilities{Reasoning: &no, Vision: &no})
+		for _, g := range offFull {
+			if g.Name == "thinking_levels" {
+				t.Fatalf("reasoning:false must suppress the gap regardless of other attrs: %+v", offFull)
+			}
+		}
+	})
+
 	t.Run("0-hit failing alias stays visible and enters Health.Models", func(t *testing.T) {
 		srv := fakeProvider(t, `{"data":[{"id":"unrelated-model"}]}`)
 		cfg := &config.Config{

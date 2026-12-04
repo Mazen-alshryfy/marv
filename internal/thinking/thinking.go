@@ -83,18 +83,17 @@ func sortByRank(levels []string) {
 // ties broken upward — a user who asks for high on a model supporting
 // {medium, xhigh} probably wants xhigh, not medium (owner decision, 2026-12-05).
 //
-// "none" is never a mapping target: omitting thinking is a request-level
-// decision, not a downgrade between thinking levels.
+// "none" is neither a mapping source nor a target: asking for no thinking is a
+// request-level decision that mapping must never reverse, and no supported
+// level is ever selected as a replacement for it.
 //
 // It returns requested unchanged with changed=false when supported is empty,
-// requested is empty or not a canonical level (an unknown effort string is
-// the caller's problem to drop or forward), or requested is already supported.
+// requested is empty, is "none", or is not a canonical level (an unknown effort
+// string is the caller's problem to drop or forward), or when requested is
+// already in supported.
 func Map(requested string, supported []string) (effective string, changed bool) {
 	r := normalize(requested)
 	rr, ok := ranks[r]
-	// An explicit "none" asks for no thinking: omitting thinking is a request-level
-	// decision, so it is never mapped either way — not into an active level here,
-	// and (above the loop) no supported level ever targets it.
 	if !ok || r == "none" || len(supported) == 0 {
 		return requested, false
 	}

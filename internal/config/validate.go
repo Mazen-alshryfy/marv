@@ -393,13 +393,15 @@ func ValidateCapabilityLevels(path string, caps *Capabilities) []error {
 	if err != nil {
 		return []error{fmt.Errorf("%s: %w", path, err)}
 	}
-	caps.ThinkingLevels = normalized
-	switch {
-	case len(normalized) == 0:
+	// Side-effect free on every failure path: caps keeps its original slice so a
+	// rejected struct stays byte-for-byte rejected (and re-validating it reproduces
+	// the same errors). Only an accepted set replaces the raw YAML text.
+	if len(normalized) == 0 {
 		return []error{fmt.Errorf("%s: thinking_levels must not be empty (omit it to leave the level set unknown)", path)}
 	}
 	for _, l := range normalized {
 		if l != "none" {
+			caps.ThinkingLevels = normalized
 			return nil
 		}
 	}

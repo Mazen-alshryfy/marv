@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -126,5 +127,33 @@ func TestThinkingLevelsJSONKey(t *testing.T) {
 	b2, _ := json.Marshal(&Capabilities{Reasoning: &yes})
 	if got := string(b2); strings.Contains(got, "thinking_levels") {
 		t.Fatalf("unset levels must be omitted, got %s", got)
+	}
+}
+
+// Validation is side-effect free on failure: an in-memory struct that fails
+// keeps its raw slice, so re-validating it reproduces the same errors instead
+// of silently passing (Normalize would nil out []string{}).
+func TestValidateCapabilityLevelsSideEffectFreeOnFailure(t *testing.T) {
+	empty := &Capabilities{ThinkingLevels: []string{}}
+	if errs := ValidateCapabilityLevels("p", empty); len(errs) != 1 || len(empty.ThinkingLevels) != 0 {
+		t.Fatalf("empty set: errs=%v, caps=%#v", errs, empty.ThinkingLevels)
+	}
+	if again := ValidateCapabilityLevels("p", empty); len(again) != 1 {
+		t.Fatalf("second validation must fail identically, got: %v", again)
+	}
+	noneOnly := &Capabilities{ThinkingLevels: []string{"NONE"}}
+	if errs := ValidateCapabilityLevels("p", noneOnly); len(errs) != 1 ||
+		len(noneOnly.ThinkingLevels) != 1 || noneOnly.ThinkingLevels[0] != "NONE" {
+		t.Fatalf("none-only set: errs=%v, caps=%q", errs, noneOnly.ThinkingLevels)
+	}
+	if again := ValidateCapabilityLevels("p", noneOnly); len(again) != 1 {
+		t.Fatalf("second validation must fail identically, got: %v", again)
+	}
+	okCaps := &Capabilities{ThinkingLevels: []string{" XHIGH ", "low", "xhigh"}}
+	if errs := ValidateCapabilityLevels("p", okCaps); len(errs) != 0 {
+		t.Fatalf("valid set rejected: %v", errs)
+	}
+	if want := []string{"low", "xhigh"}; !reflect.DeepEqual(okCaps.ThinkingLevels, want) {
+		t.Fatalf("accepted set not normalized in place: %q", okCaps.ThinkingLevels)
 	}
 }
