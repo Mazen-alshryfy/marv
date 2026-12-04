@@ -27,11 +27,19 @@
 #      never by an alias name; skipped entirely with
 #      `embedded_capabilities: false` on the provider)
 #   2. Provider default_capabilities
-#   3. Runtime-discovered metadata (llama.cpp /props, vLLM /v1/models max_model_len)
+#   3. Runtime-discovered metadata (llama.cpp /props, vLLM /v1/models
+#      max_model_len, Anthropic /v1/models limits+capabilities, OpenRouter
+#      model-list context/completion/modalities/parameters)
 #   4. Per-model config overrides (providers.<id>.models.<model>.capabilities)
 # The table's token limits are dropped as a set when the provider is
 # `local: true` or when any higher layer sets any token limit, so limits from
 # different sources are never mixed.
+#
+# Anthropic and OpenRouter entries are kept even where their own API now
+# reports the same fields at runtime: discovery (layer 3) outranks this table
+# (layer 1), so against a provider talking to the first-party APIs directly the
+# rows are inert, while gateways fronting those vendors without passing the
+# fields through still get values from here.
 #
 # Hosted-vendor rows (Anthropic, OpenAI, Google) are only for models the vendor
 # currently serves under that ID on its own first-party API. Retired, shut-down
