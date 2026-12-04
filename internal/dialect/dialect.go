@@ -32,8 +32,21 @@ func (e *UpstreamError) Error() string {
 	return fmt.Sprintf("upstream stream error (%s): %s", e.Type, e.Message)
 }
 
+// untranslatable builds an ErrUntranslatable. Its text reaches the client, so callers
+// name only the unsupported feature (a block or part type via featureName), never
+// request content such as text, tool names or data.
 func untranslatable(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrUntranslatable, fmt.Sprintf(format, args...))
+}
+
+// featureName quotes a client-supplied type name for an error message, bounded so an
+// arbitrary string in a type field is not echoed back at length.
+func featureName(s string) string {
+	const max = 40
+	if len(s) > max {
+		s = s[:max] + "..."
+	}
+	return fmt.Sprintf("%q", s)
 }
 
 const (

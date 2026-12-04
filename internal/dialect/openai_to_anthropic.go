@@ -449,10 +449,10 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string) ([]byte, error)
 	if len(out.Tools) > 0 {
 		out.ToolChoice = translateOpenAIToolChoice(toolChoiceRaw, in.ParallelToolCalls, true)
 		if out.ToolChoice != nil && out.ToolChoice.Type == "tool" && !toolNames[out.ToolChoice.Name] {
-			return nil, untranslatable("tool_choice names %q, which is not among the translatable tools", out.ToolChoice.Name)
+			return nil, untranslatable("tool_choice names a tool that is not among the translatable tools")
 		}
 	} else if tc := translateOpenAIToolChoice(toolChoiceRaw, nil, false); tc != nil && tc.Type == "tool" {
-		return nil, untranslatable("tool_choice names %q but no translatable tools were given", tc.Name)
+		return nil, untranslatable("tool_choice names a tool but no translatable tools were given")
 	}
 
 	// Reasoning / extended thinking
@@ -683,7 +683,7 @@ func openAIContentToAnthropicBlocks(raw json.RawMessage) ([]anthropicContentBloc
 				}
 				out = append(out, anthropicContentBlock{Type: "image", Source: src})
 			default:
-				return nil, untranslatable("content part type %q has no Anthropic equivalent", p.Type)
+				return nil, untranslatable("content part type %s has no Anthropic equivalent", featureName(p.Type))
 			}
 		}
 		return out, nil

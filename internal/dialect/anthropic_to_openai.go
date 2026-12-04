@@ -62,7 +62,7 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 			continue
 		}
 		if trimmed[0] != '[' {
-			return nil, fmt.Errorf("unexpected anthropic content JSON shape in role %q", msg.Role)
+			return nil, fmt.Errorf("unexpected anthropic content JSON shape in role %s", featureName(msg.Role))
 		}
 
 		var blocks []anthropicContentBlock
@@ -100,14 +100,14 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 				case "image":
 					url := anthropicImageToOpenAIURL(b.Source)
 					if url == "" {
-						return nil, untranslatable("image source type %q has no OpenAI equivalent", imageSourceType(b.Source))
+						return nil, untranslatable("image source type %s has no OpenAI equivalent", featureName(imageSourceType(b.Source)))
 					}
 					userParts = append(userParts, openAIContentPart{
 						Type:     "image_url",
 						ImageURL: &openAIImageURL{URL: url},
 					})
 				default:
-					return nil, untranslatable("user content block type %q has no OpenAI equivalent", b.Type)
+					return nil, untranslatable("user content block type %s has no OpenAI equivalent", featureName(b.Type))
 				}
 			}
 			outMsgs = append(outMsgs, toolResults...)
@@ -159,7 +159,7 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 				case "redacted_thinking":
 					// Opaque encrypted reasoning: meaningless to another provider.
 				default:
-					return nil, untranslatable("assistant content block type %q has no OpenAI equivalent", b.Type)
+					return nil, untranslatable("assistant content block type %s has no OpenAI equivalent", featureName(b.Type))
 				}
 			}
 			var content any
@@ -250,7 +250,7 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 			found = found || t.Function.Name == in.ToolChoice.Name
 		}
 		if !found {
-			return nil, untranslatable("tool_choice names %q, which is not among the translatable tools", in.ToolChoice.Name)
+			return nil, untranslatable("tool_choice names a tool that is not among the translatable tools")
 		}
 	}
 	if in.ToolChoice != nil && len(out.Tools) > 0 {
@@ -515,12 +515,12 @@ func anthropicToolResultToOpenAI(content any) (string, []openAIContentPart, erro
 				}
 				url := anthropicImageToOpenAIURL(&src)
 				if url == "" {
-					return "", nil, untranslatable("tool_result image source type %q has no OpenAI equivalent", src.Type)
+					return "", nil, untranslatable("tool_result image source type %s has no OpenAI equivalent", featureName(src.Type))
 				}
 				images = append(images, openAIContentPart{Type: "image_url", ImageURL: &openAIImageURL{URL: url}})
 				parts = append(parts, "[image returned by the tool; attached in the next user message]")
 			default:
-				return "", nil, untranslatable("tool_result content type %q has no OpenAI equivalent", t)
+				return "", nil, untranslatable("tool_result content type %s has no OpenAI equivalent", featureName(t))
 			}
 		}
 		return strings.Join(parts, "\n"), images, nil

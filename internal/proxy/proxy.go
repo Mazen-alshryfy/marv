@@ -326,9 +326,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	var lastRespDialect string
 	var lastBreakerBlocked bool
 	var lastBreakerRetryAfter time.Duration
-	// lastTranslateErr holds the most recent request-translation failure; it is reported
-	// as a 400 only if every candidate failed that way or was skipped.
+	// A request-translation failure is the caller's problem only if no candidate failed
+	// for a retryable reason. It therefore never displaces a retryable lastErr (transport
+	// error, TTFT timeout, breaker block, ...), which keeps its 502/503/504; the 400 is
+	// returned only when lastErr is still a translation failure at the end.
+	// translateClientMsg is the client-facing text: dialect pair and reason, no IDs.
 	var lastTranslateErr error
+	var translateClientMsg string
+	var lastNoTranslationErr error // candidate skipped: no translation path to its dialect
 	prevCandidateID := ""
 	attempts := 0
 
@@ -378,6 +383,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			upstreamDialect = cand.ProviderCfg.Dialect
 			if !dialect.CanTranslate(clientDialect, upstreamDialect) {
 				lastErr = fmt.Errorf("cross-dialect translation (%s -> %s) unsupported for %s", clientDialect, upstreamDialect, cand.CanonicalID)
+				lastNoTranslationErr = lastErr
 				continue
 			}
 			upstreamPath = dialect.EndpointPath(upstreamDialect)
@@ -393,8 +399,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if rewriteErr != nil {
 				// Specific to this candidate's dialect: a later candidate (possibly one that
 				// speaks the client's dialect natively) may still take the request unchanged.
-				lastTranslateErr = fmt.Errorf("failed to translate %s request to %s for %s: %w", clientDialect, upstreamDialect, cand.CanonicalID, rewriteErr)
-				lastErr = lastTranslateErr
+				if lastErr == nil || lastErr == lastTranslateErr || lastErr == lastNoTranslationErr {
+					lastErr = fmt.Errorf("failed to translate %s request to %s for %s: %w", clientDialect, upstreamDialect, cand.CanonicalID, rewriteErr)
+					lastTranslateErr = lastErr
+					translateClientMsg = fmt.Sprintf("failed to translate %s request to %s: %v", clientDialect, upstreamDialect, rewriteErr)
+				}
 				continue
 			}
 		} else {
@@ -868,13 +877,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	}
 
 	if lastErr != nil && lastErr == lastTranslateErr {
-		// The last candidate could not be sent the request at all, and no candidate produced
-		// an upstream response to relay: report the translation failure as a bad request.
+		// Every attempted candidate failed translation (or was skipped) and none produced an
+		// upstream response: the request itself is the problem. The record keeps the
+		// candidate's canonical ID; the client gets only the dialect pair and reason.
 		rec.StatusCode = http.StatusBadRequest
 		rec.Error = lastErr.Error()
 		rec.DurationMs = time.Since(start).Milliseconds()
 		s.telemetry.RecordDecision(rec)
-		writeJSONError(w, http.StatusBadRequest, lastErr.Error())
+		writeJSONError(w, http.StatusBadRequest, translateClientMsg)
 		return
 	}
 

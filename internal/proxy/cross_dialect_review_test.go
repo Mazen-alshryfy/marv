@@ -297,3 +297,137 @@ providers:
 		t.Fatalf("expected a clean 200, got %d (%q)", rec.StatusCode, rec.Error)
 	}
 }
+
+// modelsOnlyUpstream serves /v1/models and hands inference requests to infer.
+func modelsOnlyUpstream(t *testing.T, model string, infer http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"` + model + `"}]}`))
+			return
+		}
+		infer(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestCrossDialectUntranslatableDoesNotMaskRetryableFailure(t *testing.T) {
+	// A native Anthropic candidate that would accept the request fails for a retryable
+	// reason; the only other candidate cannot be sent the request. The client must see the
+	// retryable failure (504 / 502), not a 400 blaming its request.
+	stall := modelsOnlyUpstream(t, "c", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		// Drain the body so the server notices the client hanging up.
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	})
+	hangup := modelsOnlyUpstream(t, "c", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	})
+	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`)
+	srv, tel := newReviewTestServer(t, `
+version: 1
+server:
+  allow_anonymous: true
+  timeouts:
+    ttft: 60ms
+    ttft_per_1k_tokens: 0ms
+providers:
+  stall:
+    type: anthropic
+    base_url: `+stall.URL+`
+    keys: ["k"]
+    passthrough: ["c"]
+  hangup:
+    type: anthropic
+    base_url: `+hangup.URL+`
+    keys: ["k"]
+    passthrough: ["c"]
+  oai:
+    type: openai
+    base_url: `+oai.URL+`
+    passthrough: ["m"]
+virtual_providers:
+  virtual:
+    models:
+      slow_then_untranslatable:
+        type: simple
+        route:
+          target: stall/c
+          fallbacks:
+            - target: oai/m
+              weight: 100
+      down_then_untranslatable:
+        type: simple
+        route:
+          target: hangup/c
+          fallbacks:
+            - target: oai/m
+              weight: 100
+`)
+	doc := `"max_tokens":8,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBER"}}]}]}`
+
+	resp, body := postJSON(t, srv.URL+"/v1/messages", `{"model":"virtual/slow_then_untranslatable","stream":true,`+doc)
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("TTFT timeout then untranslatable: expected 504, got %d %s", resp.StatusCode, body)
+	}
+	resp, body = postJSON(t, srv.URL+"/v1/messages", `{"model":"virtual/down_then_untranslatable",`+doc)
+	if resp.StatusCode != http.StatusBadGateway || strings.Contains(body, "translate") {
+		t.Fatalf("transport error then untranslatable: expected the transport 502, got %d %s", resp.StatusCode, body)
+	}
+	if rec := tel.RingBuffer().Recent(1)[0]; rec.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected the record to carry the transport 502, got %d (%q)", rec.StatusCode, rec.Error)
+	}
+}
+
+func TestCrossDialectUntranslatableClientMessageHidesInternals(t *testing.T) {
+	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`)
+	srv, tel := newReviewTestServer(t, `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  oai:
+    type: openai
+    base_url: `+oai.URL+`
+    passthrough: ["m"]
+`)
+	// tool_choice names a tool that only exists as a dropped server tool.
+	resp, body := postJSON(t, srv.URL+"/v1/messages", `{"model":"oai/m","max_tokens":8,
+		"tools":[{"type":"web_search_20250305","name":"secret_tool_name"}],
+		"tool_choice":{"type":"tool","name":"secret_tool_name"},
+		"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d %s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, "oai/m") || strings.Contains(body, "secret_tool_name") {
+		t.Fatalf("client message echoes internal IDs or request content: %s", body)
+	}
+	if !strings.Contains(body, "anthropic request to openai") || !strings.Contains(body, "tool_choice") {
+		t.Fatalf("client message should name the dialect pair and the reason: %s", body)
+	}
+	if rec := tel.RingBuffer().Recent(1)[0]; !strings.Contains(rec.Error, "oai/m") {
+		t.Fatalf("decision record should keep the canonical ID, got %q", rec.Error)
+	}
+
+	// An unsupported type is named, but bounded.
+	long := strings.Repeat("x", 500)
+	_, body = postJSON(t, srv.URL+"/v1/messages", `{"model":"oai/m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"`+long+`"}]}]}`)
+	if strings.Contains(body, long) || !strings.Contains(body, "content block type") {
+		t.Fatalf("unsupported type should be named but bounded: %s", body)
+	}
+}
