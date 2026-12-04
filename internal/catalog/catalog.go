@@ -1245,22 +1245,16 @@ func parsePromSampleLine(line string) (name string, val float64, ok bool) {
 	return name, f, true
 }
 
+// parseModelsResponse decodes a /v1/models-shaped list from any upstream marv
+// polls. The entry union and the lenient, per-field decoding rules live in
+// vendor_model_lists.go (issue #34): optional vendor metadata may never fail
+// discovery, so a foreign shape under these keys degrades one field, not the
+// provider. vLLM's max_model_len keeps its original strictly typed decode.
 func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {
-	if looksLikeOpenRouterModelsList(body) {
-		return parseOpenRouterModelsResponse(body)
-	}
 	var envelope struct {
-		Data []struct {
-			ID          string `json:"id"`
-			MaxModelLen int    `json:"max_model_len"` // vLLM field
-			// Anthropic Models API fields (issue #34); absent on other
-			// openai-dialect servers, where the mapping below stays inert.
-			MaxInputTokens *int                        `json:"max_input_tokens"`
-			MaxTokens      *int                        `json:"max_tokens"`
-			Capabilities   *anthropicModelCapabilities `json:"capabilities"`
-		} `json:"data"`
-		HasMore bool   `json:"has_more"`
-		LastID  string `json:"last_id"`
+		Data    []modelListEntry `json:"data"`
+		HasMore bool             `json:"has_more"`
+		LastID  string           `json:"last_id"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, false, "", err
@@ -1270,10 +1264,9 @@ func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMo
 		if item.ID == "" {
 			continue
 		}
-		caps := anthropicVLLMCaps(item.MaxModelLen, item.MaxInputTokens, item.MaxTokens, item.Capabilities)
 		out[item.ID] = &discoveredModel{
 			upstreamID:   item.ID,
-			capabilities: caps,
+			capabilities: vendorEntryCaps(item),
 		}
 		lastID = item.ID
 	}
@@ -1281,80 +1274,6 @@ func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMo
 		lastID = envelope.LastID
 	}
 	return out, envelope.HasMore, lastID, nil
-}
-
-// anthropicVLLMCaps maps one /v1/models entry from either shape into
-// capabilities, leaving fields nil wherever the response does not state them:
-//
-//   - vLLM max_model_len -> ContextWindow + MaxInputTokens (a local server's
-//     served window IS its input maximum);
-//   - Anthropic max_input_tokens -> ContextWindow + MaxInputTokens (the API
-//     defines it as "maximum input context window size"; there is no separate
-//     window figure to keep apart);
-//   - Anthropic max_tokens -> MaxOutputTokens. This is the synchronous Messages
-//     limit; the Batch API publishes a different output limit and marv does not
-//     proxy batches (issue #34 note);
-//   - Anthropic capabilities.image_input / structured_outputs / thinking
-//     .supported -> Vision / StructuredOutputs / Reasoning. Tools is deliberately
-//     unmapped: the Models API states no tools capability, so it stays unknown
-//     here and comes from the embedded table or config.
-func anthropicVLLMCaps(maxModelLen int, anthropicMaxIn, anthropicMaxOut *int, capsObj *anthropicModelCapabilities) *config.Capabilities {
-	caps := &config.Capabilities{}
-	if n := maxModelLen; n > 0 {
-		v := n
-		caps.ContextWindow = &v
-		caps.MaxInputTokens = &v
-	} else if anthropicMaxIn != nil && *anthropicMaxIn > 0 {
-		v := *anthropicMaxIn
-		caps.ContextWindow = &v
-		caps.MaxInputTokens = &v
-	}
-	if anthropicMaxOut != nil && *anthropicMaxOut > 0 {
-		v := *anthropicMaxOut
-		caps.MaxOutputTokens = &v
-	}
-	if capsObj != nil {
-		if capsObj.ImageInput != nil {
-			v := capsObj.ImageInput.Supported
-			caps.Vision = &v
-		}
-		if capsObj.StructuredOutputs != nil {
-			v := capsObj.StructuredOutputs.Supported
-			caps.StructuredOutputs = &v
-		}
-		if capsObj.Thinking != nil {
-			v := capsObj.Thinking.Supported
-			caps.Reasoning = &v
-		}
-		if capsObj.Effort != nil && capsObj.Effort.Supported {
-			e := capsObj.Effort
-			var candidates []string
-			if e.Low != nil && e.Low.Supported {
-				candidates = append(candidates, "low")
-			}
-			if e.Medium != nil && e.Medium.Supported {
-				candidates = append(candidates, "medium")
-			}
-			if e.High != nil && e.High.Supported {
-				candidates = append(candidates, "high")
-			}
-			if e.XHigh != nil && e.XHigh.Supported {
-				candidates = append(candidates, "xhigh")
-			}
-			if e.Max != nil && e.Max.Supported {
-				candidates = append(candidates, "max")
-			}
-			if levels := canonicalThinkingLevels(candidates); len(levels) > 0 {
-				caps.ThinkingLevels = levels
-			}
-		}
-	}
-	if caps.ContextWindow == nil && caps.MaxInputTokens == nil && caps.MaxOutputTokens == nil &&
-		caps.Vision == nil && caps.StructuredOutputs == nil && caps.Reasoning == nil &&
-		len(caps.ThinkingLevels) == 0 {
-		return nil
-	}
-	return caps
 }
 
 // ParseRetryAfter parses an HTTP Retry-After value (integer seconds or HTTP-date)

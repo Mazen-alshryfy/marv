@@ -10,6 +10,8 @@ import (
 	"github.com/mwpastore/marv/internal/config"
 )
 
+func ptr[T any](v T) *T { return &v }
+
 func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	body := []byte(`{"data":[
 	  {"id":"claude-opus-5-5","type":"model","max_input_tokens":1000000,"max_tokens":128000,
@@ -19,6 +21,8 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	  {"id":"claude-legacy-text","max_input_tokens":200000,"max_tokens":null,
 	   "capabilities":{"image_input":{"supported":false},"thinking":{"supported":false},
 	     "effort":{"supported":false,"high":{"supported":true}}}},
+	  {"id":"claude-nuanced-verdicts",
+	   "capabilities":{"image_input":{},"structured_outputs":{"supported":null},"thinking":{"supported":true}}},
 	  {"id":"claude-plain"},
 	  {"id":"","max_input_tokens":5}
 	],"has_more":true,"last_id":"claude-plain"}`)
@@ -30,8 +34,8 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	if !hasMore || lastID != "claude-plain" {
 		t.Fatalf("pagination fields changed: hasMore=%v lastID=%q", hasMore, lastID)
 	}
-	if len(models) != 3 {
-		t.Fatalf("expected 3 models (empty ID skipped), got %d", len(models))
+	if len(models) != 4 {
+		t.Fatalf("expected 4 models (empty ID skipped), got %d", len(models))
 	}
 
 	full := models["claude-opus-5-5"].capabilities
@@ -67,14 +71,84 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 		t.Fatalf("gated effort must not yield levels, got %v", textOnly.ThinkingLevels)
 	}
 
+	// An object present WITHOUT a verdict ({}, {"supported":null}) states
+	// nothing and must not become a known false.
+	nuanced := models["claude-nuanced-verdicts"].capabilities
+	if nuanced == nil || nuanced.Vision != nil || nuanced.StructuredOutputs != nil {
+		t.Fatalf("present-without-verdict must stay nil, got %+v", nuanced)
+	}
+	if nuanced.Reasoning == nil || !*nuanced.Reasoning {
+		t.Fatalf("stated thinking.supported=true must map, got %+v", nuanced)
+	}
+
 	// A bare ID with nothing stated yields no capabilities at all.
 	if models["claude-plain"].capabilities != nil {
 		t.Fatalf("expected nil capabilities for bare model, got %+v", models["claude-plain"].capabilities)
 	}
 }
 
-// live-shaped OpenRouter entry subset: multimodal+reasoning, text-only, and a
-// minimal entry missing every optional object.
+// The exact reproduction set from PR #72 review: generically named keys under
+// foreign shapes must degrade the field, never fail discovery for the provider.
+func TestParseModelsResponseForeignShapesDegradeFieldOnly(t *testing.T) {
+	bodies := []string{
+		`{"data":[{"id":"m","capabilities":["chat","vision"]}]}`,
+		`{"data":[{"id":"m","capabilities":"chat"}]}`,
+		`{"data":[{"id":"m","max_tokens":"4096"}]}`,
+		`{"data":[{"id":"m","max_tokens":4096.0}]}`,
+		`{"data":[{"id":"m","max_input_tokens":1e6}]}`,
+		`{"data":[{"id":"m","max_input_tokens":10.5}]}`,
+		`{"data":[{"id":"m","architecture":"transformer"}]}`,
+		`{"data":[{"id":"m","context_length":"32768"}]}`,
+		`{"data":[{"id":"m","supported_parameters":"tools"}]}`,
+		`{"data":[{"id":"m","reasoning":true}]}`,
+		`{"data":[{"id":"m","top_provider":"none"},{"id":"n","context_length":100}]}`,
+		`{"data":[{"id":"m","capabilities":{"image_input":"yes","thinking":{"supported":"maybe"},"effort":7}}]}`,
+	}
+	for _, body := range bodies {
+		models, _, _, err := parseModelsResponse([]byte(body))
+		if err != nil {
+			t.Errorf("foreign shape failed discovery: %v\nbody: %s", err, body)
+			continue
+		}
+		if _, ok := models["m"]; !ok && !strings.Contains(body, `"id":""`) {
+			t.Errorf("entry lost to foreign shape: %s", body)
+		}
+		for id, m := range models {
+			if m == nil || (m.capabilities != nil && m.capabilities.ContextWindow != nil && *m.capabilities.ContextWindow <= 0) {
+				t.Errorf("%s: non-positive window leaked for %q", body, id)
+			}
+		}
+	}
+
+	// Integral floats and exponent notation ARE accepted numbers.
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"floaty","max_tokens":4096.0},
+	  {"id":"sci","max_input_tokens":1e6}
+	]}`))
+	if err != nil {
+		t.Fatalf("integral-number decode failed: %v", err)
+	}
+	if c := models["floaty"].capabilities; c == nil || c.MaxOutputTokens == nil || *c.MaxOutputTokens != 4096 {
+		t.Errorf("max_tokens 4096.0 should map to 4096, got %+v", models["floaty"].capabilities)
+	}
+	if c := models["sci"].capabilities; c == nil || c.MaxInputTokens == nil || *c.MaxInputTokens != 1000000 {
+		t.Errorf("max_input_tokens 1e6 should map to 1000000, got %+v", models["sci"].capabilities)
+	}
+
+	// A malformed sibling inside capabilities does not sink its siblings.
+	models, _, _, err = parseModelsResponse([]byte(
+		`{"data":[{"id":"mixed","capabilities":{"image_input":"yes","thinking":{"supported":true}}}]}`))
+	if err != nil {
+		t.Fatalf("malformed sibling failed: %v", err)
+	}
+	c := models["mixed"].capabilities
+	if c == nil || c.Vision != nil || c.Reasoning == nil || !*c.Reasoning {
+		t.Fatalf("good sibling lost to bad one: %+v", c)
+	}
+}
+
+// live-shaped OpenRouter entry subset: multimodal+reasoning, text-only, a
+// window/top_provider disagreement, and a minimal entry missing everything.
 const openRouterFixture = `{"data":[
   {"id":"qwen/qwen4-35b-a3b","canonical_slug":"qwen/qwen4-35b-a3b-20261203","created":1796350868,
    "context_length":1048576,
@@ -86,27 +160,11 @@ const openRouterFixture = `{"data":[
    "architecture":{"input_modalities":["text"]},
    "top_provider":{"context_length":32768,"max_completion_tokens":8192},
    "supported_parameters":["temperature","stop"]},
+  {"id":"deepseek/deepseek-chat","context_length":163840,
+   "architecture":{"input_modalities":["text"]},
+   "top_provider":{"context_length":128000,"max_completion_tokens":16000}},
   {"id":"bare/entry"}
 ]}`
-
-func TestLooksLikeOpenRouterModelsList(t *testing.T) {
-	if !looksLikeOpenRouterModelsList([]byte(openRouterFixture)) {
-		t.Fatal("live-shaped OpenRouter list not recognized")
-	}
-	for name, body := range map[string]string{
-		"openai-style":    `{"object":"list","data":[{"id":"gpt-4o","owned_by":"openai"}]}`,
-		"vllm-style":      `{"data":[{"id":"qwen3-27b","max_model_len":65536}]}`,
-		"anthropic-style": `{"data":[{"id":"claude-opus-5-5"}],"has_more":false}`,
-		"empty-data":      `{"data":[]}`,
-		"not-an-envelope": `{"models":[{"name":"jev-latest"}]}`,
-		"garbage":         `not json`,
-		"type-safe-shape": `{"data":[{"id":"x","max_model_len":1}]}`,
-	} {
-		if looksLikeOpenRouterModelsList([]byte(body)) {
-			t.Errorf("%s list misdetected as OpenRouter", name)
-		}
-	}
-}
 
 func TestParseOpenRouterModelsResponseMapping(t *testing.T) {
 	models, hasMore, _, err := parseModelsResponse([]byte(openRouterFixture))
@@ -116,17 +174,21 @@ func TestParseOpenRouterModelsResponseMapping(t *testing.T) {
 	if hasMore {
 		t.Fatal("OpenRouter lists are single-page; hasMore must be false")
 	}
-	if len(models) != 3 {
-		t.Fatalf("expected 3 models, got %d", len(models))
+	if len(models) != 4 {
+		t.Fatalf("expected 4 models, got %d", len(models))
 	}
 
 	rich := models["qwen/qwen4-35b-a3b"].capabilities
-	if rich == nil || rich.ContextWindow == nil || *rich.ContextWindow != 1048576 ||
-		rich.MaxOutputTokens == nil || *rich.MaxOutputTokens != 65536 {
-		t.Fatalf("unexpected limits: %+v", rich)
+	if rich == nil || rich.ContextWindow == nil || *rich.ContextWindow != 1048576 {
+		t.Fatalf("unexpected window: %+v", rich)
 	}
 	if rich.MaxInputTokens != nil {
-		t.Fatalf("max_input_tokens must never be derived from context - completion, got %d", *rich.MaxInputTokens)
+		t.Fatalf("max_input_tokens must never be derived, got %d", *rich.MaxInputTokens)
+	}
+	// max_completion_tokens describes one endpoint and is often synthesized;
+	// it must never become a hard reject limit.
+	if rich.MaxOutputTokens != nil {
+		t.Fatalf("top_provider.max_completion_tokens must NOT be mapped, got %d", *rich.MaxOutputTokens)
 	}
 	if rich.Vision == nil || !*rich.Vision || rich.Tools == nil || !*rich.Tools ||
 		rich.StructuredOutputs == nil || !*rich.StructuredOutputs || rich.Reasoning == nil || !*rich.Reasoning {
@@ -151,9 +213,38 @@ func TestParseOpenRouterModelsResponseMapping(t *testing.T) {
 		t.Fatalf("no reasoning object must leave thinking levels unset, got %v", textOnly.ThinkingLevels)
 	}
 
+	// Window comes from the model-wide top-level figure only; a disagreeing
+	// top_provider window must neither win nor mix sources, and its completion
+	// cap stays unmapped.
+	ds := models["deepseek/deepseek-chat"].capabilities
+	if ds == nil || ds.ContextWindow == nil || *ds.ContextWindow != 163840 || ds.MaxOutputTokens != nil {
+		t.Fatalf("window must come from top-level context_length: %+v", ds)
+	}
+
 	// A bare entry with nothing stated maps to no capabilities at all.
 	if models["bare/entry"].capabilities != nil {
 		t.Fatalf("expected nil capabilities for bare entry, got %+v", models["bare/entry"].capabilities)
+	}
+}
+
+// Mixed generic + OpenRouter-shaped entries in ONE list: interpretation is
+// per entry, so neither shape blinds the other.
+func TestParseModelsResponseMixedShapeEntries(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"local-model","max_model_len":65536},
+	  {"id":"vendor/model","context_length":131072,"supported_parameters":["tools"]}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	local := models["local-model"].capabilities
+	if local == nil || local.ContextWindow == nil || *local.ContextWindow != 65536 {
+		t.Fatalf("vLLM entry misrouted: %+v", local)
+	}
+	vendor := models["vendor/model"].capabilities
+	if vendor == nil || vendor.ContextWindow == nil || *vendor.ContextWindow != 131072 ||
+		vendor.Tools == nil || !*vendor.Tools {
+		t.Fatalf("OpenRouter-shaped entry after a plain one discovered nothing: %+v", vendor)
 	}
 }
 
@@ -184,10 +275,18 @@ func TestDiscoveredVendorCapsOverrideEmbeddedTable(t *testing.T) {
 
 func TestCatalogDiscoversAnthropicAndOpenRouterMetadata(t *testing.T) {
 	anthropicSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Vendor fields must survive BOTH pages of a paginated list.
+		if r.URL.Query().Get("after_id") == "" {
+			w.Write([]byte(`{"data":[
+			  {"id":"claude-opus-5-5","max_input_tokens":1000000,"max_tokens":128000,
+			   "capabilities":{"image_input":{"supported":true},"thinking":{"supported":true},
+			     "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true}}}}
+			],"has_more":true,"last_id":"claude-opus-5-5"}`))
+			return
+		}
 		w.Write([]byte(`{"data":[
-		  {"id":"claude-opus-5-5","max_input_tokens":1000000,"max_tokens":128000,
-		   "capabilities":{"image_input":{"supported":true},"thinking":{"supported":true},
-		     "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true}}}}
+		  {"id":"claude-sonnet-5-5","max_input_tokens":1000000,
+		   "capabilities":{"image_input":{"supported":true}}}
 		],"has_more":false}`))
 	}))
 	defer anthropicSrv.Close()
@@ -248,18 +347,33 @@ virtual_keys:
 		t.Fatalf("thinking_levels provenance = %+v, want discovery", src)
 	}
 
+	// Page 2 model: same treatment, its own stated fields only. The entry
+	// resolves against the embedded-table row for this ID (which still supplies
+	// tools et al.), so assert per-field provenance, not absence.
+	sonnet, ok := cat.Get("anthropic/claude-sonnet-5-5")
+	if !ok || sonnet.Status != StatusHealthy {
+		t.Fatalf("unexpected page-2 entry: %+v", sonnet)
+	}
+	if sonnet.Capabilities == nil || sonnet.Capabilities.ContextWindow == nil || *sonnet.Capabilities.ContextWindow != 1000000 {
+		t.Fatalf("page-2 window wrong: %+v", sonnet.Capabilities)
+	}
+	if src := sonnet.CapSources.Source("context_window"); src == nil || src.Kind != config.SourceDiscovery {
+		t.Fatalf("page-2 context_window provenance = %+v, want discovery", src)
+	}
+	if src := sonnet.CapSources.Source("tools"); src == nil || src.Kind != config.SourceEmbeddedTable {
+		t.Fatalf("page-2 tools provenance = %+v, want embedded_table (API states no tools capability)", src)
+	}
+
 	orModel, ok := cat.Get("openrouter/qwen/qwen4-35b-a3b")
 	if !ok || orModel.Status != StatusHealthy {
 		t.Fatalf("unexpected openrouter entry: %+v", orModel)
 	}
 	if orModel.Capabilities == nil || orModel.Capabilities.ContextWindow == nil || *orModel.Capabilities.ContextWindow != 1048576 ||
-		orModel.Capabilities.MaxOutputTokens == nil || *orModel.Capabilities.MaxOutputTokens != 65536 ||
-		orModel.Capabilities.Tools == nil || !*orModel.Capabilities.Tools {
+		orModel.Capabilities.Tools == nil || !*orModel.Capabilities.Tools ||
+		orModel.Capabilities.MaxOutputTokens != nil {
 		t.Fatalf("openrouter vendor metadata not discovered: %+v", orModel.Capabilities)
 	}
-	if src := orModel.CapSources.Source("max_output_tokens"); src == nil || src.Kind != config.SourceDiscovery {
-		t.Fatalf("max_output_tokens provenance = %+v, want discovery", src)
+	if src := orModel.CapSources.Source("context_window"); src == nil || src.Kind != config.SourceDiscovery {
+		t.Fatalf("context_window provenance = %+v, want discovery", src)
 	}
 }
-
-func ptr[T any](v T) *T { return &v }

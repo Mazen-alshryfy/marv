@@ -35,11 +35,13 @@
 # `local: true` or when any higher layer sets any token limit, so limits from
 # different sources are never mixed.
 #
-# Anthropic and OpenRouter entries are kept even where their own API now
-# reports the same fields at runtime: discovery (layer 3) outranks this table
-# (layer 1), so against a provider talking to the first-party APIs directly the
-# rows are inert, while gateways fronting those vendors without passing the
-# fields through still get values from here.
+# The Claude rows stay even though Anthropic's own /v1/models now reports many
+# of the same fields at runtime. Discovery (layer 3) outranks this table, but
+# per FIELD: a row still supplies `tools` (the Models API states no tools
+# capability), every field the API leaves unstated, and models it does not
+# list; only its token limits are dropped as a set when any higher layer sets
+# a limit. There are no OpenRouter rows in this table — that metadata comes
+# purely from runtime discovery.
 #
 # Hosted-vendor rows (Anthropic, OpenAI, Google) are only for models the vendor
 # currently serves under that ID on its own first-party API. Retired, shut-down
