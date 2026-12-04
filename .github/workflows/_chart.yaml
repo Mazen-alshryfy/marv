@@ -65,8 +65,11 @@ on:
         default: false
       helm-version:
         description: >-
-          Helm release to install. Pinned by checksum in the install step
-          below; changing this without changing the checksum fails the install.
+          Helm release to install. The single source of the version: the
+          install step below downloads this release and GPG-verifies it --
+          the signature comes from the GitHub release, the keys from the
+          KEYS file pinned at that same release tag -- and fails the job
+          if the tarball does not carry a good signature from one of them.
         type: string
         required: false
         default: 4.3.2
@@ -114,43 +117,71 @@ jobs:
           persist-credentials: true
 
       # ------------------------------------------------------------------
-      # Helm, pinned by version AND SHA-256: a pinned install
-      # beats the runner's drifting default, and an installer action would add
-      # third-party code to the chain without verifying anything. The runner
-      # image may ship a helm, but its version is whatever the image happens
-      # to carry this month -- and helm is what decides whether a chart
-      # version is legal and how it will later be ordered against other
-      # versions. That is not a thing to leave to the image.
+      # Helm, version-pinned and byte-verified by the project's own
+      # signature. A pinned install beats the runner's drifting default, and
+      # an installer action would add third-party code to the chain without
+      # verifying anything. The runner image may ship a helm, but its version
+      # is whatever the image happens to carry this month -- and helm is what
+      # decides whether a chart version is legal and how it will later be
+      # ordered against other versions. That is not a thing to leave to the
+      # image.
+      #
+      # The bytes: the tarball comes from get.helm.sh, and it must carry a
+      # GOOD GPG signature from a key listed in helm/helm's KEYS file at
+      # that release tag. The signature (.asc) is fetched from the GitHub
+      # release and KEYS from git content, so the bytes, the proof, and the
+      # key anchor all come from different places: a CDN compromise can serve
+      # poison plus a forged signature only if it can also forge a key that
+      # signed a public, reviewable tag of the helm repository. gpg runs
+      # against a throwaway keyring built from KEYS alone -- "good signature"
+      # means "signed by a key the project listed at that tag", which is the
+      # check, and the homedir's trustdb plays no part in it. That is the
+      # trade against the old design (a hand-copied sha256 plus a
+      # matching-version guard in this file): the pin was "these exact
+      # bytes", the check is "the project signed these bytes" -- and it is
+      # what lets Renovate move the helm-version default on its own, because
+      # no checksum lives in the repo any more for a bump to outlive.
       #
       # amd64 only, matching the repo's platform policy.
-      #
-      # To refresh the checksum:
-      #   curl -sSL https://get.helm.sh/helm-v<ver>-linux-amd64.tar.gz.sha256sum
       # ------------------------------------------------------------------
       - name: Install helm
         env:
           HELM_VERSION: ${{ inputs.helm-version }}
         run: |
           set -euo pipefail
-          case "$(uname -m)" in
-            x86_64)
-              arch=amd64
-              sum=d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 ;;
-            *)
-              echo "::error::No pinned helm checksum for architecture $(uname -m) (this repo is amd64-only)"
-              exit 1 ;;
-          esac
-          if [ "${HELM_VERSION}" != "4.3.2" ]; then
-            echo "::error::helm-version is ${HELM_VERSION} but the pinned checksum is for 4.3.2. Update both together."
+          if ! command -v gpg >/dev/null; then
+            echo "::error::gpg is required to verify the helm release, but the runner image does not carry it"
             exit 1
           fi
+          case "$(uname -m)" in
+            x86_64)
+              arch=amd64 ;;
+            *)
+              echo "::error::No verified helm tarball for architecture $(uname -m) (this repo is amd64-only)"
+              exit 1 ;;
+          esac
           tarball="helm-v${HELM_VERSION}-linux-${arch}.tar.gz"
           tmp="$(mktemp -d)"
           curl --fail --silent --show-error --location \
             --retry 3 --retry-connrefused \
             -o "${tmp}/${tarball}" \
             "https://get.helm.sh/${tarball}"
-          echo "${sum}  ${tmp}/${tarball}" | sha256sum --check --strict
+          curl --fail --silent --show-error --location \
+            --retry 3 --retry-connrefused \
+            -o "${tmp}/${tarball}.asc" \
+            "https://github.com/helm/helm/releases/download/v${HELM_VERSION}/${tarball}.asc"
+          curl --fail --silent --show-error --location \
+            --retry 3 --retry-connrefused \
+            -o "${tmp}/KEYS" \
+            "https://raw.githubusercontent.com/helm/helm/v${HELM_VERSION}/KEYS"
+          gnupg="${tmp}/gnupg"
+          mkdir -p "${gnupg}"
+          gpg --homedir "${gnupg}" --batch --import "${tmp}/KEYS" >/dev/null
+          if ! gpg --homedir "${gnupg}" --batch --verify \
+              "${tmp}/${tarball}.asc" "${tmp}/${tarball}"; then
+            echo "::error::The ${tarball} does not carry a good signature from a key listed in helm/helm's KEYS at v${HELM_VERSION}"
+            exit 1
+          fi
           mkdir -p "${HOME}/.local/bin"
           tar -xzf "${tmp}/${tarball}" -C "${tmp}"
           install -m 0755 "${tmp}/linux-${arch}/helm" "${HOME}/.local/bin/helm"
