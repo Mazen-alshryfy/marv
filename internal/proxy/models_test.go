@@ -660,3 +660,138 @@ virtual_providers:
 		check(exp.id+" (get)", body, exp.wantIn, exp.wantOut, exp.wantHasCaps)
 	}
 }
+
+func TestListModelsAnnotatesServingTierVariants(t *testing.T) {
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[
+				{"id":"google/gemini-2.5-pro"},
+				{"id":"google/gemini-2.5-pro:free"}
+			]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(cloudSrv.Close)
+
+	rawYAML := `
+version: 1
+providers:
+  aggregator:
+    type: openai-compatible
+    dialect: openai
+    local: false
+    base_url: ` + cloudSrv.URL + `
+    keys: ["agg-secret"]
+    passthrough:
+      - "*-2.5-pro"
+virtual_keys:
+  open:
+    name: Open
+    key: vk-open
+  variants-only:
+    name: Variants only
+    key: vk-variants
+    allowed_models: ["aggregator/*:free"]
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	srv := New(rt, cat, telemetry.New(cfg.Telemetry, nil))
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	t.Cleanup(dataSrv.Close)
+
+	listModels := func(key string) []map[string]any {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, dataSrv.URL+"/v1/models", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/models: status %d", resp.StatusCode)
+		}
+		var page struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+			t.Fatal(err)
+		}
+		return page.Data
+	}
+
+	// Unrestricted key: the variant (exposed by inheriting its glob-named base's
+	// exposure — "*-2.5-pro" matches the base, NOT the ":free" sibling) carries
+	// marv_variant_of; the base's JSON omits the key entirely (omitempty).
+	baseID := "aggregator/google/gemini-2.5-pro"
+	variantID := baseID + ":free"
+	byID := map[string]map[string]any{}
+	for _, m := range listModels("vk-open") {
+		byID[m["id"].(string)] = m
+	}
+	if _, ok := byID[baseID]; !ok {
+		t.Fatalf("missing base in listing: %v", byID)
+	}
+	variant, ok := byID[variantID]
+	if !ok {
+		t.Fatalf("variant missing from listing (exposure inheritance not applied?): %v", byID)
+	}
+	if got := variant["marv_variant_of"]; got != baseID {
+		t.Fatalf("variant marv_variant_of = %v, want %q", got, baseID)
+	}
+	if _, present := byID[baseID]["marv_variant_of"]; present {
+		t.Fatalf("base must omit marv_variant_of, got %v", byID[baseID]["marv_variant_of"])
+	}
+
+	// GET /v1/models/{id}: colon IDs resolve raw and percent-encoded ...
+	getModel := func(key, path string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, dataSrv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, p := range []string{"/v1/models/" + variantID, "/v1/models/aggregator/google/gemini-2.5-pro%3Afree"} {
+		if code := getModel("vk-open", p); code != http.StatusOK {
+			t.Fatalf("GET %s: status %d, want 200", p, code)
+		}
+	}
+
+	// A key allowed only ":free" variants sees the variant but NO link to the
+	// base it may not itself see, and the base 404s for it on both endpoints.
+	variantByKey := listModels("vk-variants")
+	if len(variantByKey) != 1 || variantByKey[0]["id"] != variantID {
+		t.Fatalf("restricted key should see only the variant, got %v", variantByKey)
+	}
+	if _, present := variantByKey[0]["marv_variant_of"]; present {
+		t.Fatalf("marv_variant_of must be suppressed when the key cannot see the base, got %v", variantByKey[0]["marv_variant_of"])
+	}
+	if code := getModel("vk-variants", "/v1/models/"+baseID); code != http.StatusNotFound {
+		t.Fatalf("restricted key GET base: status %d, want 404", code)
+	}
+	if code := getModel("vk-variants", "/v1/models/"+variantID); code != http.StatusOK {
+		t.Fatalf("restricted key GET variant: status %d, want 200", code)
+	}
+}

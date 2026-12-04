@@ -320,3 +320,229 @@ func TestFailOpenCapabilityChecks(t *testing.T) {
 		t.Fatalf("expected requested max_tokens > max_output_tokens to fail")
 	}
 }
+
+func TestServingTierVariantExposureAndAnnotation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[
+			{"id":"google/gemini-2.5-pro"},
+			{"id":"google/gemini-2.5-pro:free"},
+			{"id":"google/gemini-2.5-pro:free:online"},
+			{"id":"google/gemini-2.5-pro:local-only"},
+			{"id":"meta-llama/llama-3.1-8b-instruct"},
+			{"id":"meta-llama/llama-3.1-8b-instruct:free"},
+			{"id":"orphan/model:beta"},
+			{"id":"exact/team-model"},
+			{"id":"exact/team-model:solo"},
+			{"id":"priv/hidden-model"},
+			{"id":"priv/hidden-model:beta"},
+			{"id":"leak/team-tier-2.5-pro"},
+			{"id":"leak/team-tier-2.5-pro:solo"},
+			{"id":"wld/w-model"},
+			{"id":"wld/w-model:free"},
+			{"id":"wld/w-model:free:online"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	rawYAML := `
+version: 1
+providers:
+  aggregator:
+    dialect: openai
+    local: false
+    base_url: ` + srv.URL + `
+    passthrough:
+      - "*-2.5-pro"
+      - "exact/team-model"
+      - "priv/hidden-model:*"
+      - "wld/*:free"
+    models:
+      "google/gemini-2.5-pro":
+        capabilities:
+          vision: false
+      "google/gemini-2.5-pro:free":
+        capabilities:
+          max_output_tokens: 1024
+      "vanishing/model-x":
+        capabilities:
+          vision: true
+    aliases:
+      - match: "leak/team-tier-2.5-pro:solo"
+        as: "bargain"
+virtual_keys:
+  k1: { name: test, key: vk-1 }
+virtual_providers:
+  virtual:
+    models:
+      check:
+        type: simple
+        route:
+          target: aggregator/google/gemini-2.5-pro:free
+          fallbacks:
+            - target: aggregator/meta-llama/llama-3.1-8b-instruct
+              weight: 20
+            - target: aggregator/meta-llama/llama-3.1-8b-instruct:free
+              weight: 20
+            - target: aggregator/priv/hidden-model
+              weight: 20
+            - target: aggregator/vanishing/model-x
+              weight: 20
+            - target: aggregator/vanishing/model-x:free
+              weight: 20
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	base, ok := cat.Get("aggregator/google/gemini-2.5-pro")
+	if !ok || !base.Exposed || base.VariantOf != "" {
+		t.Fatalf("unexpected base entry: %+v", base)
+	}
+
+	// The ":free" variant inherits its base's exposure from the "*-2.5-pro" glob
+	// (which matches the base exactly and NOT the variant) and is annotated.
+	variant, ok := cat.Get("aggregator/google/gemini-2.5-pro:free")
+	if !ok || !variant.Exposed || variant.UpstreamID != "google/gemini-2.5-pro:free" {
+		t.Fatalf("expected exposed variant entry, got %+v", variant)
+	}
+	if variant.VariantOf != "aggregator/google/gemini-2.5-pro" {
+		t.Fatalf("expected variant annotation, got %q", variant.VariantOf)
+	}
+
+	// Stacked suffixes resolve transitively ("…:free:online" sees "…:free").
+	stacked, ok := cat.Get("aggregator/google/gemini-2.5-pro:free:online")
+	if !ok || !stacked.Exposed || stacked.VariantOf != "aggregator/google/gemini-2.5-pro:free" {
+		t.Fatalf("expected exposed stacked variant linked to its parent, got %+v", stacked)
+	}
+
+	// The reserved ":local-only" token is never a serving-tier identity: even with
+	// a glob-named base it stays unlisted.
+	if e, ok := cat.Get("aggregator/google/gemini-2.5-pro:local-only"); ok {
+		t.Fatalf("reserved :local-only suffix must not become a variant entry, got %+v", e)
+	}
+
+	// An exact passthrough enumeration exposes only the named model: the ":solo"
+	// sibling is NOT dragged in by inheritance.
+	exactBase, ok := cat.Get("aggregator/exact/team-model")
+	if !ok || !exactBase.Exposed {
+		t.Fatalf("expected exactly-passthroughed base exposed, got %+v", exactBase)
+	}
+	if e, ok := cat.Get("aggregator/exact/team-model:solo"); ok {
+		t.Fatalf("exact passthrough must not inherit variants, got %+v", e)
+	}
+
+	// A variant whose base was never discovered and that nothing references is
+	// not listed at all (discovery alone never exposes remote providers).
+	if e, ok := cat.Get("aggregator/orphan/model:beta"); ok {
+		t.Fatalf("expected orphan variant to stay unlisted, got %+v", e)
+	}
+
+	// Routing-referenced (non-globbed, non-exposed) IDs are still tracked. A
+	// referenced variant whose base is itself route-only (unexposed) carries no
+	// annotation — same anti-dangling rule as below.
+	refVariant, ok := cat.Get("aggregator/meta-llama/llama-3.1-8b-instruct:free")
+	if !ok || refVariant.Exposed {
+		t.Fatalf("expected referenced variant tracked but unexposed, got %+v", refVariant)
+	}
+	if refVariant.VariantOf != "" {
+		t.Fatalf("expected no annotation for route-only base, got %q", refVariant.VariantOf)
+	}
+
+	// ... but never to an UNEXPOSED base: priv/hidden-model is exposed only via
+	// the "priv/hidden-model:*" glob on the variant itself, while its base exists
+	// solely as a routing reference — no dangling annotation there.
+	privVariant, ok := cat.Get("aggregator/priv/hidden-model:beta")
+	if !ok || !privVariant.Exposed {
+		t.Fatalf("expected glob-exposed variant, got %+v", privVariant)
+	}
+	if privVariant.VariantOf != "" {
+		t.Fatalf("annotation must not dangle at an unexposed base, got %q", privVariant.VariantOf)
+	}
+	privBase, ok := cat.Get("aggregator/priv/hidden-model")
+	if !ok || privBase.Exposed {
+		t.Fatalf("expected referenced-only base tracked but unexposed, got %+v", privBase)
+	}
+
+	// An aliased variant never leaks its raw upstream ID through the annotation.
+	if bargain, ok := cat.Get("aggregator/bargain"); !ok {
+		t.Fatalf("expected alias entry")
+	} else if bargain.VariantOf != "" {
+		t.Fatalf("alias leaked upstream variant link: %q", bargain.VariantOf)
+	}
+
+	// Operator capability overrides configured on the base apply to its variant.
+	if variant.Capabilities == nil || variant.Capabilities.Vision == nil || *variant.Capabilities.Vision {
+		t.Fatalf("expected inherited vision:false override on variant, got %+v", variant.Capabilities)
+	}
+
+	// Exposure inheritance steps parent-by-parent through wildcard-exposed
+	// intermediates: "wld/*:free" glob-exposes "wld/w-model:free", which then
+	// exposes the stacked ":free:online" even though neither matches a root-level
+	// glob and the root "wld/w-model" stays unexposed.
+	if e, ok := cat.Get("aggregator/wld/w-model"); ok && e.Exposed {
+		t.Fatalf("root of an intermediate-wildcard chain must stay unexposed, got %+v", e)
+	}
+	wFree, ok := cat.Get("aggregator/wld/w-model:free")
+	if !ok || !wFree.Exposed {
+		t.Fatalf("expected wildcard-glob-exposed variant, got %+v", wFree)
+	}
+	if wFree.VariantOf != "" {
+		t.Fatalf("no annotation while the base stays unexposed, got %q", wFree.VariantOf)
+	}
+	wDeep, ok := cat.Get("aggregator/wld/w-model:free:online")
+	if !ok || !wDeep.Exposed || wDeep.VariantOf != "aggregator/wld/w-model:free" {
+		t.Fatalf("expected transitively inherited stacked variant, got %+v", wDeep)
+	}
+
+	// Partial variant overrides LAYER on top of base guardrails instead of
+	// replacing them: vision:false from the base survives alongside the variant's
+	// own max_output_tokens.
+	if variant.Capabilities == nil || variant.Capabilities.MaxOutputTokens == nil || *variant.Capabilities.MaxOutputTokens != 1024 {
+		t.Fatalf("expected variant's own max_output_tokens override, got %+v", variant.Capabilities)
+	}
+	if variant.Capabilities == nil || variant.Capabilities.Vision == nil || *variant.Capabilities.Vision {
+		t.Fatalf("base vision:false guardrail must survive partial variant override, got %+v", variant.Capabilities)
+	}
+
+	// ensureTracked entries (routing-referenced but absent from upstream
+	// discovery) inherit base capability overrides too — the merge needs only
+	// config, never discovery state.
+	vanishFree, ok := cat.Get("aggregator/vanishing/model-x:free")
+	if !ok || vanishFree.Exposed {
+		t.Fatalf("expected referenced pre-discovery variant tracked but unexposed, got %+v", vanishFree)
+	}
+	if vanishFree.Capabilities == nil || vanishFree.Capabilities.Vision == nil || !*vanishFree.Capabilities.Vision {
+		t.Fatalf("pre-discovery variant must inherit base vision:true override, got %+v", vanishFree.Capabilities)
+	}
+	if vanishFree.VariantOf != "" {
+		t.Fatalf("pre-discovery variant must not annotate an unexposed base, got %q", vanishFree.VariantOf)
+	}
+
+	// Routing-referencing the variant enrolls it (health-check tracked).
+	if !containsRef(cfg.ReferencedRealModels(), "aggregator/google/gemini-2.5-pro:free") {
+		t.Fatalf("route target with :free suffix missing from ReferencedRealModels: %+v", cfg.ReferencedRealModels())
+	}
+
+	exposedIDs := map[string]bool{}
+	for _, e := range cat.ListExposed() {
+		exposedIDs[e.ID] = true
+	}
+	if !exposedIDs["aggregator/google/gemini-2.5-pro:free"] {
+		t.Fatalf("variant missing from ListExposed: %v", exposedIDs)
+	}
+}
+
+func containsRef(refs []config.ModelRef, want string) bool {
+	for _, r := range refs {
+		if r.String() == want {
+			return true
+		}
+	}
+	return false
+}

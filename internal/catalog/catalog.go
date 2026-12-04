@@ -45,9 +45,10 @@ const (
 
 // ModelEntry represents the live discovered/configured state of a real or virtual model.
 type ModelEntry struct {
-	ID           string               `json:"id"`          // Canonical `<provider>/<model>`
-	Provider     string               `json:"provider"`    // Real or virtual provider ID
-	UpstreamID   string               `json:"upstream_id"` // Raw upstream model ID (may differ when aliased)
+	ID           string               `json:"id"`                   // Canonical `<provider>/<model>`
+	Provider     string               `json:"provider"`             // Real or virtual provider ID
+	UpstreamID   string               `json:"upstream_id"`          // Raw upstream model ID (may differ when aliased)
+	VariantOf    string               `json:"variant_of,omitempty"` // Canonical ID of this model's base, when it is a serving-tier variant (`base:tier`, e.g. OpenRouter's `:free`). Serialized unprefixed like the rest of ModelEntry; proxy.modelObject renames it to marv_variant_of for /v1/models.
 	Local        bool                 `json:"local"`
 	Virtual      bool                 `json:"virtual"`
 	Exposed      bool                 `json:"exposed"` // Visible in downstream /v1/models
@@ -98,8 +99,12 @@ type providerRuntime struct {
 	id               string
 	cfg              *config.ProviderConfig
 	passthroughGlobs []*glob.Pattern
-	aliases          []compiledAlias
-	referencedModels map[string]struct{} // upstream model names referenced in routes
+	// passthroughWildcards is the wildcard-only subset of passthroughGlobs:
+	// serving-tier variant exposure inherits ONLY through these, so an exact
+	// passthrough enumeration never drags in :suffix siblings.
+	passthroughWildcards []*glob.Pattern
+	aliases              []compiledAlias
+	referencedModels     map[string]struct{} // upstream model names referenced in routes
 
 	mu                sync.RWMutex
 	status            HealthStatus
@@ -194,6 +199,9 @@ func New(cfg *config.Config, logger *slog.Logger) (*Catalog, error) {
 				return nil, fmt.Errorf("provider %q passthrough glob %q: %w", id, pat, err)
 			}
 			pr.passthroughGlobs = append(pr.passthroughGlobs, g)
+			if isGlobPattern(pat) {
+				pr.passthroughWildcards = append(pr.passthroughWildcards, g)
+			}
 		}
 		for _, a := range pCfg.Aliases {
 			g, err := glob.Compile(a.Match)
@@ -1287,6 +1295,15 @@ func (c *Catalog) rebuildEntries() {
 
 		// Track alias collisions on this provider: aliasName -> matched upstream IDs.
 		aliasHits := make(map[string][]*discoveredModel)
+		// Precompute per-upstream-ID alias match, wildcard glob hit, and configured
+		// exposure. A serving-tier variant ("base:tier", e.g. OpenRouter's
+		// "google/gemini-2.5-pro:free") inherits exposure ONLY from a base that a
+		// wildcard passthrough glob named: listing a base exactly must not drag in
+		// every :suffix sibling upstream publishes (:online add-ons, fail-open
+		// tiers like :thinking, different parameter sizes like llama3:70b).
+		uidAlias := make(map[string]string, len(discovered))
+		uidExposed := make(map[string]bool, len(discovered))
+		uidGlobHit := make(map[string]bool, len(discovered))
 		// Sort upstream IDs so processing is deterministic.
 		upstreamIDs := make([]string, 0, len(discovered))
 		for uid := range discovered {
@@ -1295,28 +1312,70 @@ func (c *Catalog) rebuildEntries() {
 		sort.Strings(upstreamIDs)
 
 		for _, uid := range upstreamIDs {
-			dm := discovered[uid]
-			matchedAlias := ""
 			for _, a := range pr.aliases {
 				if a.pattern.Match(uid) {
-					matchedAlias = a.as
+					uidAlias[uid] = a.as
 					break // ordered first-match-wins
 				}
 			}
-			if matchedAlias != "" {
-				aliasHits[matchedAlias] = append(aliasHits[matchedAlias], dm)
-			}
-
-			// Determine if raw upstream model should be exposed downstream.
-			exposed := pr.cfg.Local && pr.cfg.Discover && matchedAlias == ""
-			if !exposed && len(pr.passthroughGlobs) > 0 {
+			exp := pr.cfg.Local && pr.cfg.Discover && uidAlias[uid] == ""
+			if !exp && len(pr.passthroughGlobs) > 0 {
 				for _, g := range pr.passthroughGlobs {
 					if g.Match(uid) {
-						exposed = true
+						exp = true
 						break
 					}
 				}
 			}
+			for _, g := range pr.passthroughWildcards {
+				if g.Match(uid) {
+					uidGlobHit[uid] = true
+					break
+				}
+			}
+			uidExposed[uid] = exp
+		}
+
+		// Resolve variant exposure parent-by-parent over the sorted IDs: a stacked
+		// "a:free:online" sees its parent "a:free" already resolved (every prefix
+		// sorts before its extensions). Inheritance steps one level up at a time and
+		// requires the parent to be wildcard-glob-exposed itself, so an intermediate
+		// that is aliased, missing, or only exactly-passthroughed stops the chain —
+		// it never jumps past one to a wildcard-hit root.
+		variantExposed := make(map[string]bool, len(uidExposed))
+		for uid, exp := range uidExposed {
+			variantExposed[uid] = exp
+		}
+		globExposed := make(map[string]bool, len(uidGlobHit))
+		for uid := range uidGlobHit {
+			if uidExposed[uid] {
+				globExposed[uid] = true
+			}
+		}
+		for _, uid := range upstreamIDs {
+			if variantExposed[uid] || uidAlias[uid] != "" {
+				continue
+			}
+			parent, ok := splitVariantSuffix(uid)
+			if !ok {
+				continue
+			}
+			if _, exists := discovered[parent]; exists && globExposed[parent] {
+				variantExposed[uid] = true
+				globExposed[uid] = true
+			}
+		}
+
+		for _, uid := range upstreamIDs {
+			dm := discovered[uid]
+			matchedAlias := uidAlias[uid]
+			if matchedAlias != "" {
+				aliasHits[matchedAlias] = append(aliasHits[matchedAlias], dm)
+			}
+
+			// Determine if raw upstream model should be exposed downstream
+			// (including variant exposure inherited from a glob-named base above).
+			exposed := variantExposed[uid]
 			_, referenced := refModels[uid]
 			if exposed || referenced {
 				caps, capSrc := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
@@ -1450,6 +1509,33 @@ func (c *Catalog) rebuildEntries() {
 		}
 		for refModel := range refModels {
 			ensureTracked(refModel, false)
+		}
+	}
+
+	// Annotate every entry whose upstream ID names a serving-tier variant
+	// ("<model>:<suffix>" with the colon inside the final path segment) whose base
+	// is ANOTHER EXPOSED entry, giving /v1/models clients an explicit link back to
+	// the base model. Covers discovered, passthrough-listed and routing-referenced
+	// IDs uniformly; aliased entries are skipped so a variant behind an alias can
+	// never leak its raw upstream ID (§2.1), and a link to an unexposed base would
+	// dangle (absent from /v1/models, 404 on GET /v1/models/{id}).
+	for canon, e := range next {
+		if e.Virtual || e.VariantOf != "" {
+			continue
+		}
+		if canon != e.Provider+"/"+e.UpstreamID {
+			continue
+		}
+		baseUID, ok := splitVariantSuffix(e.UpstreamID)
+		if !ok {
+			continue
+		}
+		baseCanon := e.Provider + "/" + baseUID
+		if baseCanon == canon {
+			continue
+		}
+		if base, ok := next[baseCanon]; ok && base.Exposed {
+			e.VariantOf = baseCanon
 		}
 	}
 
@@ -1684,6 +1770,54 @@ func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Ca
 	return base, prov, inherited
 }
 
+// splitVariantSuffix splits uid at the last ':' inside its final path segment,
+// reporting the candidate base. It returns ok=false when there is no such colon
+// (org-style slashes are never split, and bare model tags like "llama3:8b" without
+// a discovered base are ordinary IDs) or when the suffix is ":local-only": marv
+// reserves that token as a downstream request modifier stripped before catalog
+// lookup, so an upstream literally listing "<base>:local-only" must not become a
+// routable variant identity.
+func splitVariantSuffix(uid string) (base string, ok bool) {
+	slash := strings.LastIndexByte(uid, '/')
+	colon := strings.LastIndexByte(uid, ':')
+	if colon <= slash || colon == len(uid)-1 {
+		return "", false
+	}
+	base = uid[:colon]
+	if base == "" || base+":local-only" == uid {
+		return "", false
+	}
+	return base, true
+}
+
+// mergedVariantOverrides layers a model's operator capabilities overrides from
+// the outermost variant base down to modelName itself, so a variant entry that
+// sets a single field (or is empty) still inherits the guardrails configured on
+// its base instead of silently dropping them; inner (more specific) fields win.
+// Entries absent or with nil Capabilities contribute nothing. The chain walk
+// also covers pre-discovery entries (ensureTracked): the override merge needs
+// only config, never discovery state.
+func mergedVariantOverrides(pCfg *config.ProviderConfig, modelName string) *config.Capabilities {
+	var chain []string
+	for cur := modelName; ; {
+		chain = append(chain, cur)
+		base, ok := splitVariantSuffix(cur)
+		if !ok {
+			break
+		}
+		cur = base
+	}
+	var out *config.Capabilities
+	for i := len(chain) - 1; i >= 0; i-- {
+		m, ok := pCfg.Models[chain[i]]
+		if !ok || m == nil || m.Capabilities == nil {
+			continue
+		}
+		out = out.Merge(m.Capabilities)
+	}
+	return out
+}
+
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded
 // table, provider default_capabilities, runtime discovery, per-model overrides.
 //
@@ -1702,9 +1836,7 @@ func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Ca
 func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, discovered *config.Capabilities) (*config.Capabilities, config.CapabilityProvenance) {
 	var override *config.Capabilities
 	if pCfg.Models != nil {
-		if mCfg, ok := pCfg.Models[modelName]; ok && mCfg != nil {
-			override = mCfg.Capabilities
-		}
+		override = mergedVariantOverrides(pCfg, modelName)
 	}
 
 	var embedded *config.Capabilities
