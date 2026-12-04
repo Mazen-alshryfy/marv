@@ -71,7 +71,7 @@ func TestOpenAIToAnthropicRequestFullFeatures(t *testing.T) {
 
 	// claude-sonnet-4-6 still accepts temperature (Opus 4.7+ reject it; see
 	// TestOpenAIToAnthropicSamplingParams).
-	outBytes, err := TranslateRequest(OpenAI, Anthropic, []byte(reqBody), "claude-sonnet-4-6")
+	outBytes, err := TranslateRequest(OpenAI, Anthropic, []byte(reqBody), "claude-sonnet-4-6", nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestOpenAIToAnthropicReasoningBudgetAndMaxTokens(t *testing.T) {
 		"top_p": 0.9,
 		"reasoning_effort": "high",
 		"messages": [{"role": "user", "content": "think hard"}]
-	}`), "m")
+	}`), "m", nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestOpenAIToAnthropicReasoningBudgetAndMaxTokens(t *testing.T) {
 		"max_tokens": 2000,
 		"reasoning_effort": "high",
 		"messages": [{"role": "user", "content": "short"}]
-	}`), "m")
+	}`), "m", nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestAnthropicToOpenAIRequestFullFeatures(t *testing.T) {
 		]
 	}`
 
-	outBytes, err := TranslateRequest(Anthropic, OpenAI, []byte(reqBody), "gpt-5")
+	outBytes, err := TranslateRequest(Anthropic, OpenAI, []byte(reqBody), "gpt-5", nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}

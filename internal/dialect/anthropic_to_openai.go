@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/mwpastore/marv/internal/thinking"
 )
 
 // anthropicToOpenAIRequest translates an Anthropic /v1/messages payload into
-// an OpenAI /v1/chat/completions payload.
-func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error) {
+// an OpenAI /v1/chat/completions payload. opts carries the target model's
+// declared thinking levels and the adjustment hook (see RequestOptions); nil
+// uses defaults.
+func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOptions) ([]byte, error) {
+	opts = opts.orEmpty()
 	var in struct {
 		Model         string                 `json:"model"`
 		MaxTokens     json.RawMessage        `json:"max_tokens,omitempty"`
@@ -299,6 +304,11 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string) ([]byte, error)
 	case in.Thinking != nil && in.Thinking.Type == "adaptive":
 		out.ReasoningEffort = "medium"
 	}
+	// Constrain the chosen level to what the target actually accepts: its declared
+	// thinking_levels, or {low, medium, high} when undeclared (OpenAI's
+	// reasoning_effort is documented to accept those everywhere). A mismatch maps
+	// to the nearest supported level, ties up.
+	out.ReasoningEffort = mapThinkingLevel(opts, out.ReasoningEffort, defaultOpenAIReasoningLevels)
 
 	// Structured outputs: output_config.format (GA) or deprecated output_format -> response_format
 	var outFmt *anthropicOutputFormat
@@ -540,19 +550,17 @@ func imageSourceType(src *anthropicImageSource) string {
 	return src.Type
 }
 
-// openAIEffortForAnthropic maps an Anthropic output_config.effort onto the levels OpenAI's
-// reasoning_effort accepts everywhere (low, medium, high).
+// openAIEffortForAnthropic normalizes an Anthropic output_config.effort to a
+// canonical thinking level, returning "" (drop) for names outside the scale and
+// for "none", which marv has always expressed as the absence of reasoning_effort.
+// Constraining the level to the target's supported set happens after the switch
+// in anthropicToOpenAIRequest, not here.
 func openAIEffortForAnthropic(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "low":
-		return "low"
-	case "medium":
-		return "medium"
-	case "high", "xhigh", "max":
-		return "high"
-	default:
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if e == "none" || !thinking.IsValid(e) {
 		return ""
 	}
+	return e
 }
 
 // usesMaxCompletionTokens reports whether an OpenAI model needs max_completion_tokens

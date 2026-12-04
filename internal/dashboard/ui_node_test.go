@@ -383,6 +383,9 @@ assert.ok(modelsHTML.includes("maxin 65,536") || modelsHTML.includes("maxin 6553
 assert.ok(modelsHTML.includes("maxout 128,000†") || modelsHTML.includes("maxout 128000†"), "table-filled value must be marked †: " + modelsHTML);
 assert.ok(modelsHTML.includes("rule claude-sonnet-5-5") && modelsHTML.includes("sonnet-5-5/overview"), "table value title must name rule and source: " + modelsHTML);
 assert.ok(modelsHTML.includes("from per-model config"), "config value title must name its source: " + modelsHTML);
+// claude-opus-5-5 declares thinking_levels [low, medium, high] in the fixture;
+// capsCompact must render the ordered set (the separator is HTML-escaped).
+assert.ok(modelsHTML.includes("levels low &lt; medium &lt; high"), "capsCompact must render thinking_levels: " + modelsHTML);
 const gapsHTML = renderGaps();
 assert.ok(gapsHTML.includes("max_output_tokens from table"), "gaps view must mark table-filled attributes: " + gapsHTML);
 assert.ok(gapsHTML.includes('href="https://platform.claude.com/docs/en/models/sonnet-5-5/overview"'), "gaps view must link the rule source: " + gapsHTML);

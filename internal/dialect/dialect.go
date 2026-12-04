@@ -81,14 +81,36 @@ func EndpointPath(d string) string {
 	}
 }
 
+// RequestOptions carries per-target upstream facts a request translation may
+// need beyond the model name, plus optional observation hooks. A nil
+// *RequestOptions is valid everywhere and means "no declaration, no hooks".
+type RequestOptions struct {
+	// ThinkingLevels is the thinking-level set the upstream model accepts,
+	// named as the upstream accepts them on the wire it speaks. Empty means
+	// unknown: translation falls back to its per-direction default sets.
+	ThinkingLevels []string
+	// OnThinkingAdjustment, when non-nil, is called with (requested, effective)
+	// whenever translation maps a requested thinking level to a different
+	// supported level (e.g. xhigh -> high on a model that does not accept it).
+	OnThinkingAdjustment func(requested, effective string)
+}
+
+func (o *RequestOptions) orEmpty() *RequestOptions {
+	if o == nil {
+		return &RequestOptions{}
+	}
+	return o
+}
+
 // TranslateRequest translates an inference request JSON body from fromDialect into
-// toDialect, setting the upstream model name.
-func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel string) ([]byte, error) {
+// toDialect, setting the upstream model name. opts supplies the target model's
+// declared thinking levels (see RequestOptions); nil uses defaults.
+func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel string, opts *RequestOptions) ([]byte, error) {
 	switch {
 	case fromDialect == OpenAI && toDialect == Anthropic:
-		return openAIToAnthropicRequest(body, upstreamModel)
+		return openAIToAnthropicRequest(body, upstreamModel, opts.orEmpty())
 	case fromDialect == Anthropic && toDialect == OpenAI:
-		return anthropicToOpenAIRequest(body, upstreamModel)
+		return anthropicToOpenAIRequest(body, upstreamModel, opts.orEmpty())
 	default:
 		return nil, fmt.Errorf("unsupported request translation %q -> %q", fromDialect, toDialect)
 	}

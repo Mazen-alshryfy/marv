@@ -11,6 +11,7 @@ import (
 
 	"cel.dev/cel-go/cel"
 	"github.com/gobwas/glob"
+	"github.com/mwpastore/marv/internal/thinking"
 )
 
 // Validate performs full static validation on a decoded Config, including:
@@ -77,6 +78,13 @@ func Validate(cfg *Config) error {
 		if p == nil {
 			errs = append(errs, fmt.Errorf("provider %q must not be empty", id))
 			continue
+		}
+		errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("provider %q: default_capabilities", id), p.DefaultCapabilities)...)
+		for m, mv := range p.Models {
+			if mv == nil {
+				continue
+			}
+			errs = append(errs, ValidateCapabilityLevels(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
 		}
 		if to, ok := renamedProviderTypes[p.Type]; ok {
 			errs = append(errs, fmt.Errorf("provider %q: type %q was renamed to %q", id, p.Type, to))
@@ -368,6 +376,37 @@ const (
 	// MaxDashboardSessionTTL is the longest permitted dashboard.session_ttl (7d).
 	MaxDashboardSessionTTL = 7 * 24 * time.Hour
 )
+
+// ValidateCapabilityLevels validates the configured thinking_levels set:
+// every entry must name a canonical thinking level (see internal/thinking for
+// the scale), the list may not be empty (omit it to leave the set unknown), and
+// it must carry at least one level other than "none" — a none-only set declares
+// no usable level, yet suppresses translation's default clamp. Valid sets are
+// normalized in place (case-folded, deduplicated, trimmed, sorted on the scale)
+// so everything downstream — /v1/models marv_capabilities included — sees the
+// clean ordered set rather than the raw YAML text.
+func ValidateCapabilityLevels(path string, caps *Capabilities) []error {
+	if caps == nil || caps.ThinkingLevels == nil {
+		return nil
+	}
+	normalized, err := thinking.Normalize(caps.ThinkingLevels)
+	if err != nil {
+		return []error{fmt.Errorf("%s: %w", path, err)}
+	}
+	// Side-effect free on every failure path: caps keeps its original slice so a
+	// rejected struct stays byte-for-byte rejected (and re-validating it reproduces
+	// the same errors). Only an accepted set replaces the raw YAML text.
+	if len(normalized) == 0 {
+		return []error{fmt.Errorf("%s: thinking_levels must not be empty (omit it to leave the level set unknown)", path)}
+	}
+	for _, l := range normalized {
+		if l != "none" {
+			caps.ThinkingLevels = normalized
+			return nil
+		}
+	}
+	return []error{fmt.Errorf("%s: thinking_levels must include at least one level other than \"none\" (a none-only set declares no usable level)", path)}
+}
 
 // validateDashboard checks the opt-in read-only SSO admin dashboard config.
 // All checks fail closed: an enabled dashboard requires an explicit public

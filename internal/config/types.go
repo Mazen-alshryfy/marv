@@ -254,16 +254,31 @@ type Capabilities struct {
 	Tools             *bool `yaml:"tools,omitempty" json:"tools,omitempty"`
 	StructuredOutputs *bool `yaml:"structured_outputs,omitempty" json:"structured_outputs,omitempty"`
 	Reasoning         *bool `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
-	ContextWindow     *int  `yaml:"context_window,omitempty" json:"context_window,omitempty"`
-	MaxInputTokens    *int  `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
-	MaxOutputTokens   *int  `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	// ThinkingLevels is the set of thinking levels the model accepts, named as
+	// the upstream accepts them on the wire it speaks (canonical scale names:
+	// none, minimal, low, medium, high, xhigh, max). Reasoning stays the
+	// "supports thinking at all" gate; an empty set means the level set is
+	// unknown and cross-dialect translation uses its per-direction defaults.
+	ThinkingLevels  []string `yaml:"thinking_levels,omitempty" json:"thinking_levels,omitempty"`
+	ContextWindow   *int     `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+	MaxInputTokens  *int     `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int     `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
 }
 
 // Merge returns a new Capabilities where non-nil fields in override take precedence over base.
+// Slice fields are always deep-copied, and an empty-but-non-nil slice counts as
+// unset so callers cannot alias the base's backing array or record provenance
+// for a field whose merged value is nil. (Config validation rejects explicit
+// empty thinking_levels lists, so this cannot swallow an operator's intent.)
 func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	out := &Capabilities{}
 	if c != nil {
 		*out = *c
+		if len(c.ThinkingLevels) > 0 {
+			out.ThinkingLevels = append([]string(nil), c.ThinkingLevels...)
+		} else {
+			out.ThinkingLevels = nil
+		}
 	}
 	if override == nil {
 		return out
@@ -283,6 +298,9 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	if override.Reasoning != nil {
 		v := *override.Reasoning
 		out.Reasoning = &v
+	}
+	if len(override.ThinkingLevels) > 0 {
+		out.ThinkingLevels = append([]string(nil), override.ThinkingLevels...)
 	}
 	if override.ContextWindow != nil {
 		v := *override.ContextWindow

@@ -506,21 +506,21 @@ func TestDashboardStateSnapshot(t *testing.T) {
 	if gap == nil {
 		t.Fatalf("expected capability gap for openai/gpt-5-nano")
 	}
-	if len(gap.MissingAttrs) != 7 {
-		t.Fatalf("expected all 7 attributes unknown for gpt-5-nano, got %+v", gap.MissingAttrs)
+	if len(gap.MissingAttrs) != 8 {
+		t.Fatalf("expected all 8 attributes unknown for gpt-5-nano, got %+v", gap.MissingAttrs)
 	}
 	for _, a := range gap.MissingAttrs {
 		if a.Discoverable {
 			t.Fatalf("openai provider has no auto-discovery, %s must be manual", a.Name)
 		}
 	}
-	// llamacpp alias entry: only structured_outputs + reasoning unknown, both manual.
+	// llamacpp alias entry: structured_outputs + reasoning + thinking_levels unknown, all manual.
 	vlGap := findGap(t, s, "llamacpp[yoshi]/qwen3.8-vl")
 	if vlGap == nil {
 		t.Fatalf("expected capability gap for llamacpp[yoshi]/qwen3.8-vl")
 	}
-	if len(vlGap.MissingAttrs) != 2 {
-		t.Fatalf("expected 2 unknown attrs for qwen3.8-vl (structured_outputs, reasoning), got %+v", vlGap.MissingAttrs)
+	if len(vlGap.MissingAttrs) != 3 {
+		t.Fatalf("expected 3 unknown attrs for qwen3.8-vl (structured_outputs, reasoning, thinking_levels), got %+v", vlGap.MissingAttrs)
 	}
 
 	// Health view: all healthy -> empty failing lists.

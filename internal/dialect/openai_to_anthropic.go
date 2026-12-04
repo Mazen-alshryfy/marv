@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mwpastore/marv/internal/thinking"
 )
 
 const defaultAnthropicMaxTokens = 4096
@@ -232,8 +234,10 @@ type anthropicUsage struct {
 }
 
 // openAIToAnthropicRequest translates an OpenAI /v1/chat/completions payload into
-// an Anthropic /v1/messages payload.
-func openAIToAnthropicRequest(body []byte, upstreamModel string) ([]byte, error) {
+// an Anthropic /v1/messages payload. opts carries the target model's declared
+// thinking levels and the adjustment hook (see RequestOptions); nil uses defaults.
+func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOptions) ([]byte, error) {
+	opts = opts.orEmpty()
 	var in openAIRequest
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, fmt.Errorf("decode openai request: %w", err)
@@ -473,7 +477,7 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string) ([]byte, error)
 				out.MaxTokens = budget + defaultAnthropicMaxTokens
 			}
 			out.Thinking = &anthropicThinking{Type: "adaptive"}
-			out.OutputConfig = &anthropicOutputConfig{Effort: adaptiveEffortForBudget(effort, budget)}
+			out.OutputConfig = &anthropicOutputConfig{Effort: adaptiveEffortForBudget(effort, budget, opts)}
 			out.Temperature = nil
 			out.TopP = nil
 		} else if !forcesToolUse(out.ToolChoice) && !continuesAssistantTurn(outMsgs) {
@@ -875,25 +879,30 @@ func thinkingBudgetForEffort(effort string, explicitBudget int) int {
 }
 
 // adaptiveEffortForBudget picks an Anthropic output_config.effort for an OpenAI
-// reasoning effort (or, with only reasoning.max_tokens given, for its budget). xhigh maps
-// to high because not every adaptive-thinking model accepts xhigh.
-func adaptiveEffortForBudget(effort string, budget int) string {
-	switch effort {
-	case "minimal", "low":
-		return "low"
-	case "medium":
-		return "medium"
-	case "high", "xhigh", "max":
-		return "high"
+// reasoning effort (or, with only reasoning.max_tokens given, for its budget).
+// The candidate level is derived first — the request's explicit effort when it
+// names an active thinking level, otherwise the budget ladder — and then always
+// runs through the mismatch policy against the target's supported set (its
+// thinking_levels, or {low, medium, high} when undeclared): nearest supported,
+// ties up. So a budget-only request on a {medium, xhigh} model yields xhigh,
+// not an unsupported high, and effort "none" falls back to the budget ladder
+// rather than emitting effort "none" beside adaptive thinking.
+func adaptiveEffortForBudget(effort string, budget int, opts *RequestOptions) string {
+	candidate := ""
+	if thinking.IsValid(effort) && effort != "none" {
+		candidate = effort
 	}
-	switch {
-	case budget <= 2048:
-		return "low"
-	case budget <= 8192:
-		return "medium"
-	default:
-		return "high"
+	if candidate == "" {
+		switch {
+		case budget <= 2048:
+			candidate = "low"
+		case budget <= 8192:
+			candidate = "medium"
+		default:
+			candidate = "high"
+		}
 	}
+	return mapThinkingLevel(opts, candidate, defaultAdaptiveThinkingLevels)
 }
 
 // claudeVersionRe finds a Claude family and version in a model ID across naming schemes

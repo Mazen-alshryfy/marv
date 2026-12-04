@@ -838,12 +838,42 @@ func TestDashboardMetricsStatusZeroAndNoAliasDoubleCounting(t *testing.T) {
 func TestDashboardSnapshotEdgeCases(t *testing.T) {
 	t.Run("missingCapabilities handles nil caps without panicking", func(t *testing.T) {
 		gaps := missingCapabilities("openai", nil)
-		if len(gaps) != 7 {
-			t.Fatalf("expected 7 missing attrs for nil caps, got %d: %+v", len(gaps), gaps)
+		if len(gaps) != 8 {
+			t.Fatalf("expected 8 missing attrs for nil caps, got %d: %+v", len(gaps), gaps)
 		}
 		llamaGaps := missingCapabilities("llamacpp", nil)
-		if len(llamaGaps) != 7 {
-			t.Fatalf("expected 7 missing attrs for llamacpp nil caps, got %d", len(llamaGaps))
+		if len(llamaGaps) != 8 {
+			t.Fatalf("expected 8 missing attrs for llamacpp nil caps, got %d", len(llamaGaps))
+		}
+	})
+
+	// A model known to have no reasoning support cannot declare thinking levels:
+	// flagging a gap there would be un-clearable noise for operators.
+	t.Run("missingCapabilities skips thinking_levels when reasoning is off", func(t *testing.T) {
+		no, yes := false, true
+		off := missingCapabilities("openai", &config.Capabilities{Reasoning: &no})
+		for _, g := range off {
+			if g.Name == "thinking_levels" {
+				t.Fatalf("reasoning:false must not report a thinking_levels gap: %+v", off)
+			}
+		}
+		// Unknown or true reasoning still reports it when unset.
+		trueCaps := missingCapabilities("openai", &config.Capabilities{Reasoning: &yes})
+		found := false
+		for _, g := range trueCaps {
+			if g.Name == "thinking_levels" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("reasoning:true with unset levels must report the gap: %+v", trueCaps)
+		}
+		// Reasoning set but off does clear it even though other fields are unset.
+		offFull := missingCapabilities("openai", &config.Capabilities{Reasoning: &no, Vision: &no})
+		for _, g := range offFull {
+			if g.Name == "thinking_levels" {
+				t.Fatalf("reasoning:false must suppress the gap regardless of other attrs: %+v", offFull)
+			}
 		}
 	})
 
