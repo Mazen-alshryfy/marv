@@ -173,6 +173,9 @@ func (s *Server) DataHandler() http.Handler {
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, "openai", "/v1/chat/completions")
 	})
+	mux.HandleFunc("POST /v1/responses", func(w http.ResponseWriter, r *http.Request) {
+		s.handleInference(w, r, "openai", "/v1/responses")
+	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, "anthropic", "/v1/messages")
 	})
@@ -914,7 +917,8 @@ func readInitialSSEEvent(
 
 // isContentBearingSSEData reports whether an SSE `data:` line carries actual generated
 // content (text, reasoning, or tool call delta) rather than framing/keepalive events
-// (such as Anthropic `message_start`/`ping` or OpenAI role-only opening deltas).
+// (such as Anthropic `message_start`/`ping`, OpenAI Chat role-only opening deltas, or
+// OpenAI Responses lifecycle events like `response.created`/`response.in_progress`).
 func isContentBearingSSEData(trimmedLine []byte, dialect string) bool {
 	payload := bytes.TrimSpace(bytes.TrimPrefix(trimmedLine, []byte("data:")))
 	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
@@ -930,6 +934,8 @@ func isContentBearingSSEData(trimmedLine []byte, dialect string) bool {
 		return ev.Type == "content_block_delta"
 	}
 	var chunk struct {
+		Type    string          `json:"type"`
+		Delta   json.RawMessage `json:"delta"`
 		Choices []struct {
 			Text  string `json:"text"`
 			Delta struct {
@@ -943,6 +949,18 @@ func isContentBearingSSEData(trimmedLine []byte, dialect string) bool {
 	}
 	if json.Unmarshal(payload, &chunk) != nil {
 		return false
+	}
+	// OpenAI Responses API SSE events carry a top-level `type` (`response.<kind>.delta` for
+	// generated content/reasoning/tool argument deltas vs lifecycle framing events).
+	if strings.HasPrefix(chunk.Type, "response.") {
+		if !strings.HasSuffix(chunk.Type, ".delta") {
+			return false
+		}
+		delta := bytes.TrimSpace(chunk.Delta)
+		if len(delta) == 0 || bytes.Equal(delta, []byte("null")) || bytes.Equal(delta, []byte(`""`)) {
+			return false
+		}
+		return true
 	}
 	for _, ch := range chunk.Choices {
 		if ch.Text != "" || ch.Delta.Content != "" || ch.Delta.ReasoningContent != "" || ch.Delta.Reasoning != "" {
@@ -1088,9 +1106,16 @@ func rewriteSSEDataLineModel(line []byte, newModel, dialect string) []byte {
 	}
 
 	patched, err := rewriteJSONModel(jsonBytes, newModel)
-	if err != nil && dialect == "anthropic" {
-		// Anthropic message_start carries model nested inside {"type":"message_start","message":{"model":...}}.
-		patched, err = rewriteNestedMessageModel(jsonBytes, newModel)
+	if err != nil {
+		switch dialect {
+		case "anthropic":
+			// Anthropic message_start carries model nested inside {"type":"message_start","message":{"model":...}}.
+			patched, err = rewriteNestedObjectModel(jsonBytes, "message", newModel)
+		case "openai":
+			// OpenAI Responses API lifecycle events (response.created, response.in_progress,
+			// response.completed, etc.) carry model nested inside {"type":"response.*","response":{"model":...}}.
+			patched, err = rewriteNestedObjectModel(jsonBytes, "response", newModel)
+		}
 	}
 	if err != nil {
 		return line
@@ -1123,20 +1148,22 @@ func rewriteJSONModel(body []byte, newModel string) ([]byte, error) {
 	return out, nil
 }
 
-// rewriteNestedMessageModel splices `"message":{"model":"..."}` in Anthropic message_start SSE events.
-func rewriteNestedMessageModel(body []byte, newModel string) ([]byte, error) {
-	msgStart, msgEnd, err := findObjectKeyValueSpan(body, "message")
+// rewriteNestedObjectModel splices `"<objKey>":{"model":"..."}` in SSE events that carry
+// `model` inside a nested envelope (Anthropic `message_start.message`, OpenAI Responses
+// `response.created`/`response.in_progress`/`response.completed` `response`).
+func rewriteNestedObjectModel(body []byte, objKey, newModel string) ([]byte, error) {
+	objStart, objEnd, err := findObjectKeyValueSpan(body, objKey)
 	if err != nil {
 		return nil, err
 	}
-	patchedMsg, err := rewriteJSONModel(body[msgStart:msgEnd], newModel)
+	patchedObj, err := rewriteJSONModel(body[objStart:objEnd], newModel)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, len(body)-(msgEnd-msgStart)+len(patchedMsg))
-	out = append(out, body[:msgStart]...)
-	out = append(out, patchedMsg...)
-	out = append(out, body[msgEnd:]...)
+	out := make([]byte, 0, len(body)-(objEnd-objStart)+len(patchedObj))
+	out = append(out, body[:objStart]...)
+	out = append(out, patchedObj...)
+	out = append(out, body[objEnd:]...)
 	return out, nil
 }
 

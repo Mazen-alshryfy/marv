@@ -61,7 +61,8 @@ func (e *Estimator) EstimateText(text string) int {
 	return e.est.Estimate(text)
 }
 
-// InspectBody parses minimal structural metadata from an OpenAI or Anthropic JSON request body.
+// InspectBody parses minimal structural metadata from an OpenAI (Chat Completions or Responses)
+// or Anthropic JSON request body.
 // Inspection is intentionally tolerant on optional fields (e.g. float max_tokens like 4096.0)
 // so valid upstream payloads are never rejected prematurely by marv.
 func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
@@ -86,7 +87,9 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 			ins.Stream = s
 		}
 	}
-	if maxComp := parseTolerantInt(top["max_completion_tokens"]); maxComp > 0 {
+	if maxOut := parseTolerantInt(top["max_output_tokens"]); maxOut > 0 {
+		ins.Capabilities.RequestedMaxOutput = maxOut
+	} else if maxComp := parseTolerantInt(top["max_completion_tokens"]); maxComp > 0 {
 		ins.Capabilities.RequestedMaxOutput = maxComp
 	} else if maxTok := parseTolerantInt(top["max_tokens"]); maxTok > 0 {
 		ins.Capabilities.RequestedMaxOutput = maxTok
@@ -113,6 +116,18 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 		estTokens += e.estimateRawWithoutBase64(rawSystem)
 		systemParts = append(systemParts, string(bytes.TrimSpace(rawSystem)))
 	}
+	if rawInstr, ok := top["instructions"]; ok && isNonNullJSON(rawInstr) {
+		var instr string
+		if json.Unmarshal(rawInstr, &instr) == nil {
+			estTokens += e.EstimateText(instr)
+			if instr != "" {
+				systemParts = append(systemParts, instr)
+			}
+		} else {
+			estTokens += e.estimateRawWithoutBase64(rawInstr)
+			systemParts = append(systemParts, string(bytes.TrimSpace(rawInstr)))
+		}
+	}
 	for _, t := range tools {
 		estTokens += e.estimateRawWithoutBase64(t)
 	}
@@ -126,42 +141,44 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	}
 
 	for _, msgRaw := range messages {
-		var msgMap map[string]json.RawMessage
-		if err := json.Unmarshal(msgRaw, &msgMap); err != nil {
-			estTokens += e.estimateRawWithoutBase64(msgRaw)
-			continue
+		toks, imgs, role, turnText := e.inspectMessageOrItem(msgRaw)
+		estTokens += toks
+		imageCount += imgs
+		if turnText != "" {
+			if role == "user" {
+				userTurns = append(userTurns, turnText)
+			} else {
+				systemParts = append(systemParts, turnText)
+			}
 		}
-		// Small per-message framing overhead.
-		estTokens += 4
+	}
 
-		var role string
-		if rawRole, ok := msgMap["role"]; ok {
-			_ = json.Unmarshal(rawRole, &role)
-		}
-
-		// Inspect content (string or array of blocks).
-		if rawContent, ok := msgMap["content"]; ok && isNonNullJSON(rawContent) {
-			collectText := role == "user" || role == "system" || role == "developer"
-			toks, imgs, turnText := e.inspectContent(rawContent, collectText)
-			estTokens += toks
-			imageCount += imgs
-			if turnText != "" {
-				if role == "user" {
-					userTurns = append(userTurns, turnText)
-				} else {
-					systemParts = append(systemParts, turnText)
+	// OpenAI Responses API uses top-level `input` (a string or an array of input items).
+	if rawInput, ok := top["input"]; ok && isNonNullJSON(rawInput) {
+		var strInput string
+		if json.Unmarshal(rawInput, &strInput) == nil {
+			estTokens += 4 + e.estimateTextWithoutBase64(strInput)
+			if strInput != "" {
+				userTurns = append(userTurns, strInput)
+			}
+		} else {
+			var items []json.RawMessage
+			if json.Unmarshal(rawInput, &items) == nil {
+				for _, itemRaw := range items {
+					toks, imgs, role, turnText := e.inspectMessageOrItem(itemRaw)
+					estTokens += toks
+					imageCount += imgs
+					if turnText != "" {
+						if role == "user" || role == "" {
+							userTurns = append(userTurns, turnText)
+						} else {
+							systemParts = append(systemParts, turnText)
+						}
+					}
 				}
+			} else {
+				estTokens += e.estimateRawWithoutBase64(rawInput)
 			}
-		}
-
-		// Inspect all other non-content message fields (OpenAI tool_calls, function_call,
-		// reasoning_content, name, tool_call_id, etc.) conservatively so agentic payloads
-		// are never undercounted.
-		for k, v := range msgMap {
-			if k == "role" || k == "content" || !isNonNullJSON(v) {
-				continue
-			}
-			estTokens += e.estimateRawWithoutBase64(v)
 		}
 	}
 
@@ -233,6 +250,7 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 // so one pass covers both dialects:
 //
 //   - OpenAI Chat Completions: response_format.type == "json_schema".
+//   - OpenAI Responses: text.format.type == "json_schema".
 //   - Anthropic Messages: output_config.format.type == "json_schema", or the deprecated beta
 //     form, top-level output_format.type == "json_schema".
 //   - Either dialect: a tool definition with strict: true (Anthropic and flat function tools
@@ -243,12 +261,15 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 //     or a named function). That is a tools requirement, already covered by HasTools; treating
 //     it as structured output would over-prune models that call tools well without
 //     schema-constrained decoding.
-//   - OpenAI response_format type "json_object" (JSON mode). It promises syntactically valid
-//     JSON only, not schema adherence, and is far more widely supported.
+//   - OpenAI response_format / text.format type "json_object" (JSON mode). It promises
+//     syntactically valid JSON only, not schema adherence, and is far more widely supported.
 //
 // Every field is client-controlled, so values of the wrong JSON type are ignored.
 func needsStructuredOutput(top map[string]json.RawMessage, tools []json.RawMessage) bool {
 	if isJSONSchemaFormat(top["response_format"]) || isJSONSchemaFormat(top["output_format"]) {
+		return true
+	}
+	if textCfg := jsonObject(top["text"]); textCfg != nil && isJSONSchemaFormat(textCfg["format"]) {
 		return true
 	}
 	if outCfg := jsonObject(top["output_config"]); outCfg != nil && isJSONSchemaFormat(outCfg["format"]) {
@@ -332,8 +353,90 @@ func userIDSessionComponent(userID string) string {
 	return strings.TrimSpace(userID[i+len("_session_"):])
 }
 
+// inspectMessageOrItem inspects a single message object (OpenAI Chat / Anthropic) or
+// Responses API input item (message, function_call, function_call_output, reasoning, etc.).
+func (e *Estimator) inspectMessageOrItem(itemRaw json.RawMessage) (tokens int, images int, role string, turnText string) {
+	var strItem string
+	if json.Unmarshal(itemRaw, &strItem) == nil {
+		return 4 + e.estimateTextWithoutBase64(strItem), 0, "user", strItem
+	}
+
+	var itemMap map[string]json.RawMessage
+	if err := json.Unmarshal(itemRaw, &itemMap); err != nil {
+		return e.estimateRawWithoutBase64(itemRaw), 0, "", ""
+	}
+	// Small per-message/item framing overhead.
+	tokens += 4
+
+	if rawRole, ok := itemMap["role"]; ok {
+		_ = json.Unmarshal(rawRole, &role)
+	}
+	var itemType string
+	if rawType, ok := itemMap["type"]; ok {
+		_ = json.Unmarshal(rawType, &itemType)
+	}
+
+	handledContent := false
+	if rawContent, ok := itemMap["content"]; ok && isNonNullJSON(rawContent) {
+		handledContent = true
+		collectText := role == "user" || role == "system" || role == "developer"
+		toks, imgs, txt := e.inspectContent(rawContent, collectText)
+		tokens += toks
+		images += imgs
+		turnText = txt
+	}
+
+	// Responses API function_call_output / computer_call_output carry tool results in `output`
+	// (string, content-part array, or screenshot object).
+	if rawOutput, ok := itemMap["output"]; ok && isNonNullJSON(rawOutput) {
+		toks, imgs, _ := e.inspectContent(rawOutput, false)
+		tokens += toks
+		images += imgs
+	}
+
+	// Bare typed content items inside Responses `input` arrays (without a wrapping `content`).
+	skipImageURL := false
+	skipText := false
+	if !handledContent && itemType != "" {
+		switch itemType {
+		case "image_url", "image", "input_image", "computer_screenshot":
+			images++
+			skipImageURL = true
+		case "text", "input_text":
+			if rawText, ok := itemMap["text"]; ok && isNonNullJSON(rawText) {
+				var txt string
+				if json.Unmarshal(rawText, &txt) == nil {
+					tokens += e.estimateTextWithoutBase64(txt)
+					if role == "" || role == "user" || role == "system" || role == "developer" {
+						turnText = txt
+					}
+					skipText = true
+				}
+			}
+		}
+	}
+
+	// Inspect all other non-content fields (OpenAI tool_calls, function_call, arguments,
+	// reasoning_content, summary, name, call_id, etc.) conservatively so agentic payloads
+	// are never undercounted.
+	for k, v := range itemMap {
+		if k == "role" || k == "content" || k == "output" || !isNonNullJSON(v) {
+			continue
+		}
+		if skipImageURL && k == "image_url" {
+			continue
+		}
+		if skipText && k == "text" {
+			continue
+		}
+		tokens += e.estimateRawWithoutBase64(v)
+	}
+	return tokens, images, role, turnText
+}
+
 // inspectContent recursively inspects an OpenAI/Anthropic message content payload
-// (string or array of content blocks, including nested tool_result content arrays).
+// (string, single content object, or array of content blocks, including nested tool_result
+// or Responses function_call_output content arrays).
 func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (tokens int, images int, userText string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -342,14 +445,20 @@ func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (t
 	var strContent string
 	if err := json.Unmarshal(trimmed, &strContent); err == nil {
 		if collectUserText {
-			return e.EstimateText(strContent), 0, strContent
+			return e.estimateTextWithoutBase64(strContent), 0, strContent
 		}
-		return e.EstimateText(strContent), 0, ""
+		return e.estimateTextWithoutBase64(strContent), 0, ""
 	}
 
 	var blocks []json.RawMessage
 	if err := json.Unmarshal(trimmed, &blocks); err != nil {
-		return e.estimateRawWithoutBase64(trimmed), 0, ""
+		// Handle single-object content payloads (e.g. Responses computer_call_output
+		// `output: {"type": "computer_screenshot", "image_url": "..."}`).
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			blocks = []json.RawMessage{trimmed}
+		} else {
+			return e.estimateRawWithoutBase64(trimmed), 0, ""
+		}
 	}
 
 	var turnBuf strings.Builder
@@ -367,11 +476,11 @@ func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (t
 			continue
 		}
 		switch hdr.Type {
-		case "image_url", "image", "input_image":
+		case "image_url", "image", "input_image", "computer_screenshot":
 			images++
-		case "text", "input_text":
+		case "text", "input_text", "output_text", "summary_text":
 			if hdr.Text != "" {
-				tokens += e.EstimateText(hdr.Text)
+				tokens += e.estimateTextWithoutBase64(hdr.Text)
 				if collectUserText {
 					if turnBuf.Len() > 0 {
 						turnBuf.WriteByte('\n')
@@ -407,6 +516,16 @@ func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (t
 		}
 	}
 	return tokens, images, turnBuf.String()
+}
+
+func (e *Estimator) estimateTextWithoutBase64(s string) int {
+	if s == "" {
+		return 0
+	}
+	if strings.Contains(s, ";base64,") {
+		s = dataURIBase64Re.ReplaceAllString(s, "data:stripped;base64,")
+	}
+	return e.EstimateText(s)
 }
 
 func (e *Estimator) estimateRawWithoutBase64(raw json.RawMessage) int {
