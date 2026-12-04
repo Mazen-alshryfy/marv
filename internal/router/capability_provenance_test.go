@@ -26,12 +26,12 @@ func TestCapabilityRejectionProvenance(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   cloud:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: ` + srv.URL + `
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + srv.URL + `
     keys: [sk-test]
     passthrough: [claude-sonnet-4-6, quick]
     aliases:

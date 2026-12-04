@@ -103,17 +103,18 @@ func TestCrossDialectTruncatedStreamIsAFailure(t *testing.T) {
 	oai := sseUpstream(t, "m", oaiRole, oaiText) // no finish_reason, no [DONE]
 	anth := sseUpstream(t, "c", anthStart, anthText)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    type: anthropic-compatible
-    base_url: `+anth.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
 `)
@@ -143,23 +144,25 @@ func TestCrossDialectInBandStreamErrors(t *testing.T) {
 	lateFail := sseUpstream(t, "c", anthStart, anthText, anthError) // error after commit
 	good := sseUpstream(t, "m", oaiRole, oaiText, oaiStop)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   failing:
-    type: anthropic-compatible
-    base_url: `+failing.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+failing.URL+`
     keys: ["k"]
     passthrough: ["c"]
   late:
-    type: anthropic-compatible
-    base_url: `+lateFail.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+lateFail.URL+`
     keys: ["k"]
     passthrough: ["c"]
   good:
-    type: openai
-    base_url: `+good.URL+`
+    endpoint:
+      base_url: `+good.URL+`
     passthrough: ["m"]
 virtual_providers:
   virtual:
@@ -191,17 +194,18 @@ func TestCrossDialectUntranslatableRequestFallsBack(t *testing.T) {
 	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"from oai"},"finish_reason":"stop"}]}`)
 	anth := jsonUpstream(t, "c", `{"id":"x","type":"message","role":"assistant","model":"c","content":[{"type":"text","text":"from anth"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    type: anthropic-compatible
-    base_url: `+anth.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
 virtual_providers:
@@ -236,17 +240,17 @@ func TestCrossDialectMalformedSuccessFallsBack(t *testing.T) {
 	bad := jsonUpstream(t, "m", `{"error":{"message":"boom"}}`)
 	good := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"fine"},"finish_reason":"stop"}]}`)
 	srv, _ := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   bad:
-    type: openai
-    base_url: `+bad.URL+`
+    endpoint:
+      base_url: `+bad.URL+`
     passthrough: ["m"]
   good:
-    type: openai
-    base_url: `+good.URL+`
+    endpoint:
+      base_url: `+good.URL+`
     passthrough: ["m"]
 virtual_providers:
   virtual:
@@ -274,7 +278,7 @@ func TestCrossDialectKeepalivesHoldStreamIdle(t *testing.T) {
 	chunks = append(chunks, oaiText, oaiStop)
 	oai := sseUpstream(t, "m", chunks...)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -282,8 +286,8 @@ server:
     stream_idle: 100ms
 providers:
   oai:
-    type: openai
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
 `)
 	_, body := postJSON(t, srv.URL+"/v1/messages", `{"model":"oai/m","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
@@ -340,7 +344,7 @@ func TestCrossDialectUntranslatableDoesNotMaskRetryableFailure(t *testing.T) {
 	})
 	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -348,18 +352,20 @@ server:
     ttft_per_1k_tokens: 0ms
 providers:
   stall:
-    type: anthropic-compatible
-    base_url: `+stall.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+stall.URL+`
     keys: ["k"]
     passthrough: ["c"]
   hangup:
-    type: anthropic-compatible
-    base_url: `+hangup.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+hangup.URL+`
     keys: ["k"]
     passthrough: ["c"]
   oai:
-    type: openai
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
 virtual_providers:
   virtual:
@@ -397,13 +403,13 @@ virtual_providers:
 func TestCrossDialectUntranslatableClientMessageHidesInternals(t *testing.T) {
 	oai := jsonUpstream(t, "m", `{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}]}`)
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["m"]
 `)
 	// tool_choice names a tool that only exists as a dropped server tool.

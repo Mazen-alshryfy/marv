@@ -364,10 +364,9 @@ function renderModels() {
   html += '<div class="prov-grid">';
   for (const p of (STATE.providers || [])) {
     html += '<div class="prov"><div class="id"><code>' + esc(p.id) + "</code> " + statusBadge(p.status) + "</div>";
-    const dialectLabel = p.dialects && p.dialects.length > 1
-      ? "dialects " + p.dialects.map(esc).join(", ")
-      : "dialect " + esc(p.dialect);
-    html += '<div class="kv">' + esc(p.type) + " · " + dialectLabel +
+    const dialectLabel = (p.dialects && p.dialects.length > 1 ? "dialects " : "dialect ") +
+      (p.dialects ? p.dialects.map(esc).join(", ") : "");
+    html += '<div class="kv">' + (p.engine ? esc(p.engine) + " · " : "") + dialectLabel +
       (p.local ? " · <span style='color:var(--ok)'>local</span>" : "") +
       (p.discover ? " · discover" : "") + " · " + p.discovered_count + " discovered</div>";
     html += '<div class="kv">keys: ' + p.keys + (p.slots ? " · slots " + p.slots.busy + "/" + p.slots.total : "") +
@@ -492,9 +491,9 @@ function renderGaps() {
     "Table values count as known and can reject a request; if one is wrong for this deployment, override it or set <code>embedded_capabilities: false</code> on the provider. " +
     "Define values in <code>providers.&lt;id&gt;.default_capabilities</code> or per-model under <code>providers.&lt;id&gt;.models</code>.</p>";
   if (!g.length) return html + '<div class="empty">no unknown or table-filled attributes on any listed model</div>';
-  html += '<table><tr><th>Model</th><th>Provider type</th><th>Unknown attributes</th><th>From embedded table</th></tr>';
+  html += '<table><tr><th>Model</th><th>Engine</th><th>Unknown attributes</th><th>From embedded table</th></tr>';
   for (const m of g) {
-    html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + esc(m.provider_type) + "</td><td>";
+    html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + (m.engine ? esc(m.engine) : "—") + "</td><td>";
     for (const a of (m.missing_attrs || [])) {
       html += a.discoverable
         ? '<span class="badge meta" title="marv auto-discovers this when the server reports it">' + esc(a.name) + " auto*</span> "
@@ -512,7 +511,7 @@ function renderGaps() {
   html += "</table>";
   html += '<div class="legend"><ul role="list">' +
     "<li><b>manual</b> = never auto-discovered — only config.</li>" +
-    "<li><b>auto*</b> = marv discovers it from this server type when the server reports it (llama.cpp/strata <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
+    "<li><b>auto*</b> = marv discovers it from this engine when the server reports it (llama.cpp <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
     "if still unknown the server likely does not report it, so define it manually.</li>" +
     "<li><b>from table</b> = value filled by the embedded capability table rule shown (nothing in config or discovery set it).</li>" +
     "<li>Virtual models are not listed (they route fail-open).</li>" +

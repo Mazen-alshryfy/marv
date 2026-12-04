@@ -8,7 +8,7 @@ import (
 func TestOTLPSampleRatio(t *testing.T) {
 	load := func(ratioLine string) (*Config, error) {
 		return Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -18,8 +18,8 @@ telemetry:
 `+ratioLine+`
 providers:
   p1:
-    type: openai
-    base_url: http://127.0.0.1:8000
+    endpoint:
+      base_url: http://127.0.0.1:8000
 `), LoadOptions{})
 	}
 

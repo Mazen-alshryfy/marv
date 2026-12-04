@@ -190,20 +190,21 @@ func TestCountTokensPassesThroughToNativeAnthropicProvider(t *testing.T) {
 	up := newCountUpstream(t, []string{"m"}, answerCount(4242))
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
   dual:
-    type: vllm
-    dialects: [openai, anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      engine: vllm
+      dialects: [openai, anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
 `, nil)
@@ -279,7 +280,7 @@ func TestCountTokensFallsBackToEstimate(t *testing.T) {
 	})
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -290,15 +291,15 @@ circuit_breakers:
     cooldown: 30s
 providers:
   single:
-    type: openai
-    dialect: openai
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [openai]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
   dual:
-    type: openai
-    dialects: [openai, anthropic]
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m"]
 `, nil)
@@ -381,22 +382,23 @@ func TestCountTokensLocalOnlyNeverReachesNonLocalProvider(t *testing.T) {
 	local := newCountUpstream(t, []string{"m"}, answerCount(2))
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   admin_key: a
 providers:
   cloud:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+cloud.URL+`
     local: false
-    base_url: `+cloud.URL+`
     keys: ["k"]
     passthrough: ["m"]
   loc:
-    type: llamacpp
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: `+local.URL+`
     local: true
-    dialects: [openai, anthropic]
-    base_url: `+local.URL+`
     passthrough: ["m"]
 virtual_keys:
   open:
@@ -456,14 +458,14 @@ virtual_providers:
 func TestCountTokensHonoursVirtualKeyAllowList(t *testing.T) {
 	up := newCountUpstream(t, []string{"m"}, answerCount(9))
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   admin_key: a
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["m", "other"]
 virtual_keys:
@@ -502,16 +504,16 @@ func TestCountTokensNeverInvokesClassifierOrPinsSession(t *testing.T) {
 	clf := &countingClassifier{class: "big"}
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:
   enabled: true
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k"]
     passthrough: ["small", "big", "fallback", "clf"]
 virtual_providers:
@@ -612,26 +614,26 @@ func TestCountTokensWarnsOncePerProviderOnUpstreamCredentialFailure(t *testing.T
 	logs := &captureHandler{}
 
 	h := newCountHarness(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   p1:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k-secret-one"]
     passthrough: ["m"]
   p2:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k-secret-two"]
     passthrough: ["m"]
   p3:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: `+up.URL+`
+    endpoint:
+      dialects: [anthropic]
+      base_url: `+up.URL+`
     keys: ["k-secret-three"]
     passthrough: ["m"]
 `, nil, func(s *Server) { s.logger = slog.New(logs) })

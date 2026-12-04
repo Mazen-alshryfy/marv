@@ -12,7 +12,7 @@ const (
 	// SourceProviderDefault is providers.<id>.default_capabilities.
 	SourceProviderDefault CapabilitySourceKind = "provider_default"
 	// SourceDiscovery is runtime metadata read from the upstream server
-	// (llama.cpp/strata /props, vLLM max_model_len).
+	// (llama.cpp /props, vLLM max_model_len).
 	SourceDiscovery CapabilitySourceKind = "discovery"
 	// SourceModelConfig is providers.<id>.models.<model>.capabilities.
 	SourceModelConfig CapabilitySourceKind = "model_config"

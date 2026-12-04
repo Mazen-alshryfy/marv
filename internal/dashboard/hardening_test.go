@@ -364,7 +364,7 @@ func TestDashboardUIEscapesUpstreamStrings(t *testing.T) {
 		"id", "name", "status_reason", "avatar", "html_url", "login",
 		"target", "local_fallback", "signals", "examples", "when", "scope",
 		"reason", "virtual_model", "class_name", "match", "as",
-		"provider_type", "type", "dialect", "dialects", "catch_all",
+		"engine", "type", "dialect", "dialects", "catch_all",
 		"response_model_mode", "escalation_policy", "ttl", "allowed_models",
 		"passthrough",
 	}
@@ -435,7 +435,7 @@ func TestDashboardProviderOutageDoesNotFloodHealthView(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	fx := setupDash(t, nil, testDashCfg())
-	fx.cfg.Providers["hiddenprov"].BaseURL = srv.URL
+	fx.cfg.Providers["hiddenprov"].Endpoint.BaseURL = srv.URL
 	refresh := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -499,11 +499,14 @@ func TestDashboardStateNeverSurfacesSecrets(t *testing.T) {
 	)
 	prov := fx.cfg.Providers["hiddenprov"]
 	prov.Keys = []string{upstreamKey}
-	prov.BaseURL = fmt.Sprintf("http://user:%s@hidden.example.invalid:9/v1", urlPassword)
+	prov.Endpoint.BaseURL = fmt.Sprintf("http://user:%s@hidden.example.invalid:9/v1", urlPassword)
 	fx.cfg.Providers["urlcreds"] = &config.ProviderConfig{
-		Type: "openai-compatible", Dialect: "openai", Local: false,
-		BaseURL: "https://other:pw2@creds.example.invalid?debug=1",
-		Keys:    []string{"sk-other-secret"},
+		Endpoint: config.ProviderEndpoint{
+			Dialects: []string{"openai"},
+			BaseURL:  "https://other:pw2@creds.example.invalid?debug=1",
+		},
+		Local: false,
+		Keys:  []string{"sk-other-secret"},
 	}
 	fx.cfg.Server.AdminKey = "admin-SUPERSECRET-222"
 	fx.cfg.Dashboard.SessionSecret = testSecret
@@ -880,7 +883,7 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 	t.Run("0-hit failing alias stays visible and enters Health.Models", func(t *testing.T) {
 		srv := fakeProvider(t, `{"data":[{"id":"unrelated-model"}]}`)
 		cfg := &config.Config{
-			Version: 1,
+			Version: 2,
 			Server: config.ServerConfig{
 				Listen: ":8080", MaxNestingDepth: 3, ResponseModelMode: "requested",
 				AllowAnonymous: true,
@@ -888,8 +891,8 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 			},
 			Providers: map[string]*config.ProviderConfig{
 				"remote": {
-					Type: "openai-compatible", Dialect: "openai", Dialects: []string{"openai"},
-					Local: false, BaseURL: srv.URL, Keys: []string{"k"},
+					Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}, BaseURL: srv.URL},
+					Local:    false, Keys: []string{"k"},
 					Aliases: []config.AliasRule{{Match: "expected-model*", As: "expected"}},
 				},
 			},

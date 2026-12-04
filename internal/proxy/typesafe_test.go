@@ -21,13 +21,14 @@ func TestTypeSafeModelRefusesChatRequests(t *testing.T) {
 	}))
 	t.Cleanup(ts.Close)
 	srv, _ := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   ts:
-    type: typesafe-compatible
-    base_url: `+ts.URL+`
+    endpoint:
+      dialects: [typesafe]
+      base_url: `+ts.URL+`
     keys: ["k"]
     passthrough: ["jev-latest"]
 `)

@@ -43,16 +43,16 @@ func TestThinkingLevelsFromCatalogMappedAndRecorded(t *testing.T) {
 	defer anthUpstream.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthUpstream.URL + `
     local: false
-    base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
     models:
@@ -154,16 +154,16 @@ func TestThinkingMappingClearedOnFallbackToNativeCandidate(t *testing.T) {
 	defer oaiUpstream.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested
 providers:
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthUpstream.URL + `
     local: false
-    base_url: ` + anthUpstream.URL + `
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
     models:
@@ -172,10 +172,10 @@ providers:
           reasoning: true
           thinking_levels: [medium, xhigh]
   oai2:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + oaiUpstream.URL + `
     local: true
-    base_url: ` + oaiUpstream.URL + `
     keys: ["oai-secret"]
     passthrough: ["qwen3.8-27b"]
 virtual_providers:

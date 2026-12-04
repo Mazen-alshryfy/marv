@@ -720,7 +720,7 @@ func (r *Router) resolveTarget(
 		return nil, err
 	}
 	if !providerCompatibleWithDialect(rt.ProviderCfg, req.Dialect, req.RequireNativeDialect) {
-		return nil, fmt.Errorf("%w: model %q speaks %v, endpoint expects %q", ErrDialectMismatch, rt.CanonicalID, rt.ProviderCfg.Dialects, req.Dialect)
+		return nil, fmt.Errorf("%w: model %q speaks %v, endpoint expects %q", ErrDialectMismatch, rt.CanonicalID, rt.ProviderCfg.Endpoint.Dialects, req.Dialect)
 	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
 	if !isCatchAll {
@@ -1467,7 +1467,7 @@ func providerCompatibleWithDialect(p *config.ProviderConfig, reqDialect string, 
 	if requireNative {
 		return false
 	}
-	return dialect.CanTranslate(reqDialect, p.Dialect)
+	return dialect.CanTranslate(reqDialect, p.PrimaryDialect())
 }
 
 func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {

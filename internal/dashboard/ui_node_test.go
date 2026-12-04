@@ -39,7 +39,7 @@ func TestDashboardStateJSONContract(t *testing.T) {
 		MaxOutputTokens:   &maxOut,
 	}
 	cfg := &config.Config{
-		Version: 1,
+		Version: 2,
 		Server: config.ServerConfig{
 			Listen: ":8080", MaxNestingDepth: 3, ResponseModelMode: "requested",
 			AllowAnonymous: true,
@@ -47,8 +47,8 @@ func TestDashboardStateJSONContract(t *testing.T) {
 		},
 		Providers: map[string]*config.ProviderConfig{
 			"local": {
-				Type: "llamacpp", Dialect: "openai", Dialects: []string{"openai"},
-				Local: true, Discover: true, BaseURL: srv.URL,
+				Endpoint: config.ProviderEndpoint{Engine: config.EngineLlamaCpp, Dialects: []string{"openai"}, BaseURL: srv.URL},
+				Local:    true, Discover: true,
 				DefaultCapabilities: fullCaps,
 			},
 		},

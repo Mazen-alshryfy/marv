@@ -88,24 +88,25 @@ func TestProxyEndToEndStreamingFallbackAndLocalOnly(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   admin_key: secret-admin
 providers:
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localSrv.URL + `
     local: true
-    base_url: ` + localSrv.URL + `
     discover: true
     aliases:
       - match: "qwen3.8-flash-next*"
         as: "qwen3.8-flash-next"
   openrouter:
-    type: openrouter
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["or-secret"]
     passthrough:
       - "qwen/qwen4-max"
@@ -327,7 +328,7 @@ func TestNonStreamIgnoresTTFTTimeoutAndStreamEnforcesIdleTimeout(t *testing.T) {
 	defer slowSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -336,10 +337,11 @@ server:
     stream_idle: 150ms
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + slowSrv.URL + `
     local: true
-    base_url: ` + slowSrv.URL + `
     discover: true
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
@@ -420,27 +422,30 @@ func TestProxyErrorSanitizationTruncationAndRetryAfter(t *testing.T) {
 	defer rlSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   trunc:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + truncSrv.URL + `
     local: true
-    base_url: ` + truncSrv.URL + `
     discover: true
   rl:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + rlSrv.URL + `
     local: true
-    base_url: ` + rlSrv.URL + `
     discover: true
   dead:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     passthrough: ["dead-model"]
 `
 	cfg, _ := config.Load([]byte(rawYAML), config.LoadOptions{})
@@ -722,35 +727,38 @@ func TestDuplicateModelSmugglingAndUpstream401MappingAndDeferredLocalFallback(t 
 	defer localClfSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   authfail:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + auth401Srv.URL + `
     local: true
-    base_url: ` + auth401Srv.URL + `
     keys: ["bad-up-key"]
     discover: true
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + auth401Srv.URL + `
     local: false
-    base_url: ` + auth401Srv.URL + `
     keys: ["cloud-key"]
     passthrough: ["cloud-clf"]
   localok:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localOKSrv.URL + `
     local: true
-    base_url: ` + localOKSrv.URL + `
     discover: true
   localclf:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localClfSrv.URL + `
     local: true
-    base_url: ` + localClfSrv.URL + `
     discover: true
 virtual_providers:
   virtual:
@@ -949,7 +957,7 @@ func TestProxyPhase2StickyFallbackRealTTFTAndBreaker503RetryAfter(t *testing.T) 
 	defer slowStreamSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:
@@ -961,24 +969,25 @@ circuit_breakers:
     cooldown: 30s
 providers:
   p1:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + primarySrv.URL + `
     local: false
-    base_url: ` + primarySrv.URL + `
     keys: ["k1"]
     passthrough: ["a"]
   p2:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + secondarySrv.URL + `
     local: false
-    base_url: ` + secondarySrv.URL + `
     keys: ["k2"]
     passthrough: ["b"]
   p3:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + slowStreamSrv.URL + `
     local: true
-    base_url: ` + slowStreamSrv.URL + `
     discover: true
 virtual_providers:
   virtual:
@@ -1102,22 +1111,22 @@ func TestAnthropicUserIDPinsSessionFromFirstTurn(t *testing.T) {
 	defer secondary.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:
   enabled: true
 providers:
   p1:
-    type: openai
-    dialects: [openai, anthropic]
-    base_url: ` + primary.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: ` + primary.URL + `
     keys: ["k1"]
     passthrough: ["a"]
   p2:
-    type: openai
-    dialects: [openai, anthropic]
-    base_url: ` + secondary.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: ` + secondary.URL + `
     keys: ["k2"]
     passthrough: ["b"]
 virtual_providers:
@@ -1239,7 +1248,7 @@ func TestSSEPreCommitTTFTTimeoutFallsBackAndMeasuresContentDelta(t *testing.T) {
 	defer contentDelaySrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -1247,17 +1256,17 @@ server:
     stream_idle: 1s
 providers:
   p1:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + stalledSrv.URL + `
     local: false
-    base_url: ` + stalledSrv.URL + `
     keys: ["k1"]
     passthrough: ["stalled"]
   p2:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + contentDelaySrv.URL + `
     local: false
-    base_url: ` + contentDelaySrv.URL + `
     keys: ["k2"]
     passthrough: ["ok"]
 virtual_providers:
@@ -1340,17 +1349,17 @@ func newTTFTTestServer(t *testing.T, firstEventDelay time.Duration, timeoutsYAML
 	t.Cleanup(upstream.Close)
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
 ` + timeoutsYAML + `
 providers:
   p1:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + upstream.URL + `
     local: false
-    base_url: ` + upstream.URL + `
     keys: ["k1"]
     passthrough: ["slow"]
 `
@@ -1475,27 +1484,28 @@ func TestNativeMultiDialectProviderPassesThroughWithoutTranslation(t *testing.T)
 	defer alt.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   both:
-    type: llamacpp
-    dialects: [openai, anthropic]
-    base_url: ` + main.URL + `
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   split:
-    type: openai
-    dialects: [openai, anthropic]
-    dialect_base_urls:
-      anthropic: ` + alt.URL + `
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      dialect_base_urls:
+        anthropic: ` + alt.URL + `
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   single:
-    type: openai
-    base_url: ` + main.URL + `
+    endpoint:
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
 `
@@ -1613,44 +1623,45 @@ func TestNativeMultiDialectURLAuthLocalOnlyAndDiagnostics(t *testing.T) {
 	defer missing.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   sloppy:
-    type: openai
-    dialects: [openai, anthropic]
-    dialect_base_urls:
-      anthropic: ` + alt.URL + `/anth/v1/
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      dialect_base_urls:
+        anthropic: ` + alt.URL + `/anth/v1/
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   anth:
-    type: anthropic-compatible
-    dialects: [anthropic, openai]
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [anthropic, openai]
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   beareronly:
-    type: openai
-    dialects: [openai, anthropic]
-    dialect_auth:
-      anthropic: bearer
-    base_url: ` + main.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      dialect_auth:
+        anthropic: bearer
+      base_url: ` + main.URL + `
     keys: ["k"]
     passthrough: ["m"]
   loc:
-    type: vllm
+    endpoint:
+      engine: vllm
+      dialects: [openai, anthropic]
+      dialect_base_urls:
+        anthropic: ` + alt.URL + `
+      base_url: ` + main.URL + `
     local: true
-    dialects: [openai, anthropic]
-    dialect_base_urls:
-      anthropic: ` + alt.URL + `
-    base_url: ` + main.URL + `
     passthrough: ["m"]
   overdeclared:
-    type: openai
-    dialects: [openai, anthropic]
-    base_url: ` + missing.URL + `
+    endpoint:
+      dialects: [openai, anthropic]
+      base_url: ` + missing.URL + `
     keys: ["k"]
     passthrough: ["m"]
 `

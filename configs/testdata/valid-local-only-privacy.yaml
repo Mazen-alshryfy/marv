@@ -1,15 +1,16 @@
 # Mock Config 2: Privacy & `:local-only` Matrix (Valid)
 # Exercises local_fallback promotion, fail-closed rejections, and virtual key force_local_only.
 
-version: 1
+version: 2
 
 telemetry:
   redact_local_only_bodies: true
 
 providers:
   cloud-openai:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: https://api.openai.com
     local: false
     keys:
       - ${env.OPENAI_API_KEY}
@@ -17,11 +18,11 @@ providers:
       - "gpt-5*"
 
   local-box:
-    type: llamacpp
-    dialect: openai
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: http://local-box.lan:8095
     local: true
-    base_url: http://local-box.lan:8095
     discover: true
 
 virtual_keys:

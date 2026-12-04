@@ -1,17 +1,18 @@
 # Mock Config 7: Nesting Depth Exceeded (INVALID — must be rejected)
 # max_nesting_depth: 2, but chain is depth 3: level-1 -> level-2 -> level-3 -> level-4
 
-version: 1
+version: 2
 
 server:
   max_nesting_depth: 2
 
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
 
 virtual_keys:
   k1:

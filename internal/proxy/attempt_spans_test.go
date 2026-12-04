@@ -122,7 +122,7 @@ func TestOTLPSpanPerUpstreamAndClassifierAttempt(t *testing.T) {
 	defer fbB.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -130,17 +130,17 @@ telemetry:
     enabled: true
     endpoint: ` + collector.URL + `
 providers:
-  clfbad: { type: llamacpp, dialect: openai, local: true, base_url: ` + clfBad.URL + `, discover: true }
-  clfgood: { type: llamacpp, dialect: openai, local: true, base_url: ` + clfGood.URL + `, discover: true }
+  clfbad: { endpoint: { engine: llamacpp, dialects: [openai], base_url: ` + clfBad.URL + ` }, local: true, discover: true }
+  clfgood: { endpoint: { engine: llamacpp, dialects: [openai], base_url: ` + clfGood.URL + ` }, local: true, discover: true }
   p1:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + limited.URL + `
     local: true
-    base_url: ` + limited.URL + `
     keys: ["k1", "k2"]
     passthrough: ["m"]
-  p2: { type: openai, dialect: openai, local: true, base_url: ` + fbA.URL + `, passthrough: ["m"] }
-  p3: { type: openai, dialect: openai, local: true, base_url: ` + fbB.URL + `, passthrough: ["m"] }
+  p2: { endpoint: { dialects: [openai], base_url: ` + fbA.URL + ` }, local: true, passthrough: ["m"] }
+  p3: { endpoint: { dialects: [openai], base_url: ` + fbB.URL + ` }, local: true, passthrough: ["m"] }
 virtual_providers:
   virtual:
     models:
@@ -324,7 +324,7 @@ func TestOTLPAttemptSpansForTimeoutAndTruncatedBody(t *testing.T) {
 	defer trunc.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -334,8 +334,8 @@ telemetry:
     enabled: true
     endpoint: ` + collector.URL + `
 providers:
-  p1: { type: openai, dialect: openai, local: true, base_url: ` + stall.URL + `, passthrough: ["m"] }
-  p2: { type: openai, dialect: openai, local: true, base_url: ` + trunc.URL + `, passthrough: ["m"] }
+  p1: { endpoint: { dialects: [openai], base_url: ` + stall.URL + ` }, local: true, passthrough: ["m"] }
+  p2: { endpoint: { dialects: [openai], base_url: ` + trunc.URL + ` }, local: true, passthrough: ["m"] }
 virtual_providers:
   virtual:
     models:

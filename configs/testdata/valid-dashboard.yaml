@@ -1,7 +1,7 @@
 # Mock Config 2: Read-only SSO Admin Dashboard (Valid)
 # Based on valid-full-dsl.yaml; exercises the opt-in dashboard section.
 
-version: 1
+version: 2
 
 server:
   listen: ":8080"
@@ -39,8 +39,8 @@ dashboard:
 
 providers:
   openai:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
     local: false
     keys:
       - ${env.OPENAI_API_KEY}
@@ -48,10 +48,11 @@ providers:
       - "gpt-5*"
 
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://yoshi.lab.home.arpa:8095
     local: true
-    base_url: http://yoshi.lab.home.arpa:8095
     discover: true
     aliases:
       - match: "qwen3.8-flash*"

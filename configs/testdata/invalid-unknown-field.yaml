@@ -1,14 +1,15 @@
 # Mock Config 10: Unknown YAML Field (INVALID — strict decoding must reject typos)
 # Catches privacy-critical typos such as `force_local_onyl` instead of `force_local_only`.
 
-version: 1
+version: 2
 
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
 
 virtual_keys:
   private-user:

@@ -1,14 +1,15 @@
 # Mock Config 4: Direct Routing Cycle (INVALID — must be rejected by static validator)
 # virtual/alpha -> virtual/beta -> virtual/alpha
 
-version: 1
+version: 2
 
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
 
 virtual_keys:
   k1:

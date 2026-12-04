@@ -45,7 +45,7 @@ func newResponsesMock(t *testing.T, name string, serveResponses bool) *responses
 			return
 		}
 		if r.URL.Path == "/metrics" {
-			// The catalog's vLLM queue probe (type: vllm), not an inference request:
+			// The catalog's vLLM queue probe (engine: vllm), not an inference request:
 			// answer like a server without the endpoint and do not count it as a hit.
 			http.NotFound(w, r)
 			return
@@ -131,7 +131,7 @@ func newResponsesHarness(t *testing.T) *responsesHarness {
 		local: newResponsesMock(t, "local", true),
 	}
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
@@ -139,30 +139,32 @@ server:
     ttft_per_1k_tokens: 0s
 providers:
   good:
-    type: openai
-    base_url: ` + h.good.srv.URL + `
+    endpoint:
+      base_url: ` + h.good.srv.URL + `
     keys: ["k"]
     passthrough: ["m"]
   flaky:
-    type: openai
-    base_url: ` + h.flaky.srv.URL + `
+    endpoint:
+      base_url: ` + h.flaky.srv.URL + `
     keys: ["k"]
     passthrough: ["m"]
   nores:
-    type: vllm
-    base_url: ` + h.nores.srv.URL + `
+    endpoint:
+      engine: vllm
+      base_url: ` + h.nores.srv.URL + `
     keys: ["k"]
     passthrough: ["m"]
   anth:
-    type: anthropic-compatible
-    dialect: anthropic
-    base_url: ` + h.anth.srv.URL + `
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + h.anth.srv.URL + `
     keys: ["k"]
     passthrough: ["m"]
   loc:
-    type: vllm
+    endpoint:
+      engine: vllm
+      base_url: ` + h.local.srv.URL + `
     local: true
-    base_url: ` + h.local.srv.URL + `
     passthrough: ["m"]
 virtual_providers:
   virtual:
@@ -367,9 +369,9 @@ func TestResponsesNeverSentToNonNativeProvider(t *testing.T) {
 // checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
 // must refuse whatever an earlier layer (routing, a future translator) lets through.
 func TestCheckResponsesEgress(t *testing.T) {
-	openai := &config.ProviderConfig{Dialect: "openai", Dialects: []string{"openai"}}
-	anthOnly := &config.ProviderConfig{Dialect: "anthropic", Dialects: []string{"anthropic"}}
-	anthBoth := &config.ProviderConfig{Dialect: "anthropic", Dialects: []string{"anthropic", "openai"}}
+	openai := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}}}
+	anthOnly := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic"}}}
+	anthBoth := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic", "openai"}}}
 	cases := []struct {
 		name     string
 		endpoint string
@@ -404,7 +406,7 @@ func TestCheckResponsesEgress(t *testing.T) {
 // dialect, nor use up that once-per-provider warning; and a primary-dialect 404 is noted too.
 func TestResponsesNotFoundDiagnostics(t *testing.T) {
 	s := &Server{}
-	anthBoth := &config.ProviderConfig{Dialect: "anthropic", Dialects: []string{"anthropic", "openai"}}
+	anthBoth := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic", "openai"}}}
 	s.noteDeclaredDialectUnsupported("anth", anthBoth, "openai", "http://u/v1/responses", http.StatusNotFound)
 	if _, seen := s.dialectWarned.Load("anth\x00openai"); seen {
 		t.Fatalf("a /v1/responses 404 consumed the declared-dialect warning")
@@ -412,7 +414,7 @@ func TestResponsesNotFoundDiagnostics(t *testing.T) {
 	if _, seen := s.dialectWarned.Load("anth\x00" + responsesPath); !seen {
 		t.Fatalf("expected a responses_endpoint_unsupported note for the provider")
 	}
-	openai := &config.ProviderConfig{Dialect: "openai", Dialects: []string{"openai"}}
+	openai := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}}}
 	s.noteDeclaredDialectUnsupported("vllm", openai, "openai", "http://u/v1/responses", http.StatusNotFound)
 	if _, seen := s.dialectWarned.Load("vllm\x00" + responsesPath); !seen {
 		t.Fatalf("a primary-dialect /v1/responses 404 was not noted")
@@ -436,13 +438,13 @@ func TestRewriteNestedResponseModelGatedOnEventType(t *testing.T) {
 // first-token deadline is scaled to the target's input window instead (up to a cap), when known.
 func TestStatefulTTFTTokensUseInputWindow(t *testing.T) {
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   p:
-    type: openai
-    base_url: http://127.0.0.1:1
+    endpoint:
+      base_url: http://127.0.0.1:1
     keys: ["k"]
     passthrough: ["m", "unknown"]
 `), config.LoadOptions{})
@@ -475,13 +477,13 @@ providers:
 // fallback off; a visible estimate above the cap still wins.
 func TestStatefulTTFTTokensCapped(t *testing.T) {
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   p:
-    type: openai
-    base_url: http://127.0.0.1:1
+    endpoint:
+      base_url: http://127.0.0.1:1
     keys: ["k"]
     passthrough: ["huge"]
 `), config.LoadOptions{})

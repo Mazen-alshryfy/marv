@@ -42,13 +42,14 @@ func TestTypeSafeDiscoveryWrongShapeIsReported(t *testing.T) {
 	}))
 	defer srv.Close()
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   ts:
-    type: typesafe-compatible
-    base_url: `+srv.URL+`
+    endpoint:
+      dialects: [typesafe]
+      base_url: `+srv.URL+`
     keys: ["k"]
 `), config.LoadOptions{})
 	if err != nil {

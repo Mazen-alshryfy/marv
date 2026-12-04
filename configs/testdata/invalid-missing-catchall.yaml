@@ -1,13 +1,14 @@
 # Mock Config 8: Complex Model Missing Catch-All & Too Few Classes (INVALID — must be rejected)
 
-version: 1
+version: 2
 
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
 
 virtual_keys:
   k1:

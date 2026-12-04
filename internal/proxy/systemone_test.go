@@ -40,18 +40,19 @@ func TestSystemOnePassthrough(t *testing.T) {
 	}))
 	t.Cleanup(chat.Close)
 	srv, _ := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   ts:
-    type: typesafe-compatible
-    base_url: `+ts.URL+`
+    endpoint:
+      dialects: [typesafe]
+      base_url: `+ts.URL+`
     keys: ["ts-secret"]
     passthrough: ["jev-latest"]
   chat:
-    type: openai-compatible
-    base_url: `+chat.URL+`
+    endpoint:
+      base_url: `+chat.URL+`
     keys: ["k"]
     passthrough: ["m"]
 virtual_providers:

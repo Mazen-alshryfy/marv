@@ -24,8 +24,8 @@ func TestLoadRealWorldAndValidFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatalf("expected valid config %s, got error: %v", path, err)
 			}
-			if cfg.Version != 1 {
-				t.Fatalf("expected version 1, got %d", cfg.Version)
+			if cfg.Version != 2 {
+				t.Fatalf("expected version 2, got %d", cfg.Version)
 			}
 			if !cfg.HasPlaceholderEnv {
 				t.Fatalf("expected HasPlaceholderEnv=true when AllowMissingEnv substituted env vars")
@@ -45,15 +45,20 @@ func TestRealWorldConfigDetails(t *testing.T) {
 	if coder == nil || coder.Classifier == nil {
 		t.Fatalf("expected virtual/coder classifier")
 	}
-	if coder.Classifier.Target != "typesafe/jev-latest" {
+	if coder.Classifier.Target != "ollaya[yoshi]/jevk5:latest" {
 		t.Fatalf("unexpected classifier target: %q", coder.Classifier.Target)
 	}
-	// No local_fallback: under `:local-only` this model fails closed.
+	// Primary classifier (ollaya[yoshi]) is local, so no separate local_fallback is needed.
 	if coder.Classifier.LocalFallback != "" {
 		t.Fatalf("unexpected classifier local_fallback: %q", coder.Classifier.LocalFallback)
 	}
-	if fb := coder.Classifier.Fallbacks; len(fb) != 1 || fb[0].Target != "openrouter/typesafe/jev-router" {
+	if fb := coder.Classifier.Fallbacks; len(fb) != 1 || fb[0].Target != "typesafe/jev-latest" {
 		t.Fatalf("unexpected classifier fallbacks: %+v", fb)
+	}
+
+	ollaya := cfg.Providers["ollaya[yoshi]"]
+	if ollaya == nil || !ollaya.Local || ollaya.Endpoint.Engine != EngineOllaya || ollaya.PrimaryDialect() != DialectTypeSafe {
+		t.Fatalf("expected local ollaya[yoshi] with defaulted typesafe dialect, got %+v", ollaya)
 	}
 
 	refs := cfg.ReferencedRealModels()
@@ -74,13 +79,13 @@ func TestRealWorldConfigDetails(t *testing.T) {
 	}
 }
 
-const dashboardTestBase = `version: 1
+const dashboardTestBase = `version: 2
 providers:
   p:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: https://api.example.com
     local: false
-    base_url: https://api.example.com
     keys:
       - k
 virtual_keys:
@@ -293,11 +298,11 @@ func TestInvalidFixturesRejected(t *testing.T) {
 
 func TestMissingAndEmptyEnvRejected(t *testing.T) {
 	raw := `
-version: 1
+version: 2
 providers:
   openai:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
     keys: ["${env.OPENAI_KEY}"]
 virtual_keys:
   k1: { name: test, key: "${env.VK_KEY}" }
@@ -327,12 +332,13 @@ virtual_keys:
 func TestSecurityValidationGuards(t *testing.T) {
 	t.Run("no virtual_keys requires allow_anonymous", func(t *testing.T) {
 		raw := `
-version: 1
+version: 2
 providers:
   local:
-    type: llamacpp
+    endpoint:
+      engine: llamacpp
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 `
 		if _, err := Load([]byte(raw), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "allow_anonymous") {
 			t.Fatalf("expected allow_anonymous error, got: %v", err)
@@ -345,15 +351,16 @@ providers:
 
 	t.Run("non-loopback admin_listen requires admin_key", func(t *testing.T) {
 		raw := `
-version: 1
+version: 2
 server:
   admin_listen: ":9090"
   allow_anonymous: true
 providers:
   local:
-    type: llamacpp
+    endpoint:
+      engine: llamacpp
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 `
 		if _, err := Load([]byte(raw), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "admin_key") {
 			t.Fatalf("expected admin_key required for :9090, got: %v", err)
@@ -366,36 +373,37 @@ providers:
 
 	t.Run("custom provider requires base_url and normalizes trailing /v1", func(t *testing.T) {
 		rawNoURL := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   custom:
-    type: openai-compatible
-    dialect: openai
+    endpoint:
+      dialects: [openai]
 `
 		if _, err := Load([]byte(rawNoURL), LoadOptions{}); err == nil || !strings.Contains(err.Error(), "base_url is required") {
 			t.Fatalf("expected missing base_url error, got: %v", err)
 		}
 
-		rawWithV1 := rawNoURL + "    base_url: https://api.example.com/v1/\n"
+		rawWithV1 := rawNoURL + "      base_url: https://api.example.com/v1/\n"
 		cfg, err := Load([]byte(rawWithV1), LoadOptions{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got := cfg.Providers["custom"].BaseURL; got != "https://api.example.com" {
+		if got := cfg.Providers["custom"].Endpoint.BaseURL; got != "https://api.example.com" {
 			t.Fatalf("expected normalized base_url https://api.example.com, got %q", got)
 		}
 	})
 
 	t.Run("scope empty list matches no keys and key named all is rejected", func(t *testing.T) {
 		raw := `
-version: 1
+version: 2
 providers:
   local:
-    type: llamacpp
+    endpoint:
+      engine: llamacpp
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 virtual_keys:
   k1: { name: k1, key: s1 }
 routing:
@@ -579,7 +587,7 @@ func TestConfigCloneDeepCopyReflection(t *testing.T) {
 }
 
 func TestTTFTPer1kTokensDefaultAndOverride(t *testing.T) {
-	base := "version: 1\nserver:\n  allow_anonymous: true\n%s\nproviders:\n  p:\n    type: openai\n    base_url: http://127.0.0.1:1\n"
+	base := "version: 2\nserver:\n  allow_anonymous: true\n%s\nproviders:\n  p:\n    endpoint:\n      base_url: http://127.0.0.1:1\n"
 	def, err := Load([]byte(fmt.Sprintf(base, "")), LoadOptions{})
 	if err != nil {
 		t.Fatalf("load default: %v", err)
@@ -598,27 +606,27 @@ func TestTTFTPer1kTokensDefaultAndOverride(t *testing.T) {
 
 func TestProviderNativeDialects(t *testing.T) {
 	load := func(providerYAML string) (*Config, error) {
-		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    base_url: http://127.0.0.1:1\n"+providerYAML), LoadOptions{})
+		return Load([]byte("version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      base_url: http://127.0.0.1:1\n"+providerYAML), LoadOptions{})
 	}
 
 	// Default: a provider speaks only its primary dialect.
-	cfg, err := load("    type: openai\n")
+	cfg, err := load("")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	p := cfg.Providers["p"]
-	if !p.Speaks("openai") || p.Speaks("anthropic") || !reflect.DeepEqual(p.Dialects, []string{"openai"}) {
-		t.Fatalf("expected openai-only default, got dialect=%q dialects=%v", p.Dialect, p.Dialects)
+	if p.PrimaryDialect() != "openai" || !p.Speaks("openai") || p.Speaks("anthropic") || !reflect.DeepEqual(p.Endpoint.Dialects, []string{"openai"}) {
+		t.Fatalf("expected openai-only default, got primary=%q dialects=%v", p.PrimaryDialect(), p.Endpoint.Dialects)
 	}
 
-	// dialects alone sets the primary to its first entry; per-dialect base URL override applies.
-	cfg, err = load("    type: llamacpp\n    dialects: [openai, anthropic]\n    dialect_base_urls:\n      anthropic: http://127.0.0.1:2/anthropic\n")
+	// dialects sets the primary to its first entry; per-dialect base URL override applies.
+	cfg, err = load("      engine: llamacpp\n      dialects: [openai, anthropic]\n      dialect_base_urls:\n        anthropic: http://127.0.0.1:2/anthropic\n")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	p = cfg.Providers["p"]
-	if p.Dialect != "openai" || !p.Speaks("openai") || !p.Speaks("anthropic") {
-		t.Fatalf("expected primary openai speaking both, got dialect=%q dialects=%v", p.Dialect, p.Dialects)
+	if p.PrimaryDialect() != "openai" || !p.Speaks("openai") || !p.Speaks("anthropic") {
+		t.Fatalf("expected primary openai speaking both, got primary=%q dialects=%v", p.PrimaryDialect(), p.Endpoint.Dialects)
 	}
 	if got := p.BaseURLFor("anthropic"); got != "http://127.0.0.1:2/anthropic" {
 		t.Fatalf("expected anthropic base URL override, got %q", got)
@@ -628,23 +636,27 @@ func TestProviderNativeDialects(t *testing.T) {
 	}
 
 	for name, y := range map[string]string{
-		"unknown dialect":          "    dialects: [openai, gemini]\n",
-		"duplicate dialect":        "    dialects: [openai, openai]\n",
-		"primary not first":        "    dialect: anthropic\n    dialects: [openai, anthropic]\n",
-		"base url for unlisted":    "    dialects: [openai]\n    dialect_base_urls:\n      anthropic: http://127.0.0.1:2\n",
-		"invalid dialect base url": "    dialects: [openai, anthropic]\n    dialect_base_urls:\n      anthropic: not-a-url\n",
+		"empty dialects":           "      dialects: []\n",
+		"removed scalar dialect":   "      dialect: openai\n",
+		"unknown dialect":          "      dialects: [openai, gemini]\n",
+		"duplicate dialect":        "      dialects: [openai, openai]\n",
+		"base url for unlisted":    "      dialects: [openai]\n      dialect_base_urls:\n        anthropic: http://127.0.0.1:2\n",
+		"invalid dialect base url": "      dialects: [openai, anthropic]\n      dialect_base_urls:\n        anthropic: not-a-url\n",
 	} {
 		if _, err := load(y); err == nil {
 			t.Errorf("%s: expected validation error", name)
 		}
 	}
+	if _, err := load("      dialects: []\n"); err == nil || !strings.Contains(err.Error(), "dialects must not be empty") {
+		t.Errorf("explicit empty dialects: expected 'dialects must not be empty', got %v", err)
+	}
 }
 
 func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 	load := func(providerYAML string) (*Config, error) {
-		return Load([]byte("version: 1\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    base_url: http://yoshi.lab:8000\n"+providerYAML), LoadOptions{})
+		return Load([]byte("version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  p:\n    endpoint:\n      base_url: http://yoshi.lab:8000\n"+providerYAML), LoadOptions{})
 	}
-	const both = "    dialects: [openai, anthropic]\n"
+	const both = "      dialects: [openai, anthropic]\n"
 
 	// Per-dialect URLs get the same normalisation as base_url, so appending "/v1/..." can
 	// never yield "//v1/" or "/v1/v1/"; dialect names are trimmed and lower-cased.
@@ -654,7 +666,7 @@ func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 		"http://yoshi.lab:9000/anth/v1/":  "http://yoshi.lab:9000/anth",
 		"'  http://yoshi.lab:9000/anth '": "http://yoshi.lab:9000/anth",
 	} {
-		cfg, err := load("    dialects: [OpenAI, 'anthropic ']\n    dialect_base_urls:\n      Anthropic: " + raw + "\n")
+		cfg, err := load("      dialects: [OpenAI, 'anthropic ']\n      dialect_base_urls:\n        Anthropic: " + raw + "\n")
 		if err != nil {
 			t.Fatalf("%s: load: %v", raw, err)
 		}
@@ -662,17 +674,17 @@ func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 		if got := p.BaseURLFor("anthropic"); got != want {
 			t.Errorf("%s: BaseURLFor(anthropic) = %q, want %q", raw, got, want)
 		}
-		if !reflect.DeepEqual(p.Dialects, []string{"openai", "anthropic"}) || p.Dialect != "openai" {
-			t.Errorf("%s: dialects not canonicalised: dialect=%q dialects=%v", raw, p.Dialect, p.Dialects)
+		if !reflect.DeepEqual(p.Endpoint.Dialects, []string{"openai", "anthropic"}) || p.PrimaryDialect() != "openai" {
+			t.Errorf("%s: dialects not canonicalised: primary=%q dialects=%v", raw, p.PrimaryDialect(), p.Endpoint.Dialects)
 		}
 	}
 
 	accept := map[string]string{
-		"local, other port on the same host":      both + "    local: true\n    dialect_base_urls:\n      anthropic: http://yoshi.lab:8095\n",
-		"local, same host in a different case":    both + "    local: true\n    dialect_base_urls:\n      anthropic: http://YOSHI.Lab:8095\n",
-		"local, other host with explicit opt-out": both + "    local: true\n    dialect_base_urls_allow_remote: true\n    dialect_base_urls:\n      anthropic: https://gateway.example.com\n",
-		"non-local, other host":                   both + "    dialect_base_urls:\n      anthropic: https://gateway.example.com\n",
-		"explicit auth style":                     both + "    dialect_auth:\n      Anthropic: Bearer\n",
+		"local, other port on the same host":      both + "      dialect_base_urls:\n        anthropic: http://yoshi.lab:8095\n    local: true\n",
+		"local, same host in a different case":    both + "      dialect_base_urls:\n        anthropic: http://YOSHI.Lab:8095\n    local: true\n",
+		"local, other host with explicit opt-out": both + "      dialect_base_urls_allow_remote: true\n      dialect_base_urls:\n        anthropic: https://gateway.example.com\n    local: true\n",
+		"non-local, other host":                   both + "      dialect_base_urls:\n        anthropic: https://gateway.example.com\n",
+		"explicit auth style":                     both + "      dialect_auth:\n        Anthropic: Bearer\n",
 	}
 	for name, y := range accept {
 		if _, err := load(y); err != nil {
@@ -681,12 +693,12 @@ func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 	}
 
 	reject := map[string]string{
-		"override of the primary dialect":  both + "    dialect_base_urls:\n      openai: http://yoshi.lab:9000\n",
-		"local, other host":                both + "    local: true\n    dialect_base_urls:\n      anthropic: https://gateway.example.com\n",
-		"local, other scheme on same host": both + "    local: true\n    dialect_base_urls:\n      anthropic: https://yoshi.lab:8000\n",
-		"empty dialect base url":           both + "    dialect_base_urls:\n      anthropic: ''\n",
-		"unknown auth style":               both + "    dialect_auth:\n      anthropic: basic\n",
-		"auth style for unlisted dialect":  "    dialects: [openai]\n    dialect_auth:\n      anthropic: both\n",
+		"override of the primary dialect":  both + "      dialect_base_urls:\n        openai: http://yoshi.lab:9000\n",
+		"local, other host":                both + "      dialect_base_urls:\n        anthropic: https://gateway.example.com\n    local: true\n",
+		"local, other scheme on same host": both + "      dialect_base_urls:\n        anthropic: https://yoshi.lab:8000\n    local: true\n",
+		"empty dialect base url":           both + "      dialect_base_urls:\n        anthropic: ''\n",
+		"unknown auth style":               both + "      dialect_auth:\n        anthropic: basic\n",
+		"auth style for unlisted dialect":  "      dialects: [openai]\n      dialect_auth:\n        anthropic: both\n",
 	}
 	for name, y := range reject {
 		if _, err := load(y); err == nil {
@@ -698,9 +710,9 @@ func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 	for _, tc := range []struct{ yaml, dialect, want string }{
 		{both, "openai", AuthStyleBearer},
 		{both, "anthropic", AuthStyleBoth},
-		{"    dialects: [anthropic, openai]\n", "anthropic", AuthStyleXAPIKey},
-		{"    dialects: [anthropic, openai]\n", "openai", AuthStyleBearer},
-		{both + "    dialect_auth:\n      anthropic: x-api-key\n", "anthropic", AuthStyleXAPIKey},
+		{"      dialects: [anthropic, openai]\n", "anthropic", AuthStyleXAPIKey},
+		{"      dialects: [anthropic, openai]\n", "openai", AuthStyleBearer},
+		{both + "      dialect_auth:\n        anthropic: x-api-key\n", "anthropic", AuthStyleXAPIKey},
 	} {
 		cfg, err := load(tc.yaml)
 		if err != nil {
@@ -713,16 +725,31 @@ func TestProviderDialectDeclarationsAreNormalizedAndGuarded(t *testing.T) {
 
 	// The declared list is the only source of truth: a provider built without one speaks
 	// nothing, and Validate refuses it.
-	bare := &ProviderConfig{Type: "openai", Dialect: "openai", BaseURL: "http://yoshi.lab:8000"}
-	if bare.Speaks("openai") {
+	bare := &ProviderConfig{Endpoint: ProviderEndpoint{BaseURL: "http://yoshi.lab:8000"}}
+	if bare.Speaks("openai") || bare.PrimaryDialect() != "" {
 		t.Errorf("a provider with an empty dialects list must not speak any dialect")
 	}
 	cfg, err := load(both)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	cfg.Providers["p"].Dialects = nil
+	cfg.Providers["p"].Endpoint.Dialects = nil
 	if err := Validate(cfg); err == nil || !strings.Contains(err.Error(), "dialects must not be empty") {
 		t.Errorf("expected Validate to reject an empty dialects list, got %v", err)
+	}
+}
+
+func TestRejectsUnsupportedConfigVersion(t *testing.T) {
+	raw := `version: 1
+server:
+  allow_anonymous: true
+providers:
+  p:
+    endpoint:
+      base_url: http://127.0.0.1:8000
+`
+	_, err := Load([]byte(raw), LoadOptions{})
+	if err == nil || !strings.Contains(err.Error(), "unsupported config version 1 (expected 2)") {
+		t.Fatalf("expected unsupported config version 1 error, got: %v", err)
 	}
 }

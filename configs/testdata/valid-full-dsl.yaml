@@ -1,7 +1,7 @@
 # Mock Config 1: Full DSL Coverage (Valid)
 # Exercises every major configuration primitive to drive parser, validator, and router tests.
 
-version: 1
+version: 2
 
 server:
   listen: ":8080"
@@ -58,8 +58,8 @@ circuit_breakers:
 
 providers:
   anthropic:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
     local: false
     keys:
       - ${env.ANTHROPIC_API_KEY_PRIMARY}
@@ -79,8 +79,8 @@ providers:
           max_output_tokens: 32000
 
   openai:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
     local: false
     keys:
       - ${env.OPENAI_API_KEY}
@@ -88,11 +88,11 @@ providers:
       - "gpt-5*"
 
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
-    dialects: [openai, anthropic] # also serves /v1/messages natively: no translation needed
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic] # also serves /v1/messages natively: no translation needed
+      base_url: http://yoshi.lab.home.arpa:8095
     local: true
-    base_url: http://yoshi.lab.home.arpa:8095
     discover: true
     gpu_pool: yoshi-gpu-0
     aliases:
@@ -110,11 +110,11 @@ providers:
           max_output_tokens: 8192
 
   "vllm[iapetus]":
-    type: vllm
-    dialect: openai
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: vllm
+      dialects: [openai, anthropic]
+      base_url: http://iapetus.lab.home.arpa:8000
     local: true
-    base_url: http://iapetus.lab.home.arpa:8000
     discover: true
     embedded_capabilities: false # fine-tunes served under their base model's name: don't apply the built-in table
     # Keyless provider + manual fallback defaults if /props unavailable
@@ -157,7 +157,7 @@ routing:
 
     - name: suffix-review
       scope: all
-      when: 'model.matches("\\breview$")'
+      when: 'model.matches(r"\breview$")'
       target: virtual/review
 
   catch_all: virtual/router-root

@@ -196,7 +196,7 @@ func TestOTLPExportSpansHeadersAndPrivacy(t *testing.T) {
 
 func TestOTLPConfigValidationAndWarnings(t *testing.T) {
 	badYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -204,15 +204,15 @@ telemetry:
     enabled: true
 providers:
   p1:
-    type: openai
-    base_url: http://127.0.0.1:8000
+    endpoint:
+      base_url: http://127.0.0.1:8000
 `
 	if _, err := config.Load([]byte(badYAML), config.LoadOptions{}); err == nil {
 		t.Fatalf("expected error when telemetry.otlp.enabled=true without endpoint")
 	}
 
 	goodYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -223,8 +223,8 @@ telemetry:
       X-Scope-OrgID: lab
 providers:
   p1:
-    type: openai
-    base_url: http://127.0.0.1:8000
+    endpoint:
+      base_url: http://127.0.0.1:8000
 `
 	cfg, err := config.Load([]byte(goodYAML), config.LoadOptions{})
 	if err != nil {
@@ -598,7 +598,7 @@ func TestOTLPStringAttributesAreTruncated(t *testing.T) {
 
 func TestOTLPEndpointValidationRejectsUserinfoWithoutEchoingIt(t *testing.T) {
 	_, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -607,8 +607,8 @@ telemetry:
     endpoint: https://user:SECRET_PASS@tempo.example
 providers:
   p1:
-    type: openai
-    base_url: http://127.0.0.1:8000
+    endpoint:
+      base_url: http://127.0.0.1:8000
 `), config.LoadOptions{})
 	if err == nil || !strings.Contains(err.Error(), "userinfo") {
 		t.Fatalf("expected userinfo rejection, got %v", err)

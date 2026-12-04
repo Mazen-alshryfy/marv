@@ -52,21 +52,22 @@ func TestQueueSaturationDemotesButNeverSheds(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + vllmSrv.URL + `
     local: true
-    base_url: ` + vllmSrv.URL + `
     passthrough: ["m"]
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["k"]
     passthrough: ["m"]
 virtual_providers:

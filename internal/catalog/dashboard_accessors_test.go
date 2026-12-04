@@ -26,7 +26,7 @@ func TestDashboardAccessorsListAllDiscoveredAndProviderHealth(t *testing.T) {
 	defer srv.Close()
 
 	cfg := &config.Config{
-		Version: 1,
+		Version: 2,
 		Server: config.ServerConfig{
 			Listen:            ":8080",
 			MaxNestingDepth:   3,
@@ -37,11 +37,12 @@ func TestDashboardAccessorsListAllDiscoveredAndProviderHealth(t *testing.T) {
 		},
 		Providers: map[string]*config.ProviderConfig{
 			"llama": {
-				Type:             "llamacpp",
-				Dialect:          "openai",
-				Dialects:         []string{"openai"},
+				Endpoint: config.ProviderEndpoint{
+					Engine:   config.EngineLlamaCpp,
+					Dialects: []string{"openai"},
+					BaseURL:  srv.URL,
+				},
 				Local:            true,
-				BaseURL:          srv.URL,
 				Discover:         true,
 				DiscoverInterval: config.Duration{Duration: 30 * time.Second},
 			},
@@ -92,7 +93,7 @@ func TestDashboardAccessorsListAllDiscoveredAndProviderHealth(t *testing.T) {
 
 func TestDashboardAccessorsUnhealthyProvider(t *testing.T) {
 	cfg := &config.Config{
-		Version: 1,
+		Version: 2,
 		Server: config.ServerConfig{
 			Listen:            ":8080",
 			MaxNestingDepth:   3,
@@ -103,10 +104,10 @@ func TestDashboardAccessorsUnhealthyProvider(t *testing.T) {
 		},
 		Providers: map[string]*config.ProviderConfig{
 			"dead": {
-				Type:     "openai",
-				Dialect:  "openai",
-				Dialects: []string{"openai"},
-				BaseURL:  "http://127.0.0.1:1",
+				Endpoint: config.ProviderEndpoint{
+					Dialects: []string{"openai"},
+					BaseURL:  "http://127.0.0.1:1",
+				},
 				Keys:     []string{"k"},
 				Discover: false,
 			},

@@ -45,7 +45,7 @@ func TestStateMetricsScrapedConcurrentlyWithTraffic(t *testing.T) {
 	// cfgA spills over to a cloud provider; cfgB drops that provider entirely, so
 	// the swaps race the collector's filtering of removed providers too.
 	const base = `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
@@ -54,11 +54,12 @@ circuit_breakers:
     slot_utilization_close: 0.9
 providers:
   la:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: %s
     local: true
     discover: true
-    base_url: %s
 %s
 virtual_providers:
   v:
@@ -70,9 +71,9 @@ virtual_providers:
 %s
 `
 	cfgA, err := config.Load([]byte(fmt.Sprintf(base, llama.URL, `  cloud:
-    type: openrouter
-    dialect: openai
-    base_url: http://127.0.0.1:1`, `          fallbacks:
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:1`, `          fallbacks:
             - target: cloud/x
               weight: 100`)), config.LoadOptions{})
 	if err != nil {

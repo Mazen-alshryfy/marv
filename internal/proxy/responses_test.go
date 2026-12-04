@@ -115,17 +115,18 @@ func TestResponsesEndToEndNonStreamStreamingFallbackAndPruning(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   timeouts:
     ttft: 120ms
     ttft_per_1k_tokens: 0s
 providers:
   localbox:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + localSrv.URL + `
     local: true
-    base_url: ` + localSrv.URL + `
     discover: true
     models:
       qwen3-local:
@@ -133,10 +134,10 @@ providers:
           vision: false
           structured_outputs: false
   openai:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["sk-upstream"]
     passthrough: ["gpt-4.1"]
     models:

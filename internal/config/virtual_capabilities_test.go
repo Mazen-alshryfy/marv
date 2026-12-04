@@ -8,18 +8,18 @@ import (
 
 func baseVirtualCapsConfig() string {
 	return `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   p1:
-    type: openai-compatible
-    dialect: openai
-    base_url: http://127.0.0.1:9001
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:9001
   p2:
-    type: openai-compatible
-    dialect: openai
-    base_url: http://127.0.0.1:9002
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:9002
 `
 }
 

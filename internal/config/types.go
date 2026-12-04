@@ -197,26 +197,38 @@ func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (
 	return open, closeAt
 }
 
-type ProviderConfig struct {
-	Type string `yaml:"type"`
-	// Dialect is the provider's primary wire dialect ("openai" | "anthropic" | "typesafe"): the one used
-	// for discovery, health checks and classifier calls.
-	Dialect string `yaml:"dialect"`
-	// Dialects lists every dialect the provider serves natively, primary first. A request
-	// arriving in any listed dialect is passed through losslessly with no translation.
-	// Defaults to just the primary dialect.
+type ProviderEndpoint struct {
+	// Engine optionally identifies the inference server engine ("llamacpp" | "vllm" |
+	// "ollaya") so marv can run its engine-specific zero-cost metadata and capacity probes
+	// (llama.cpp /props & /slots; vLLM and Ollaya Prometheus /metrics queue depth), whether
+	// the provider is local or non-local. Omit for hosted APIs or generic servers.
+	// Ollaya serves the TypeSafe wire only, so "ollaya" requires dialects [typesafe] and
+	// makes that the default when dialects is omitted.
+	Engine string `yaml:"engine"`
+	// BaseURL is the provider's primary upstream URL. When omitted, defaults from the
+	// provider name (anthropic, openai, openrouter, typesafe).
+	BaseURL string `yaml:"base_url"`
+	// Dialects lists every wire dialect ("openai" | "anthropic" | "typesafe") the provider
+	// serves natively, primary first. The primary dialect (Dialects[0]) is used for
+	// discovery, health checks, classifier calls, and as the cross-dialect translation
+	// target. A request arriving in any listed dialect is passed through losslessly with
+	// no translation. When omitted, defaults from the provider name (anthropic -> [anthropic],
+	// typesafe -> [typesafe]) or from engine "ollaya" (-> [typesafe]), otherwise [openai].
 	Dialects []string `yaml:"dialects"`
-	// DialectBaseURLs optionally overrides base_url for a natively served dialect, for
-	// providers that expose their second dialect under a different URL prefix.
+	// DialectBaseURLs optionally overrides base_url for a natively served non-primary
+	// dialect, for providers that expose their second dialect under a different URL prefix.
 	DialectBaseURLs map[string]string `yaml:"dialect_base_urls"`
 	// DialectBaseURLsAllowRemote lets a local provider's dialect_base_urls point at a
 	// different host than base_url. Off by default so `local: true` keeps meaning one host.
 	DialectBaseURLsAllowRemote bool `yaml:"dialect_base_urls_allow_remote"`
 	// DialectAuth overrides the upstream auth header style per dialect
 	// ("bearer", "x-api-key" or "both"); unset dialects use the inferred default.
-	DialectAuth         map[string]string            `yaml:"dialect_auth"`
+	DialectAuth map[string]string `yaml:"dialect_auth"`
+}
+
+type ProviderConfig struct {
+	Endpoint            ProviderEndpoint             `yaml:"endpoint"`
 	Local               bool                         `yaml:"local"`
-	BaseURL             string                       `yaml:"base_url"`
 	Keys                []string                     `yaml:"keys"`
 	Discover            bool                         `yaml:"discover"`
 	DiscoverInterval    Duration                     `yaml:"discover_interval"`
@@ -621,14 +633,24 @@ func (c *Config) ReferencedRealModels() []ModelRef {
 	return out
 }
 
+// PrimaryDialect returns the provider's primary wire dialect (the first entry of Endpoint.Dialects),
+// or "" when Dialects is empty. The primary dialect is used for discovery, health checks,
+// classifier calls, and as the target of cross-dialect translation.
+func (p *ProviderConfig) PrimaryDialect() string {
+	if p == nil || len(p.Endpoint.Dialects) == 0 {
+		return ""
+	}
+	return p.Endpoint.Dialects[0]
+}
+
 // Speaks reports whether the provider natively serves the given wire dialect. The
 // declared dialects list is the only source of truth (Validate guarantees it is
-// non-empty and starts with the primary dialect), so an unlisted dialect is refused.
+// non-empty), so an unlisted dialect is refused.
 func (p *ProviderConfig) Speaks(dialect string) bool {
 	if p == nil {
 		return false
 	}
-	for _, d := range p.Dialects {
+	for _, d := range p.Endpoint.Dialects {
 		if d == dialect {
 			return true
 		}
@@ -643,20 +665,14 @@ func (p *ProviderConfig) Speaks(dialect string) bool {
 // serves POST /v1/systemone as passthrough to providers of this dialect only.
 const DialectTypeSafe = "typesafe"
 
-// Provider types that select a dialect and a default base_url. They are named
-// "<vendor>-compatible" because any server speaking that vendor's API qualifies; set
-// base_url for one that is not the vendor's own.
+// Supported inference server engines for engine-specific metadata/capacity probes.
 const (
-	TypeAnthropicCompatible = "anthropic-compatible" // dialect anthropic, https://api.anthropic.com
-	TypeTypeSafeCompatible  = "typesafe-compatible"  // dialect typesafe, https://api.typesafe.ai
+	EngineLlamaCpp = "llamacpp"
+	EngineVLLM     = "vllm"
+	// EngineOllaya is Ollaya, a self-hosted server for decision models that speaks the
+	// TypeSafe wire (/v1/systemone, /v1/models) and reports queue depth on /metrics.
+	EngineOllaya = "ollaya"
 )
-
-// renamedProviderTypes maps a provider type that no longer exists to its replacement. The
-// old names would otherwise load as an untyped OpenAI-dialect provider, so they are refused.
-var renamedProviderTypes = map[string]string{
-	"anthropic": TypeAnthropicCompatible,
-	"typesafe":  TypeTypeSafeCompatible,
-}
 
 // Upstream auth header styles accepted in dialect_auth.
 const (
@@ -671,14 +687,14 @@ const (
 // primary dialect is not Anthropic).
 func (p *ProviderConfig) AuthStyleFor(dialect string) string {
 	if p != nil {
-		if style, ok := p.DialectAuth[dialect]; ok && style != "" {
+		if style, ok := p.Endpoint.DialectAuth[dialect]; ok && style != "" {
 			return style
 		}
 	}
 	if dialect != "anthropic" {
 		return AuthStyleBearer
 	}
-	if p != nil && p.Dialect != "anthropic" {
+	if p != nil && p.PrimaryDialect() != "anthropic" {
 		return AuthStyleBoth
 	}
 	return AuthStyleXAPIKey
@@ -689,8 +705,8 @@ func (p *ProviderConfig) BaseURLFor(dialect string) string {
 	if p == nil {
 		return ""
 	}
-	if u, ok := p.DialectBaseURLs[dialect]; ok && u != "" {
+	if u, ok := p.Endpoint.DialectBaseURLs[dialect]; ok && u != "" {
 		return u
 	}
-	return p.BaseURL
+	return p.Endpoint.BaseURL
 }

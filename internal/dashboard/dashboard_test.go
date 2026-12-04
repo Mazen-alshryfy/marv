@@ -205,23 +205,23 @@ func loadFixture(t *testing.T) *config.Config {
 		t.Fatalf("load fixture config: %v", err)
 	}
 	// Point every provider at a live fake so health checks are deterministic.
-	cfg.Providers["llamacpp[yoshi]"].BaseURL = fakeProvider(t, `{"data":[{"id":"qwen3.8-vl-unsloth-ud"},{"id":"qwen3.8-flash-7b-instruct"},{"id":"extra-hidden-model"},{"id":"bonsai-local"},{"id":"bonsai-local:fp8"}]}`).URL
-	cfg.Providers["vllm[iapetus]"].BaseURL = fakeProvider(t, `{"data":[{"id":"qwen3.8-7b","max_model_len":32768}]}`).URL
-	cfg.Providers["anthropic"].BaseURL = fakeProvider(t, `{"data":[{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5-5"}]}`).URL
-	cfg.Providers["openai"].BaseURL = fakeProvider(t, `{"data":[{"id":"gpt-5-mini"},{"id":"gpt-5-nano"},{"id":"gpt-5"}]}`).URL
+	cfg.Providers["llamacpp[yoshi]"].Endpoint.BaseURL = fakeProvider(t, `{"data":[{"id":"qwen3.8-vl-unsloth-ud"},{"id":"qwen3.8-flash-7b-instruct"},{"id":"extra-hidden-model"},{"id":"bonsai-local"},{"id":"bonsai-local:fp8"}]}`).URL
+	cfg.Providers["vllm[iapetus]"].Endpoint.BaseURL = fakeProvider(t, `{"data":[{"id":"qwen3.8-7b","max_model_len":32768}]}`).URL
+	cfg.Providers["anthropic"].Endpoint.BaseURL = fakeProvider(t, `{"data":[{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5-5"}]}`).URL
+	cfg.Providers["openai"].Endpoint.BaseURL = fakeProvider(t, `{"data":[{"id":"gpt-5-mini"},{"id":"gpt-5-nano"},{"id":"gpt-5"}]}`).URL
 
 	// A non-local provider with discovered-but-never-surfaced models: drives
 	// the hidden-model path in the dashboard state.
 	cfg.Providers["hiddenprov"] = &config.ProviderConfig{
-		Type:     "openai-compatible",
-		Dialect:  "openai",
-		Dialects: []string{"openai"},
-		Local:    false,
+		Endpoint: config.ProviderEndpoint{
+			Dialects: []string{"openai"},
+			BaseURL:  fakeProvider(t, `{"data":[{"id":"phantom-a"},{"id":"phantom-b"},{"id":"aliased-shadow"},{"id":"tier/tier-model"},{"id":"tier/tier-model:free"}]}`).URL,
+		},
+		Local: false,
 		// "*tier-model" matches the base but NOT its ":free" variant, so the
 		// variant's dashboard Passthrough badge can only come from exposure
 		// inheritance.
 		Passthrough: []string{"*tier-model"},
-		BaseURL:     fakeProvider(t, `{"data":[{"id":"phantom-a"},{"id":"phantom-b"},{"id":"aliased-shadow"},{"id":"tier/tier-model"},{"id":"tier/tier-model:free"}]}`).URL,
 		Keys:        []string{"k"},
 		Aliases:     []config.AliasRule{{Match: "aliased-shadow*", As: "shadow"}},
 	}
@@ -229,9 +229,12 @@ func loadFixture(t *testing.T) *config.Config {
 	// A referenced-only model on a provider that does not expose it downstream:
 	// it must appear as visible + referenced + not exposed.
 	cfg.Providers["refonly"] = &config.ProviderConfig{
-		Type: "openai-compatible", Dialect: "openai", Dialects: []string{"openai"}, Local: false,
-		BaseURL: fakeProvider(t, `{"data":[{"id":"secret-model"}]}`).URL,
-		Keys:    []string{"k"},
+		Endpoint: config.ProviderEndpoint{
+			Dialects: []string{"openai"},
+			BaseURL:  fakeProvider(t, `{"data":[{"id":"secret-model"}]}`).URL,
+		},
+		Local: false,
+		Keys:  []string{"k"},
 	}
 	cfg.VirtualProviders["virtual"].Models["review"].Route.Fallbacks = []config.FallbackTarget{
 		{Target: "openai/gpt-5", Weight: 90},
