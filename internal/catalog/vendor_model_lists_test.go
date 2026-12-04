@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/mwpastore/marv/internal/config"
@@ -13,9 +14,11 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	body := []byte(`{"data":[
 	  {"id":"claude-opus-5-5","type":"model","max_input_tokens":1000000,"max_tokens":128000,
 	   "capabilities":{"image_input":{"supported":true},"structured_outputs":{"supported":true},
-	     "thinking":{"supported":true}}},
+	     "thinking":{"supported":true},
+	     "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"xhigh":null,"max":{"supported":false}}}},
 	  {"id":"claude-legacy-text","max_input_tokens":200000,"max_tokens":null,
-	   "capabilities":{"image_input":{"supported":false},"thinking":{"supported":false}}},
+	   "capabilities":{"image_input":{"supported":false},"thinking":{"supported":false},
+	     "effort":{"supported":false,"high":{"supported":true}}}},
 	  {"id":"claude-plain"},
 	  {"id":"","max_input_tokens":5}
 	],"has_more":true,"last_id":"claude-plain"}`)
@@ -41,6 +44,9 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 		full.Reasoning == nil || !*full.Reasoning {
 		t.Fatalf("unexpected flags for full model: %+v", full)
 	}
+	if got := strings.Join(full.ThinkingLevels, ","); got != "low,medium,high" {
+		t.Errorf("effort levels = %q, want low,medium,high (xhigh null and max unsupported excluded)", got)
+	}
 
 	// stated false stays false; unstated (null max_tokens, no structured_outputs
 	// key) stays nil — the API only speaks for what it states.
@@ -54,6 +60,11 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	}
 	if textOnly.StructuredOutputs != nil {
 		t.Fatalf("expected unstated structured_outputs to stay nil, got %+v", *textOnly.StructuredOutputs)
+	}
+	// effort.supported=false gates the whole level set even when a level flag
+	// contradicts it.
+	if textOnly.ThinkingLevels != nil {
+		t.Fatalf("gated effort must not yield levels, got %v", textOnly.ThinkingLevels)
 	}
 
 	// A bare ID with nothing stated yields no capabilities at all.
@@ -69,7 +80,8 @@ const openRouterFixture = `{"data":[
    "context_length":1048576,
    "architecture":{"modality":"text+image->text","input_modalities":["text","image"],"output_modalities":["text"],"tokenizer":"Qwen"},
    "top_provider":{"context_length":1048576,"max_completion_tokens":65536,"is_moderated":false},
-   "supported_parameters":["temperature","tools","tool_choice","structured_outputs","reasoning"]},
+   "supported_parameters":["temperature","tools","tool_choice","structured_outputs","reasoning"],
+   "reasoning":{"mandatory":false,"default_enabled":true,"supported_efforts":["xhigh","high","low","none","ultra"],"default_effort":"high"}},
   {"id":"some/text-only","canonical_slug":"some/text-only-20260101","context_length":32768,
    "architecture":{"input_modalities":["text"]},
    "top_provider":{"context_length":32768,"max_completion_tokens":8192},
@@ -120,6 +132,11 @@ func TestParseOpenRouterModelsResponseMapping(t *testing.T) {
 		rich.StructuredOutputs == nil || !*rich.StructuredOutputs || rich.Reasoning == nil || !*rich.Reasoning {
 		t.Fatalf("unexpected flags: %+v", rich)
 	}
+	// Canonical scale order, "none" dropped (request-level decision), unknown
+	// names like "ultra" ignored.
+	if got := strings.Join(rich.ThinkingLevels, ","); got != "low,high,xhigh" {
+		t.Errorf("supported_efforts mapped to %q, want low,high,xhigh", got)
+	}
 
 	textOnly := models["some/text-only"].capabilities
 	if textOnly == nil || textOnly.Vision == nil || *textOnly.Vision {
@@ -127,8 +144,11 @@ func TestParseOpenRouterModelsResponseMapping(t *testing.T) {
 	}
 	// Parameters absent from supported_parameters stay unknown (nil), never
 	// inferred false: marv's checks fail open on nil.
-	if false {
+	if textOnly.Tools != nil || textOnly.StructuredOutputs != nil || textOnly.Reasoning != nil {
 		t.Fatalf("absent parameters must stay nil, got %+v", textOnly)
+	}
+	if textOnly.ThinkingLevels != nil {
+		t.Fatalf("no reasoning object must leave thinking levels unset, got %v", textOnly.ThinkingLevels)
 	}
 
 	// A bare entry with nothing stated maps to no capabilities at all.
@@ -166,7 +186,8 @@ func TestCatalogDiscoversAnthropicAndOpenRouterMetadata(t *testing.T) {
 	anthropicSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"data":[
 		  {"id":"claude-opus-5-5","max_input_tokens":1000000,"max_tokens":128000,
-		   "capabilities":{"image_input":{"supported":true},"thinking":{"supported":true}}}
+		   "capabilities":{"image_input":{"supported":true},"thinking":{"supported":true},
+		     "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true}}}}
 		],"has_more":false}`))
 	}))
 	defer anthropicSrv.Close()
@@ -219,6 +240,12 @@ virtual_keys:
 	}
 	if src := opus.CapSources.Source("context_window"); src == nil || src.Kind != config.SourceDiscovery {
 		t.Fatalf("context_window provenance = %+v, want discovery", src)
+	}
+	if got := strings.Join(opus.Capabilities.ThinkingLevels, ","); got != "low,medium,high" {
+		t.Errorf("discovered effort levels = %q, want low,medium,high", got)
+	}
+	if src := opus.CapSources.Source("thinking_levels"); src == nil || src.Kind != config.SourceDiscovery {
+		t.Fatalf("thinking_levels provenance = %+v, want discovery", src)
 	}
 
 	orModel, ok := cat.Get("openrouter/qwen/qwen4-35b-a3b")

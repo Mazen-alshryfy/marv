@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/thinking"
 )
 
 // Vendor model-list metadata discovered from /v1/models-family endpoints
@@ -23,16 +24,54 @@ type capabilitySupport struct {
 
 // anthropicModelCapabilities is the subset of Anthropic's ModelCapabilities
 // object marv maps today. The API states more (batch, citations,
-// code_execution, context_management, effort, pdf_input, server_tools);
-// effort levels could seed ThinkingLevels later, but only thinking.supported /
-// image_input / structured_outputs line up with current Capabilities fields
-// (issue #34).
+// code_execution, context_management, pdf_input, server_tools); nothing else
+// lines up with current Capabilities fields (issue #34).
 type anthropicModelCapabilities struct {
-	ImageInput        *capabilitySupport `json:"image_input"`
-	StructuredOutputs *capabilitySupport `json:"structured_outputs"`
+	ImageInput        *capabilitySupport     `json:"image_input"`
+	StructuredOutputs *capabilitySupport     `json:"structured_outputs"`
+	Effort            *anthropicEffortStates `json:"effort"`
 	Thinking          *struct {
 		Supported bool `json:"supported"`
 	} `json:"thinking"`
+}
+
+// anthropicEffortStates mirrors the effort (reasoning_effort) capability:
+// per-level flags under an overall support gate. There is no "minimal" on
+// Anthropic's scale.
+type anthropicEffortStates struct {
+	Supported bool               `json:"supported"`
+	Low       *capabilitySupport `json:"low"`
+	Medium    *capabilitySupport `json:"medium"`
+	High      *capabilitySupport `json:"high"`
+	XHigh     *capabilitySupport `json:"xhigh"`
+	Max       *capabilitySupport `json:"max"`
+}
+
+// canonicalThinkingLevels filters candidate level names down to the canonical
+// scale, emitted in scale order. "none" is dropped even when upstream lists
+// it: asking for no thinking stays an explicit request-level decision, so a
+// discovered set must never carry it (spec §Thinking Levels).
+func canonicalThinkingLevels(candidates []string) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		allowed[c] = true
+	}
+	var out []string
+	for _, level := range thinking.Scale {
+		if level != "none" && allowed[level] {
+			out = append(out, level)
+		}
+	}
+	return out
+}
+
+// openRouterReasoning is the reasoning object OpenRouter attaches to each
+// model: mandatory/default flags plus the effort levels it accepts.
+type openRouterReasoning struct {
+	SupportedEfforts []string `json:"supported_efforts"`
 }
 
 // looksLikeOpenRouterModelsList reports whether body is an OpenRouter-style
@@ -83,7 +122,8 @@ func parseOpenRouterModelsResponse(body []byte) (models map[string]*discoveredMo
 				ContextLength       int `json:"context_length"`
 				MaxCompletionTokens int `json:"max_completion_tokens"`
 			} `json:"top_provider"`
-			SupportedParameters []string `json:"supported_parameters"`
+			SupportedParameters []string             `json:"supported_parameters"`
+			Reasoning           *openRouterReasoning `json:"reasoning"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
@@ -125,9 +165,15 @@ func parseOpenRouterModelsResponse(body []byte) (models map[string]*discoveredMo
 			v := true
 			caps.Reasoning = &v
 		}
+		if item.Reasoning != nil {
+			if levels := canonicalThinkingLevels(item.Reasoning.SupportedEfforts); len(levels) > 0 {
+				caps.ThinkingLevels = levels
+			}
+		}
 		var discovered *config.Capabilities
 		if caps.ContextWindow != nil || caps.MaxInputTokens != nil || caps.MaxOutputTokens != nil ||
-			caps.Vision != nil || caps.Tools != nil || caps.StructuredOutputs != nil || caps.Reasoning != nil {
+			caps.Vision != nil || caps.Tools != nil || caps.StructuredOutputs != nil || caps.Reasoning != nil ||
+			len(caps.ThinkingLevels) > 0 {
 			discovered = caps
 		}
 		out[item.ID] = &discoveredModel{

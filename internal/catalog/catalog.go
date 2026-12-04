@@ -1326,9 +1326,32 @@ func anthropicVLLMCaps(maxModelLen int, anthropicMaxIn, anthropicMaxOut *int, ca
 			v := capsObj.Thinking.Supported
 			caps.Reasoning = &v
 		}
+		if capsObj.Effort != nil && capsObj.Effort.Supported {
+			e := capsObj.Effort
+			var candidates []string
+			if e.Low != nil && e.Low.Supported {
+				candidates = append(candidates, "low")
+			}
+			if e.Medium != nil && e.Medium.Supported {
+				candidates = append(candidates, "medium")
+			}
+			if e.High != nil && e.High.Supported {
+				candidates = append(candidates, "high")
+			}
+			if e.XHigh != nil && e.XHigh.Supported {
+				candidates = append(candidates, "xhigh")
+			}
+			if e.Max != nil && e.Max.Supported {
+				candidates = append(candidates, "max")
+			}
+			if levels := canonicalThinkingLevels(candidates); len(levels) > 0 {
+				caps.ThinkingLevels = levels
+			}
+		}
 	}
 	if caps.ContextWindow == nil && caps.MaxInputTokens == nil && caps.MaxOutputTokens == nil &&
-		caps.Vision == nil && caps.StructuredOutputs == nil && caps.Reasoning == nil {
+		caps.Vision == nil && caps.StructuredOutputs == nil && caps.Reasoning == nil &&
+		len(caps.ThinkingLevels) == 0 {
 		return nil
 	}
 	return caps
