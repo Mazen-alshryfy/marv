@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mwpastore/marv/internal/config"
 )
@@ -102,5 +104,81 @@ providers:
 	}
 	if e2, ok := cat2.Get("vllm[yoshi]/qwen3.8-27b"); !ok || e2.Status != StatusHealthy {
 		t.Fatalf("expected provider to remain healthy when /metrics is absent, got %+v", e2)
+	}
+}
+
+// Regression: a hanging /metrics must not delay publishing the /v1/models result, and the
+// /metrics probe must not advance the inference key-rotation cursor.
+func TestVLLMMetricsProbeRunsAfterPublishWithoutRotatingKeys(t *testing.T) {
+	release := make(chan struct{})
+	var metricsKey atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Write([]byte(`{"data":[{"id":"m","max_model_len":8192}]}`))
+		case "/metrics":
+			metricsKey.Store(r.Header.Get("Authorization"))
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			w.Write([]byte("vllm:num_requests_waiting 3\nvllm:num_requests_running 2\n"))
+		}
+	}))
+	defer srv.Close()
+
+	cfg, err := config.Load([]byte(`
+version: 1
+server:
+  allow_anonymous: true
+  timeouts:
+    health_check: 10s
+providers:
+  v1:
+    type: vllm
+    dialect: openai
+    local: true
+    base_url: `+srv.URL+`
+    keys: ["k1", "k2"]
+    passthrough: ["m"]
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		cat.RefreshAll(context.Background())
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if e, ok := cat.Get("v1/m"); ok && e.Status == StatusHealthy && cat.Ready() {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("/v1/models result not published while /metrics hung")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	<-done
+
+	if q, ok := cat.ProviderQueue("v1"); !ok || q.Waiting != 3 || q.Running != 2 {
+		t.Fatalf("expected queue 3 waiting / 2 running, got %+v ok=%v", q, ok)
+	}
+	// /v1/models took k1 (cursor 0 -> 1). The /metrics probe peeks without advancing,
+	// so it used k2 and inference gets k2 next.
+	if got := metricsKey.Load(); got != "Bearer k2" {
+		t.Fatalf("expected /metrics probe to use the next inference key k2, got %v", got)
+	}
+	if _, idx := cat.SelectKeyWithIndex("v1"); idx != 1 {
+		t.Fatalf("expected next inference key index 1 (cursor advanced once per refresh), got %d", idx)
 	}
 }

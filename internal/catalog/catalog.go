@@ -65,18 +65,18 @@ type SlotStats struct {
 	UpdatedAt time.Time
 }
 
-// QueueStats captures live request queue depth for local servers (e.g. vLLM /metrics).
-type QueueStats struct {
-	Waiting   int
-	Running   int
-	UpdatedAt time.Time
-}
-
 func (s SlotStats) Utilization() float64 {
 	if s.Total <= 0 {
 		return 0
 	}
 	return float64(s.Busy) / float64(s.Total)
+}
+
+// QueueStats captures live request queue depth for local servers (e.g. vLLM /metrics).
+type QueueStats struct {
+	Waiting   int
+	Running   int
+	UpdatedAt time.Time
 }
 
 type modelRuntimeHealth struct {
@@ -210,6 +210,16 @@ func (c *Catalog) RefreshAll(ctx context.Context) {
 	c.mu.Lock()
 	c.ready = true
 	c.mu.Unlock()
+
+	// Queue-depth probes run only after discovery results are published.
+	for _, pr := range c.providers {
+		wg.Add(1)
+		go func(p *providerRuntime) {
+			defer wg.Done()
+			c.refreshQueue(ctx, p)
+		}(pr)
+	}
+	wg.Wait()
 }
 
 // StartPolling launches per-provider background periodic discovery & health checks
@@ -233,6 +243,7 @@ func (c *Catalog) StartPolling(ctx context.Context, defaultInterval time.Duratio
 				case <-ticker.C:
 					c.refreshProvider(ctx, p)
 					c.rebuildEntries()
+					c.refreshQueue(ctx, p)
 				}
 			}
 		}(pr, interval)
@@ -799,10 +810,8 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		return
 	}
 
-	// Optional zero-cost local metadata probes for llama.cpp / strata and vLLM.
+	// Optional zero-cost local metadata probes for llama.cpp / strata.
 	var slots SlotStats
-	var queue QueueStats
-	hasQueue := false
 	if pr.cfg.Local && (pr.cfg.Type == "llamacpp" || pr.cfg.Type == "strata") {
 		if propsCaps, totalSlots := c.probeLlamaProps(ctx, pr); propsCaps != nil {
 			for _, dm := range discovered {
@@ -817,13 +826,6 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 			slots = liveSlots
 		}
 	}
-	if pr.cfg.Local && pr.cfg.Type == "vllm" {
-		if qStats, ok := c.probeVLLMMetrics(ctx, pr); ok {
-			queue = qStats
-			hasQueue = true
-		}
-	}
-
 	pr.mu.Lock()
 	pr.status = StatusHealthy
 	pr.statusReason = ""
@@ -838,11 +840,49 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	if slots.Total > 0 {
 		pr.slots = slots
 	}
-	if hasQueue {
-		pr.queue = queue
-		pr.hasQueue = true
-	}
 	pr.mu.Unlock()
+}
+
+// refreshQueue polls live queue depth for local vLLM providers. It runs after the
+// provider's discovery result has been published (see StartPolling and RefreshAll), so a
+// slow or hanging /metrics never delays a /v1/models status change. It is skipped while
+// the provider is unhealthy or backing off from a rate-limited probe.
+func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
+	if !pr.cfg.Local || pr.cfg.Type != "vllm" || pr.cfg.BaseURL == "" {
+		return
+	}
+	pr.mu.RLock()
+	skip := pr.status != StatusHealthy || time.Now().Before(pr.probeBackoffUntil)
+	pr.mu.RUnlock()
+	if skip {
+		return
+	}
+	if q, ok := c.probeVLLMMetrics(ctx, pr); ok {
+		pr.mu.Lock()
+		pr.queue = q
+		pr.hasQueue = true
+		pr.mu.Unlock()
+	}
+}
+
+// peekKey returns the key inference would use next (skipping keys in backoff) without
+// advancing the round-robin cursor, so metadata probes do not skew key rotation.
+func (c *Catalog) peekKey(pr *providerRuntime) string {
+	n := len(pr.cfg.Keys)
+	if n == 0 {
+		return ""
+	}
+	now := time.Now()
+	pr.mu.RLock()
+	defer pr.mu.RUnlock()
+	start := int(pr.keyIndex % uint64(n))
+	for off := 0; off < n; off++ {
+		idx := (start + off) % n
+		if !now.Before(pr.keyBackoffUntil[idx]) {
+			return pr.cfg.Keys[idx]
+		}
+	}
+	return pr.cfg.Keys[start]
 }
 
 // fetchAllModels queries GET /v1/models (following pagination for Anthropic's
@@ -1010,7 +1050,7 @@ func (c *Catalog) probeVLLMMetrics(ctx context.Context, pr *providerRuntime) (Qu
 	if err != nil {
 		return QueueStats{}, false
 	}
-	if key := c.SelectKey(pr.id); key != "" {
+	if key := c.peekKey(pr); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := c.client.Do(req)
