@@ -155,6 +155,10 @@ func applyDefaults(cfg *Config) {
 		cfg.Telemetry.Prometheus.Path = "/metrics"
 	}
 
+	if cfg.Dashboard.SessionTTL.Duration == 0 {
+		cfg.Dashboard.SessionTTL.Duration = 12 * time.Hour
+	}
+
 	if cfg.Sessions.TTL.Duration == 0 {
 		cfg.Sessions.TTL.Duration = 45 * time.Minute
 	}

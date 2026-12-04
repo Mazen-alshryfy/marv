@@ -1199,7 +1199,7 @@ func pruneRouteForLocalOnly(s *Snapshot, route *config.RouteSpec, localOnly bool
 			return false
 		}
 		p, ok := s.Cfg.Providers[ref.Provider]
-		return ok && p.Local
+		return ok && p != nil && p.Local
 	}
 
 	out := &prunedRoute{}
@@ -1249,6 +1249,79 @@ func pruneRouteForLocalOnly(s *Snapshot, route *config.RouteSpec, localOnly bool
 
 	out.Fallbacks = localFBs
 	return out
+}
+
+// VirtualModelLocalCapable reports whether a `:local-only` request for vmID
+// still has at least one statically reachable `local: true` candidate within
+// server.max_nesting_depth, applying the router's own local-only pruning rules
+// (including complex models' local-classifier requirement) without evaluating
+// live provider health, circuit breakers, or request capabilities.
+//
+// It is NOT a claim that ordinary requests stay local: without `:local-only`,
+// a virtual model routes to its configured primary, which may be remote.
+func (s *Snapshot) VirtualModelLocalCapable(vmID string) bool {
+	if s == nil || s.Cfg == nil {
+		return false
+	}
+	return s.virtualModelLocalCapable(vmID, make(map[string]bool), 0)
+}
+
+func (s *Snapshot) virtualModelLocalCapable(vmID string, visited map[string]bool, depth int) bool {
+	vm, ok := s.VirtualModels[vmID]
+	if !ok || vm == nil {
+		return false
+	}
+	if visited[vmID] || depth > s.Cfg.Server.MaxNestingDepth {
+		return false
+	}
+	visited[vmID] = true
+	defer delete(visited, vmID)
+
+	if vm.Type == "complex" {
+		if !s.routeLocalCapable(vm.Classifier, visited, depth+1) {
+			return false
+		}
+		if s.routeLocalCapable(vm.CatchAll, visited, depth+1) {
+			return true
+		}
+		for _, cls := range vm.Classes {
+			if s.routeLocalCapable(cls.Route, visited, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	return s.routeLocalCapable(vm.Route, visited, depth+1)
+}
+
+func (s *Snapshot) routeLocalCapable(route *config.RouteSpec, visited map[string]bool, depth int) bool {
+	pruned := pruneRouteForLocalOnly(s, route, true)
+	if pruned == nil {
+		return false
+	}
+	check := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		if _, isVM := s.VirtualModels[target]; isVM {
+			return s.virtualModelLocalCapable(target, visited, depth)
+		}
+		ref, err := config.ParseModelRef(target)
+		if err != nil {
+			return false
+		}
+		p, ok := s.Cfg.Providers[ref.Provider]
+		return ok && p != nil && p.Local
+	}
+	if check(pruned.Target) || check(pruned.PriorityFallback) {
+		return true
+	}
+	for _, fb := range pruned.Fallbacks {
+		if check(fb.Target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Router) resolveRealTarget(s *Snapshot, canonicalID string, localOnly bool, isCatchAll bool) (ResolvedTarget, error) {

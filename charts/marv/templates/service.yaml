@@ -15,7 +15,7 @@ spec:
       port: {{ .Values.service.dataPort }}
       targetPort: http
       protocol: TCP
-    {{- if .Values.service.exposeAdmin }}
+    {{- if or .Values.service.exposeAdmin .Values.dashboard.enabled }}
     - name: admin
       port: {{ .Values.service.adminPort }}
       targetPort: admin

@@ -1,11 +1,13 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"strings"
+	"time"
 
 	"cel.dev/cel-go/cel"
 	"github.com/gobwas/glob"
@@ -35,6 +37,9 @@ func Validate(cfg *Config) error {
 	}
 	if cfg.ControlPlane.IsAnyEnabled() && strings.TrimSpace(cfg.Server.AdminKey) == "" {
 		errs = append(errs, fmt.Errorf("server.admin_key is required whenever control_plane (rest_enabled or mcp_enabled) is enabled"))
+	}
+	if err := validateDashboard(cfg.Dashboard, cfg.HasPlaceholderEnv); err != nil {
+		errs = append(errs, err)
 	}
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
@@ -325,6 +330,127 @@ func Validate(cfg *Config) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+const (
+	// MinSessionSecretBytes is the minimum decoded entropy required for
+	// dashboard.session_secret.
+	MinSessionSecretBytes = 32
+	// MinDashboardSessionTTL is the shortest permitted dashboard.session_ttl
+	// (matching the Unix-second resolution of cookie EXP/IAT claims).
+	MinDashboardSessionTTL = time.Second
+	// MaxDashboardSessionTTL is the longest permitted dashboard.session_ttl (7d).
+	MaxDashboardSessionTTL = 7 * 24 * time.Hour
+)
+
+// validateDashboard checks the opt-in read-only SSO admin dashboard config.
+// All checks fail closed: an enabled dashboard requires an explicit public
+// origin, GitHub OAuth credentials, a high-entropy session-encryption secret,
+// bounded session_ttl, and at least one explicit allow-list entry.
+func validateDashboard(d DashboardConfig, hasPlaceholderEnv bool) error {
+	var errs []error
+
+	if strings.TrimSpace(d.BaseURL) != "" {
+		parsed, err := url.Parse(d.BaseURL)
+		switch {
+		case err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "":
+			errs = append(errs, fmt.Errorf("dashboard.base_url must be an absolute http:// or https:// URL, got %q", d.BaseURL))
+		case parsed.User != nil:
+			errs = append(errs, errors.New("dashboard.base_url must not contain userinfo credentials"))
+		case parsed.RawQuery != "" || parsed.Fragment != "":
+			errs = append(errs, errors.New("dashboard.base_url must be an origin without a query or fragment"))
+		case strings.TrimSuffix(parsed.Path, "/") != "":
+			errs = append(errs, fmt.Errorf("dashboard.base_url must be an origin without a path (marv serves the dashboard at %s://<host>/dashboard/), got path %q", parsed.Scheme, parsed.Path))
+		case parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()):
+			errs = append(errs, fmt.Errorf("dashboard.base_url %q uses http:// for a non-loopback host, which would send the dashboard session cookie in clear text; use https://", d.BaseURL))
+		}
+	}
+	if d.Enabled || d.SessionTTL.Duration != 0 {
+		switch {
+		case d.SessionTTL.Duration < MinDashboardSessionTTL:
+			errs = append(errs, fmt.Errorf("dashboard.session_ttl must be >= %s, got %s", MinDashboardSessionTTL, d.SessionTTL.Duration))
+		case d.SessionTTL.Duration > MaxDashboardSessionTTL:
+			errs = append(errs, fmt.Errorf("dashboard.session_ttl must be <= %s (7d), got %s", MaxDashboardSessionTTL, d.SessionTTL.Duration))
+		}
+	}
+	if len(d.AllowedUsers)+len(d.AllowedOrgs) == 0 && d.Enabled {
+		errs = append(errs, errors.New("dashboard.enabled requires at least one entry in dashboard.allowed_users or dashboard.allowed_orgs"))
+	}
+	for i, u := range d.AllowedUsers {
+		if strings.TrimSpace(u) == "" {
+			errs = append(errs, fmt.Errorf("dashboard.allowed_users[%d] must not be empty", i))
+		}
+	}
+	for i, o := range d.AllowedOrgs {
+		if strings.TrimSpace(o) == "" {
+			errs = append(errs, fmt.Errorf("dashboard.allowed_orgs[%d] must not be empty", i))
+		}
+	}
+	if d.Enabled {
+		if strings.TrimSpace(d.BaseURL) == "" {
+			errs = append(errs, errors.New("dashboard.base_url is required when dashboard.enabled (the exact public origin of the OAuth callback, e.g. https://marv.example.com)"))
+		}
+		if strings.TrimSpace(d.GitHub.ClientID) == "" {
+			errs = append(errs, errors.New("dashboard.github.client_id is required when dashboard.enabled"))
+		}
+		if strings.TrimSpace(d.GitHub.ClientSecret) == "" {
+			errs = append(errs, errors.New("dashboard.github.client_secret is required when dashboard.enabled"))
+		}
+		// The session cookie is sealed with a key derived from this secret, and
+		// an unauthenticated endpoint hands out a sealed ciphertext for offline
+		// guessing, so a human-chosen passphrase is not enough entropy. Require a
+		// base64 value decoding to at least 32 random bytes.
+		//
+		// During `-validate -allow-missing-env` dry-run linting, an unresolved
+		// `${env.VAR}` expands to `placeholder-VAR` (and cmd/marv refuses to
+		// serve any config with HasPlaceholderEnv). Exempt only that exact
+		// placeholder shape while still rejecting hardcoded invalid secrets.
+		if !isEnvPlaceholderSecret(d.SessionSecret, hasPlaceholderEnv) {
+			if _, err := DecodeSessionSecret(d.SessionSecret); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func isEnvPlaceholderSecret(raw string, hasPlaceholderEnv bool) bool {
+	if !hasPlaceholderEnv {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	return strings.HasPrefix(trimmed, "placeholder-") && len(trimmed) > len("placeholder-")
+}
+
+// DecodeSessionSecret decodes a base64 session secret (standard, URL, or raw
+// variants, padded or unpadded) and enforces the minimum 32-byte entropy floor.
+func DecodeSessionSecret(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("dashboard.session_secret must be a base64-encoded random secret of at least 32 bytes when dashboard.enabled (generate one with `openssl rand -base64 32` or `head -c32 /dev/urandom | base64`)")
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(raw); err == nil {
+			if len(b) < MinSessionSecretBytes {
+				return nil, fmt.Errorf("dashboard.session_secret must decode to at least %d bytes of entropy when dashboard.enabled (got %d); generate one with `openssl rand -base64 32`", MinSessionSecretBytes, len(b))
+			}
+			return b, nil
+		}
+	}
+	return nil, errors.New("dashboard.session_secret must be a base64-encoded random secret of at least 32 bytes when dashboard.enabled (generate one with `openssl rand -base64 32` or `head -c32 /dev/urandom | base64`)")
+}
+
+// isLoopbackHost reports whether a bare hostname refers to this host only.
+func isLoopbackHost(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // IsLoopbackListenAddr reports whether a host:port listen address is strictly

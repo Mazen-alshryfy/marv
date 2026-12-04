@@ -3,6 +3,23 @@
 
 version: 1
 
+# Opt-in read-only admin dashboard on the isolated admin listener (/dashboard/),
+# gated by GitHub SSO + allow-list. Requires a GitHub OAuth app whose callback
+# URL is <base_url>/dashboard/auth/callback.
+#
+dashboard:
+#  enabled: true
+#  base_url: https://marv.lab.home.arpa
+#  session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}
+#  session_ttl: 12h
+#  github:
+#    client_id: ${env.MARV_GITHUB_CLIENT_ID}
+#    client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
+#  allowed_users:
+#    - mwp
+#  # allowed_orgs:
+#  #   - mwpastore
+
 providers:
   openrouter:
     type: openrouter

@@ -23,6 +23,7 @@ import (
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/control"
+	"github.com/mwpastore/marv/internal/dashboard"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
 	"github.com/mwpastore/marv/internal/tokenest"
@@ -51,6 +52,7 @@ type Server struct {
 	countAuthWarned sync.Map // providers already warned about for a count_tokens 401/402/403
 	// logger carries count_tokens logs; New sets slog.Default() and tests may replace it.
 	logger          *slog.Logger
+	dashboard       *dashboard.Dashboard
 	streamClient    *http.Client
 	nonStreamClient *http.Client
 	ttftTTL         time.Duration
@@ -62,6 +64,12 @@ type Server struct {
 // SetControlManager attaches the dynamic REST/MCP control plane to the isolated admin listener.
 func (s *Server) SetControlManager(mgr *control.Manager) {
 	s.control = mgr
+}
+
+// SetDashboard attaches the read-only SSO admin dashboard (paths under
+// /dashboard/) to the isolated admin listener.
+func (s *Server) SetDashboard(d *dashboard.Dashboard) {
+	s.dashboard = d
 }
 
 // upstreamHost returns the host:port of an upstream URL for the decision record.
@@ -202,6 +210,11 @@ func (s *Server) AdminHandler() http.Handler {
 	}))
 	if s.control != nil {
 		s.control.RegisterRoutes(mux, s.withAdminAuth)
+	}
+	// The dashboard carries its own GitHub SSO auth (it is read-only and never
+	// shares the admin key or control-plane mutation surface).
+	if s.dashboard != nil {
+		s.dashboard.RegisterRoutes(mux)
 	}
 	return mux
 }

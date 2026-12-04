@@ -16,6 +16,7 @@ type Config struct {
 	Server            ServerConfig                `yaml:"server"`
 	Telemetry         TelemetryConfig             `yaml:"telemetry"`
 	ControlPlane      ControlPlaneConfig          `yaml:"control_plane"`
+	Dashboard         DashboardConfig             `yaml:"dashboard"`
 	Sessions          SessionsConfig              `yaml:"sessions"`
 	CircuitBreakers   CircuitBreakersConfig       `yaml:"circuit_breakers"`
 	Providers         map[string]*ProviderConfig  `yaml:"providers"`
@@ -84,6 +85,23 @@ type ControlPlaneConfig struct {
 	RestEnabled        *bool    `yaml:"rest_enabled"`
 	MCPEnabled         *bool    `yaml:"mcp_enabled"`
 	DefaultOverrideTTL Duration `yaml:"default_override_ttl"`
+}
+
+// DashboardConfig configures the read-only SSO admin dashboard served on the
+// isolated admin listener under /dashboard/ (opt-in, default disabled).
+type DashboardConfig struct {
+	Enabled       bool        `yaml:"enabled"`
+	BaseURL       string      `yaml:"base_url"`
+	GitHub        GitHubOAuth `yaml:"github"`
+	SessionSecret string      `yaml:"session_secret"`
+	SessionTTL    Duration    `yaml:"session_ttl"`
+	AllowedUsers  []string    `yaml:"allowed_users"`
+	AllowedOrgs   []string    `yaml:"allowed_orgs"`
+}
+
+type GitHubOAuth struct {
+	ClientID     string `yaml:"client_id"`
+	ClientSecret string `yaml:"client_secret"`
 }
 
 // IsRestEnabled reports whether the REST control-plane endpoints are explicitly enabled.

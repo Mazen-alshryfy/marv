@@ -15,6 +15,41 @@ service:
   # configure server.admin_key: ${env.MARV_ADMIN_KEY} (required for non-loopback).
   exposeAdmin: false
 
+# Read-only SSO admin dashboard, served on the ADMIN listener under /dashboard/
+# (GitHub OAuth + allow-list; never exposes keys or request bodies). Configure
+# the marv config:
+#   dashboard:
+#     enabled: true
+#     base_url: https://marv.example.com        # this deployment's public origin
+#     session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}   # `openssl rand -base64 32`
+#     github:
+#       client_id: ${env.MARV_GITHUB_CLIENT_ID}
+#       client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
+#     allowed_users: [mwp]                      # or allowed_orgs: [mwpastore]
+# base_url is where users reach the dashboard: it must match both the OAuth
+# callback URL registered on the GitHub app (<base_url>/dashboard/auth/callback)
+# and any reverse-proxy route here, because the callback redirect_uri and the
+# cookie's Secure flag are derived from it. session_secret must decode to at
+# least 32 random bytes. With allowed_orgs the GitHub app also needs read:org
+# and org-level access; allowed_users alone needs no scopes. Put the env vars in
+# a Secret listed under envFromSecrets. The admin Service port is exposed
+# automatically when dashboard.enabled is true.
+#
+# This value only controls the Service port; the dashboard itself is turned on
+# by dashboard.enabled in the marv config below, and the two can disagree (a
+# Service port pointing at a dashboard that answers 404, or a dashboard with no
+# port). Set both.
+#
+# Enabling it is not by itself enough to reach the dashboard: the shipped config
+# binds admin_listen: "127.0.0.1:9090", so the new Service port forwards to a
+# loopback-only listener. To publish the dashboard, also set
+# server.admin_listen: ":9090", server.admin_key (required for non-loopback),
+# and route to this port — then restrict any ingress to the /dashboard/ path,
+# because the same listener also serves unauthenticated /metrics, /healthz and
+# /readyz plus the admin-key-gated control plane.
+dashboard:
+  enabled: false
+
 # Secret name containing provider and virtual API key env vars (e.g. ANTHROPIC_API_KEY).
 envFromSecrets: []
 

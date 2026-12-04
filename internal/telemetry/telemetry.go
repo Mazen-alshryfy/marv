@@ -156,15 +156,21 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 	}, []string{"virtual_key", "route_model", "upstream_provider", "upstream_model", "status", "local_only"})
 
 	reqDur := prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "marv_request_duration_seconds",
+		Name: "marv_request_duration_seconds",
+		// End-to-end LLM completions routinely exceed prometheus.DefBuckets'
+		// 10s top bucket, which would push every reasoning/agentic request into
+		// the implicit +Inf bucket and make latency quantiles meaningless (the
+		// dashboard can only report "> top bucket" once it gets there).
 		Help:    "Total end-to-end request duration in seconds.",
-		Buckets: prometheus.DefBuckets,
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 90, 120, 300, 600},
 	}, []string{"upstream_provider", "upstream_model"})
 
 	ttftDur := prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "marv_ttft_seconds",
+		Name: "marv_ttft_seconds",
+		// Reasoning models can stay silent for minutes before the first token,
+		// so the TTFT histogram has to reach well past the old 30s bound.
 		Help:    "Time to first token/byte from upstream in seconds.",
-		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30},
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300},
 	}, []string{"upstream_provider", "upstream_model"})
 
 	clfDur := prometheus.NewHistogramVec(prometheus.HistogramOpts{

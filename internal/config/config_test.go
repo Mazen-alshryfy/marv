@@ -15,6 +15,7 @@ func TestLoadRealWorldAndValidFixtures(t *testing.T) {
 		filepath.Join("..", "..", "configs", "testdata", "valid-full-dsl.yaml"),
 		filepath.Join("..", "..", "configs", "testdata", "valid-local-only-privacy.yaml"),
 		filepath.Join("..", "..", "configs", "testdata", "valid-pruning-and-fallback.yaml"),
+		filepath.Join("..", "..", "configs", "testdata", "valid-dashboard.yaml"),
 	}
 
 	for _, path := range validFiles {
@@ -67,6 +68,195 @@ func TestRealWorldConfigDetails(t *testing.T) {
 	if iapetus == nil || !iapetus.Local || len(iapetus.Keys) != 0 {
 		t.Fatalf("expected keyless local provider llamacpp[iapetus], got %+v", iapetus)
 	}
+}
+
+const dashboardTestBase = `version: 1
+providers:
+  p:
+    type: openai
+    dialect: openai
+    local: false
+    base_url: https://api.example.com
+    keys:
+      - k
+virtual_keys:
+  k:
+    name: K
+    key: s3cret-key
+routing:
+  catch_all: p/model
+`
+
+// dashSessionSecret is 32 random bytes, base64-encoded — the shape the loader
+// requires when the dashboard is enabled.
+const dashSessionSecret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+
+// dashboardValid is a complete, valid dashboard block. Negative cases below
+// start from it and break exactly one field, so a newly required field cannot
+// quietly make them pass for the wrong reason.
+const dashboardValid = `dashboard:
+  enabled: true
+  base_url: https://marv.example.com
+  session_secret: ` + dashSessionSecret + `
+  github:
+    client_id: client-1
+    client_secret: shhh
+  allowed_users:
+    - mwp
+`
+
+func TestDashboardValidation(t *testing.T) {
+	t.Run("valid enabled dashboard", func(t *testing.T) {
+		cfg, err := Load([]byte(dashboardTestBase+dashboardValid), LoadOptions{})
+		if err != nil {
+			t.Fatalf("expected valid dashboard config, got: %v", err)
+		}
+		if cfg.Dashboard.SessionTTL.Duration != 12*time.Hour {
+			t.Fatalf("expected default session_ttl 12h, got %s", cfg.Dashboard.SessionTTL.Duration)
+		}
+	})
+
+	t.Run("loopback http base_url is allowed", func(t *testing.T) {
+		yamlStr := dashboardTestBase + strings.Replace(dashboardValid, "https://marv.example.com", "http://127.0.0.1:9090", 1)
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err != nil {
+			t.Fatalf("expected a loopback http base_url to validate, got: %v", err)
+		}
+	})
+
+	t.Run("orgs alone satisfy the allow-list", func(t *testing.T) {
+		yamlStr := dashboardTestBase + strings.Replace(dashboardValid, "  allowed_users:\n    - mwp\n", "  allowed_orgs:\n    - my-org\n", 1)
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err != nil {
+			t.Fatalf("expected dashboard.allowed_orgs to satisfy the allow-list, got: %v", err)
+		}
+	})
+
+	t.Run("enabled without allow-list fails closed", func(t *testing.T) {
+		yamlStr := dashboardTestBase + strings.Replace(dashboardValid, "  allowed_users:\n    - mwp\n", "", 1)
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err == nil ||
+			!strings.Contains(err.Error(), "allowed_users or dashboard.allowed_orgs") {
+			t.Fatalf("expected allow-list requirement error, got: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name    string
+		mutate  string
+		wantErr string
+	}{
+		{"missing client_id", "", "client_id"},
+		{"missing client_secret", "", "client_secret"},
+		{"missing session_secret", "", "session_secret"},
+		{"missing base_url", "", "dashboard.base_url"},
+		{"session_secret not base64", "Zm9vLXRlc3Rpbmctb25seS1yYW5kb20tMzIh!!", "session_secret"},
+		{"session_secret too short", "c2hvcnQ=", "session_secret"},
+		{"bad base_url", "not-a-url", "dashboard.base_url"},
+		{"base_url with a path", "https://marv.example.com/dashboard", "origin without a path"},
+		{"base_url with a query", "https://marv.example.com/?next=/x", "origin without a query"},
+		{"plaintext base_url off-loopback", "http://marv.example.com", "uses http:// for a non-loopback host"},
+		{"empty allowed user", "", "allowed_users"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			block := dashboardValid
+			switch tc.name {
+			case "missing client_id":
+				block = strings.Replace(block, "    client_id: client-1\n", "", 1)
+			case "missing client_secret":
+				block = strings.Replace(block, "    client_secret: shhh\n", "", 1)
+			case "missing session_secret":
+				block = strings.Replace(block, "  session_secret: "+dashSessionSecret+"\n", "", 1)
+			case "missing base_url":
+				block = strings.Replace(block, "  base_url: https://marv.example.com\n", "", 1)
+			case "empty allowed user":
+				block = strings.Replace(block, "    - mwp\n", "    - \" \"\n", 1)
+			default:
+				if tc.name == "session_secret not base64" || tc.name == "session_secret too short" {
+					block = strings.Replace(block, dashSessionSecret, tc.mutate, 1)
+				} else {
+					block = strings.Replace(block, "https://marv.example.com", tc.mutate, 1)
+				}
+			}
+			if _, err := Load([]byte(dashboardTestBase+block), LoadOptions{}); err == nil ||
+				!strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	t.Run("disabled dashboard needs no credentials", func(t *testing.T) {
+		yamlStr := dashboardTestBase + `dashboard:
+  enabled: false
+`
+		if _, err := Load([]byte(yamlStr), LoadOptions{}); err != nil {
+			t.Fatalf("expected disabled dashboard to validate, got: %v", err)
+		}
+	})
+
+	t.Run("session_ttl bounds enforced", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			ttl     string
+			wantErr string
+		}{
+			{"negative ttl rejected", "-1h", "session_ttl"},
+			{"sub-second ttl rejected", "500ms", "session_ttl"},
+			{"over 7d rejected", "169h", "session_ttl"},
+			{"multi-year ttl rejected", "87600h", "session_ttl"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				block := dashboardValid + "  session_ttl: " + tc.ttl + "\n"
+				if _, err := Load([]byte(dashboardTestBase+block), LoadOptions{}); err == nil ||
+					!strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q for session_ttl=%s, got: %v", tc.wantErr, tc.ttl, err)
+				}
+			})
+		}
+
+		for _, ttl := range []string{"1s", "12h", "168h"} {
+			block := dashboardValid + "  session_ttl: " + ttl + "\n"
+			if _, err := Load([]byte(dashboardTestBase+block), LoadOptions{}); err != nil {
+				t.Fatalf("expected session_ttl=%s to validate, got: %v", ttl, err)
+			}
+		}
+
+		// Explicit invalid session_ttl is rejected even when disabled.
+		disabledBadTTL := dashboardTestBase + "dashboard:\n  enabled: false\n  session_ttl: -5s\n"
+		if _, err := Load([]byte(disabledBadTTL), LoadOptions{}); err == nil ||
+			!strings.Contains(err.Error(), "session_ttl") {
+			t.Fatalf("expected invalid session_ttl rejected even when disabled, got: %v", err)
+		}
+	})
+
+	t.Run("AllowMissingEnv accepts env placeholder secret while rejecting literal bad secrets", func(t *testing.T) {
+		envBlock := strings.Replace(dashboardValid, dashSessionSecret, "${env.MARV_DASHBOARD_SESSION_SECRET}", 1)
+		cfg, err := Load([]byte(dashboardTestBase+envBlock), LoadOptions{
+			AllowMissingEnv: true,
+			LookupEnv:       func(string) (string, bool) { return "", false },
+		})
+		if err != nil {
+			t.Fatalf("expected ${env.MARV_DASHBOARD_SESSION_SECRET} to pass with AllowMissingEnv=true, got: %v", err)
+		}
+		if !cfg.HasPlaceholderEnv {
+			t.Fatalf("expected HasPlaceholderEnv=true")
+		}
+
+		// Literal placeholder string without AllowMissingEnv must still fail!
+		literalPlaceholder := strings.Replace(dashboardValid, dashSessionSecret, "placeholder-MARV_DASHBOARD_SESSION_SECRET", 1)
+		if _, err := Load([]byte(dashboardTestBase+literalPlaceholder), LoadOptions{}); err == nil ||
+			!strings.Contains(err.Error(), "session_secret") {
+			t.Fatalf("expected literal placeholder- string to be rejected when AllowMissingEnv=false, got: %v", err)
+		}
+
+		// Hardcoded bad secret must STILL fail even when AllowMissingEnv=true and another env var triggered HasPlaceholderEnv!
+		badWithOtherPlaceholder := strings.Replace(dashboardValid, dashSessionSecret, "not-valid-base64!!!", 1)
+		badWithOtherPlaceholder = strings.Replace(badWithOtherPlaceholder, "client-1", "${env.MARV_GITHUB_CLIENT_ID}", 1)
+		if _, err := Load([]byte(dashboardTestBase+badWithOtherPlaceholder), LoadOptions{
+			AllowMissingEnv: true,
+			LookupEnv:       func(string) (string, bool) { return "", false },
+		}); err == nil || !strings.Contains(err.Error(), "session_secret") {
+			t.Fatalf("expected non-placeholder bad session_secret to fail even with AllowMissingEnv=true, got: %v", err)
+		}
+	})
 }
 
 func TestInvalidFixturesRejected(t *testing.T) {

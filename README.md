@@ -20,6 +20,7 @@
 - **One Model List for Both SDKs**: `GET /v1/models` returns a single superset that the OpenAI and Anthropic SDKs both read. Each model carries the OpenAI fields (`id`, `object`, `created`, `owned_by`), the Anthropic fields (`type`, `display_name`, `created_at`, `lifecycle`, `max_input_tokens` and `max_tokens` from the model's known limits, and `capabilities`, `deprecated_at`, `retires_at` and `line`, which are always `null`) and marv's `marv_status`, `marv_status_reason`, `marv_local`, `marv_virtual` and `marv_capabilities`; the envelope carries `object: "list"` plus `has_more`, `first_id` and `last_id`. marv has no creation dates, so `created` is `0` and `created_at` is `1970-01-01T00:00:00Z`; `display_name` is the model ID. Without `limit` the whole list comes back as one page. Models come back in ID order, not newest first as Anthropic returns them. Anthropic paging (`limit` 1–1000, `after_id` or `before_id`) walks that order, after the key's `allowed_models` and `healthy_only=true` have been applied; a `limit` outside 1–1000, or both cursors together, is a `400`. `GET /v1/models/{id}` returns one model (the ID may be sent raw or percent-encoded) and gives `404` for any model the list would not show that key.
 - **Streaming First-Token Deadline**: For streaming requests, `server.timeouts.ttft` (default `30s`, plus `server.timeouts.ttft_per_1k_tokens`, default `500ms`, per 1k estimated input tokens) bounds the wait for the first upstream SSE `data:` event. marv holds its own response until that event arrives, so a slow target can still fall back; if every candidate times out the client gets `504`. Upstream SSE comment keepalives do not extend the deadline, repeated timeouts open that model's circuit breaker for the cooldown, and clients see no response headers until the first event. Raise `ttft` for reasoning models that stay silent for longer than the default.
 - **Observability & Packaging**: Structured `slog` JSON routing decisions, byte-capped in-memory ring buffer, Prometheus `/metrics` (Alloy-ready), multi-stage static `Dockerfile` (`distroless/nonroot`), and stateless Helm chart (`charts/marv/`).
+- **Read-Only Admin Dashboard (GitHub SSO)**: An opt-in, read-only web dashboard on the isolated admin listener (`/dashboard/`) gated by GitHub OAuth SSO (authorization code + PKCE) and an explicit `allowed_users`/`allowed_orgs` allow-list. It shows global routing rules, providers & discovered models (local/aliased/passthrough/health-checked models first, others hidden by default), failing provider/model health checks, missing discoverable capability attributes, live per-model metrics, and `LOCAL`/`LOCAL-CAPABLE`/`VIRTUAL` badges — `LOCAL` means served by a local provider, `LOCAL-CAPABLE` means a `:local-only` request for that virtual model still has a local candidate while ordinary requests may leave the LAN. Clicking a virtual model expands a rendered summary of its routing rules (targets, weighted fallbacks, `local_fallback`, classes, live control-plane overrides). The dashboard is strictly read-only and never exposes API keys, virtual key secrets, or request/response bodies.
 
 ## Quick Start
 
@@ -35,6 +36,31 @@ go run ./cmd/marv -validate -allow-missing-env -config configs/real-world.yaml
 # Run marv
 go run ./cmd/marv -config configs/real-world.yaml
 ```
+
+## Read-Only Admin Dashboard
+
+Opt-in (default off). Served on the isolated admin listener under `/dashboard/`, gated by GitHub SSO + allow-list:
+
+```yaml
+dashboard:
+  enabled: true
+  base_url: https://marv.example.com        # required; origin only (no path/query), https except for loopback hosts
+  session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}   # required; `openssl rand -base64 32` — must decode to >= 32 bytes
+  session_ttl: 12h
+  github:
+    client_id: ${env.MARV_GITHUB_CLIENT_ID}
+    client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
+  allowed_users: [mwp]          # GitHub logins (case-insensitive); at least one of users/orgs is required
+  allowed_orgs: [mwpastore]     # active org membership, checked via the GitHub API
+```
+
+Create a GitHub OAuth app with callback URL `<base_url>/dashboard/auth/callback` — no account-level scopes unless you use `allowed_orgs`, in which case it needs `read:org` **and** org-level access (a GitHub App must be installed on the org and granted read access to members; if the token comes back without the scope the dashboard reports it instead of guessing). `base_url` is not cosmetic: the callback `redirect_uri` and the cookie's `Secure` flag are derived from it, so a reverse proxy cannot be tricked into minting an origin-check redirect or a clear-text session cookie.
+
+Sessions are sealed (AES-256-GCM, HKDF-derived keys per cookie purpose from the decoded `session_secret` bytes) and expire on `session_ttl` (`1s`–`7d`, default `12h`); the cookie carries only the GitHub login, validated `https://` avatar/profile URLs, the authorizing allow-list source/org, and a random `jti` — never a GitHub token. Revocation: removing a login from `allowed_users` cuts that session off at the next request, and logout (`POST /dashboard/logout`, CSRF-protected via `http.CrossOriginProtection`) revokes the cookie server-side (by `jti`) instead of only clearing it client-side. Access granted through `allowed_orgs` is re-checked on each login and stays valid for at most 1 hour (enforced on both issue and verify), so a revoked org membership expires on its own; removing the authorizing org from `allowed_orgs` cuts its sessions off at the next request. The only way to revoke everything at once is to rotate `session_secret` and restart.
+
+The dashboard lives on the **admin listener**, which by default binds to loopback (`server.admin_listen: "127.0.0.1:9090"`) and therefore serves nobody. To publish it, set `server.admin_listen: ":9090"` (which also requires `server.admin_key`), put TLS in front, and **restrict the public route to `/dashboard/`** — that listener also serves unauthenticated `/metrics`, `/healthz` and `/readyz` plus the admin-key-gated control plane, so a route forwarding the whole port publishes those as well. In the Helm chart, `dashboard.enabled: true` only adds the Service port; the feature itself is switched on by `dashboard.enabled` in the mounted config, so set both — and note that the `admin_listen` shipped in that config is still loopback. Add the GitHub env vars to a Secret listed under `envFromSecrets`.
+
+The UI is a single embedded page (no build step; no external assets except the session avatar, which GitHub's CDN serves and the CSP allows by host) served under a per-response CSP nonce, with: overview cards, global routing rules (CEL `when`/scope/target, catch-all, virtual-key policy), providers & models (native `dialects`, badges for `LOCAL`, `LOCAL-CAPABLE`, `VIRTUAL`, health; hidden-by-default discovered-but-unsurfaced models behind a toggle), failing health checks + breakers/drains, missing capability attributes (auto-discoverable vs manual-config), and per-model live metrics (requests, HTTP 4xx/5xx & transport/timeout errors, duration p50/p95, TTFT p50/p99, fallbacks — a quantile beyond the highest histogram bucket is shown as `> value` instead of disappearing). `LOCAL` means the model is served by a `local: true` provider; `LOCAL-CAPABLE` is weaker — a `:local-only` request for that virtual model still has a local candidate, but ordinary requests go wherever the rules point. Virtual models expand to a rendered routing-rule summary (targets, weighted fallbacks, `local_fallback`, class signals/examples, live overrides), and the view keeps its expanded rows, filter focus, selection and scroll position across the 10 s refresh. Everything is read-only: there are no mutation routes, and the only non-GET route is `POST /dashboard/logout` (protected against cross-origin POSTs).
 
 ## Documentation
 
