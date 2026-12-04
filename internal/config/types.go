@@ -138,10 +138,43 @@ type CircuitBreakerPolicy struct {
 	TTFTPer1kTokens      Duration `yaml:"ttft_per_1k_tokens"`
 	SlotUtilizationOpen  float64  `yaml:"slot_utilization_open"`
 	SlotUtilizationClose float64  `yaml:"slot_utilization_close"`
-	QueueDepthOpen       int      `yaml:"queue_depth_open"`
-	QueueDepthClose      *int     `yaml:"queue_depth_close"`
-	ConsecutiveErrors    int      `yaml:"consecutive_errors"`
-	Cooldown             Duration `yaml:"cooldown"`
+	// QueueDepthOpen / QueueDepthClose bound vLLM `num_requests_waiting` hysteresis. Unset
+	// open means DefaultQueueDepthOpen; an explicit 0 disables the queue signal. Unset close
+	// means open/2. See EffectiveQueueDepth for how a gpu_pool policy layers over the default.
+	QueueDepthOpen    *int     `yaml:"queue_depth_open"`
+	QueueDepthClose   *int     `yaml:"queue_depth_close"`
+	ConsecutiveErrors int      `yaml:"consecutive_errors"`
+	Cooldown          Duration `yaml:"cooldown"`
+}
+
+// DefaultQueueDepthOpen is the vLLM waiting-queue depth at which a provider is demoted
+// behind other candidates when circuit_breakers does not set queue_depth_open.
+const DefaultQueueDepthOpen = 8
+
+// EffectiveQueueDepth resolves the queue-depth thresholds in force for a provider: the
+// default policy, overlaid by its gpu_pool policy (nil when the provider has none). A pool
+// that sets queue_depth_open without queue_depth_close gets half its own open, not the
+// default's close. open == 0 means the queue signal is disabled.
+func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (open, closeAt int) {
+	open = DefaultQueueDepthOpen
+	if def.QueueDepthOpen != nil {
+		open = *def.QueueDepthOpen
+	}
+	closeP := def.QueueDepthClose
+	if pool != nil {
+		if pool.QueueDepthOpen != nil {
+			open = *pool.QueueDepthOpen
+			closeP = nil
+		}
+		if pool.QueueDepthClose != nil {
+			closeP = pool.QueueDepthClose
+		}
+	}
+	closeAt = open / 2
+	if closeP != nil {
+		closeAt = *closeP
+	}
+	return open, closeAt
 }
 
 type ProviderConfig struct {

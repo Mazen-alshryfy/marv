@@ -536,6 +536,11 @@ func (c *Catalog) SetProviderSlotsForTest(providerID string, stats SlotStats) {
 	pr.mu.Unlock()
 }
 
+// ProbeTimeout is the per-request timeout applied to discovery and metadata probes.
+func (c *Catalog) ProbeTimeout() time.Duration {
+	return c.client.Timeout
+}
+
 // ProviderQueue returns the latest polled queue depth for a local provider (e.g. vLLM /metrics), if known.
 func (c *Catalog) ProviderQueue(providerID string) (QueueStats, bool) {
 	pr, ok := c.providers[providerID]

@@ -136,13 +136,6 @@ func applyBreakerDefaults(p *config.CircuitBreakerPolicy) {
 	if p.SlotUtilizationClose == 0 {
 		p.SlotUtilizationClose = 0.70
 	}
-	if p.QueueDepthOpen <= 0 {
-		p.QueueDepthOpen = 8
-	}
-	if p.QueueDepthClose == nil {
-		c := p.QueueDepthOpen / 2
-		p.QueueDepthClose = &c
-	}
 	if p.ConsecutiveErrors == 0 {
 		p.ConsecutiveErrors = 3
 	}
@@ -166,17 +159,6 @@ func (cb *CircuitBreaker) policyFor(pCfg *config.ProviderConfig) config.CircuitB
 			}
 			if poolPol.SlotUtilizationClose > 0 {
 				pol.SlotUtilizationClose = poolPol.SlotUtilizationClose
-			}
-			if poolPol.QueueDepthOpen > 0 {
-				pol.QueueDepthOpen = poolPol.QueueDepthOpen
-				if poolPol.QueueDepthClose == nil {
-					c := poolPol.QueueDepthOpen / 2
-					pol.QueueDepthClose = &c
-				}
-			}
-			if poolPol.QueueDepthClose != nil {
-				c := *poolPol.QueueDepthClose
-				pol.QueueDepthClose = &c
 			}
 			if poolPol.ConsecutiveErrors > 0 {
 				pol.ConsecutiveErrors = poolPol.ConsecutiveErrors
@@ -400,11 +382,41 @@ func pollFreshWindow(pCfg *config.ProviderConfig) time.Duration {
 	return freshWindow
 }
 
+// queueFreshWindow is how long a /metrics queue reading stays usable. Unlike slots, queue
+// depth has no live in-process signal to fall back on, and it is refreshed only once per
+// discover_interval, so a reading must outlive a whole poll cycle: two intervals (one missed
+// or late poll is tolerated) plus the probe timeout. Only when /metrics has stopped answering
+// for that long is the reading discarded and the latch cleared.
+func (cb *CircuitBreaker) queueFreshWindow(pCfg *config.ProviderConfig) time.Duration {
+	interval := 30 * time.Second
+	if pCfg != nil && pCfg.DiscoverInterval.Duration > 0 {
+		interval = pCfg.DiscoverInterval.Duration
+	}
+	return 2*interval + cb.catalog.ProbeTimeout()
+}
+
+// queueThresholds resolves the effective queue_depth_open / queue_depth_close for a provider
+// (default policy overlaid by its gpu_pool policy). open == 0 disables the queue signal.
+func (cb *CircuitBreaker) queueThresholds(pCfg *config.ProviderConfig) (open, closeAt int) {
+	var pool *config.CircuitBreakerPolicy
+	if pCfg != nil && pCfg.GPUPool != "" {
+		if pp, ok := cb.cfg.Pools[pCfg.GPUPool]; ok {
+			pool = &pp
+		}
+	}
+	return config.EffectiveQueueDepth(cb.cfg.Default, pool)
+}
+
 // evaluateQueueLocked checks live polled queue depth (e.g. vLLM `vllm:num_requests_waiting`)
-// with open/close hysteresis, automatically clearing saturation if polls become stale so a
-// stopped /metrics endpoint cannot permanently wedge a provider.
-func (cb *CircuitBreaker) evaluateQueueLocked(providerID string, pCfg *config.ProviderConfig, pol config.CircuitBreakerPolicy, now time.Time) (bool, string) {
-	if cb.catalog == nil || providerID == "" || pol.QueueDepthOpen <= 0 {
+// with open/close hysteresis. The latch moves only when a new poll arrives, so repeated reads
+// of the same poll are idempotent. A reading older than queueFreshWindow clears the latch so
+// a stopped /metrics endpoint cannot wedge a provider.
+func (cb *CircuitBreaker) evaluateQueueLocked(providerID string, pCfg *config.ProviderConfig, now time.Time) (bool, string) {
+	if cb.catalog == nil || providerID == "" {
+		return false, ""
+	}
+	open, closeAt := cb.queueThresholds(pCfg)
+	if open <= 0 {
 		return false, ""
 	}
 	q, ok := cb.catalog.ProviderQueue(providerID)
@@ -413,32 +425,31 @@ func (cb *CircuitBreaker) evaluateQueueLocked(providerID string, pCfg *config.Pr
 	}
 	ps := cb.getOrCreateProviderSlotLocked(providerID)
 
-	freshWindow := pollFreshWindow(pCfg)
-	if q.UpdatedAt.IsZero() || now.Sub(q.UpdatedAt) > freshWindow {
+	if q.UpdatedAt.IsZero() || now.Sub(q.UpdatedAt) > cb.queueFreshWindow(pCfg) {
 		ps.queueSaturated = false
 		return false, ""
 	}
 
-	closeThresh := pol.QueueDepthOpen / 2
-	if pol.QueueDepthClose != nil {
-		closeThresh = *pol.QueueDepthClose
-	}
-
 	if q.UpdatedAt.After(ps.lastQueuePollSeen) {
 		ps.lastQueuePollSeen = q.UpdatedAt
-		if !ps.queueSaturated && q.Waiting >= pol.QueueDepthOpen {
+		if !ps.queueSaturated && q.Waiting >= open {
 			ps.queueSaturated = true
-		} else if ps.queueSaturated && q.Waiting <= closeThresh {
+		} else if ps.queueSaturated && q.Waiting <= closeAt {
 			ps.queueSaturated = false
 		}
-	} else if ps.queueSaturated && q.Waiting <= closeThresh {
-		ps.queueSaturated = false
 	}
 
 	if ps.queueSaturated {
-		return true, fmt.Sprintf("queue_saturated(waiting=%d >= %d)", q.Waiting, pol.QueueDepthOpen)
+		return true, fmt.Sprintf("queue_saturated(waiting=%d, open=%d, close=%d)", q.Waiting, open, closeAt)
 	}
 	return false, ""
+}
+
+// QueueSaturated reports whether a provider's polled request queue is latched saturated.
+func (cb *CircuitBreaker) QueueSaturated(providerID string, pCfg *config.ProviderConfig) (bool, string) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return cb.evaluateQueueLocked(providerID, pCfg, cb.now())
 }
 
 // Allow checks whether a target may receive traffic right now without mutating Half-Open canary slots.
@@ -465,7 +476,7 @@ func (cb *CircuitBreaker) checkAllowedLocked(canonicalID, providerID string, pCf
 	if sat, reason := cb.evaluateSlotsLocked(providerID, pCfg, pol, now, false); sat {
 		return false, reason, 0
 	}
-	if sat, reason := cb.evaluateQueueLocked(providerID, pCfg, pol, now); sat {
+	if sat, reason := cb.evaluateQueueLocked(providerID, pCfg, now); sat {
 		return false, reason, 0
 	}
 
