@@ -36,8 +36,10 @@ type DecisionRecord struct {
 	RouteModel        string        `json:"route_model,omitempty"` // config-bounded identity used for metrics
 	UpstreamProvider  string        `json:"upstream_provider,omitempty"`
 	UpstreamModel     string        `json:"upstream_model,omitempty"`
-	ClientDialect     string        `json:"client_dialect,omitempty"` // wire dialect of the client request
-	UpstreamHost      string        `json:"upstream_host,omitempty"`  // host:port the last attempt was sent to
+	ClientDialect     string        `json:"client_dialect,omitempty"`   // wire dialect of the client request
+	UpstreamDialect   string        `json:"upstream_dialect,omitempty"` // wire dialect spoken to the upstream
+	Translated        bool          `json:"translated,omitempty"`       // true when cross-dialect translation ran
+	UpstreamHost      string        `json:"upstream_host,omitempty"`    // host:port the last attempt was sent to
 	LocalOnly         bool          `json:"local_only"`
 	MatchedRule       string        `json:"matched_rule,omitempty"`
 	UsedTopCatchAll   bool          `json:"used_top_catch_all,omitempty"`
@@ -141,6 +143,9 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 		len(r.RouteModel) +
 		len(r.UpstreamProvider) +
 		len(r.UpstreamModel) +
+		len(r.ClientDialect) +
+		len(r.UpstreamDialect) +
+		len(r.UpstreamHost) +
 		len(r.MatchedRule) +
 		len(r.ClassifierModel) +
 		len(r.ClassifierChoice) +
@@ -397,6 +402,8 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"upstream_provider", rec.UpstreamProvider,
 		"upstream_model", rec.UpstreamModel,
 		"client_dialect", rec.ClientDialect,
+		"upstream_dialect", rec.UpstreamDialect,
+		"translated", rec.Translated,
 		"upstream_host", rec.UpstreamHost,
 		"local_only", rec.LocalOnly,
 		"matched_rule", rec.MatchedRule,

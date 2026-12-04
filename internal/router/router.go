@@ -15,6 +15,7 @@ import (
 	"github.com/gobwas/glob"
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/dialect"
 )
 
 var (
@@ -57,12 +58,15 @@ type Request struct {
 	Auth             *AuthResult
 	VirtualKeySecret string
 	RequestedModel   string
-	// Dialect is the incoming API dialect ("openai" or "anthropic"), or empty to disable dialect pruning.
-	Dialect       string
-	SessionID     string
-	Headers       map[string]string
-	Capabilities  catalog.RequestCapabilities
-	PromptExcerpt string
+	// Dialect is the incoming API dialect ("openai" or "anthropic"), or empty to disable dialect checks.
+	Dialect string
+	// RequireNativeDialect restricts routing to providers that natively speak Dialect
+	// (no cross-dialect translation), used by endpoints such as /v1/messages/count_tokens.
+	RequireNativeDialect bool
+	SessionID            string
+	Headers              map[string]string
+	Capabilities         catalog.RequestCapabilities
+	PromptExcerpt        string
 	// SkipClassifier resolves every complex virtual model straight to its catch_all
 	// instead of invoking the LLM classifier (used for token counting, which must not
 	// spend a classifier call). It does not affect sticky sessions: a caller that must
@@ -620,7 +624,7 @@ func (r *Router) validateStickyPin(s *Snapshot, pin SessionPin, req Request, loc
 	if localOnly && !r.isTargetLocal(s, pin.TargetID) {
 		return false, "local_only_privacy"
 	}
-	if !r.isTargetDialectCompatible(s, pin.TargetID, req.Dialect) {
+	if !r.isTargetDialectCompatible(s, pin.TargetID, req.Dialect, req.RequireNativeDialect) {
 		return false, "dialect_mismatch"
 	}
 	if !r.isTargetAvailable(s, pin.TargetID) {
@@ -681,7 +685,7 @@ func (r *Router) resolveTarget(
 	if err != nil {
 		return nil, err
 	}
-	if req.Dialect != "" && rt.ProviderCfg != nil && !rt.ProviderCfg.Speaks(req.Dialect) {
+	if !providerCompatibleWithDialect(rt.ProviderCfg, req.Dialect, req.RequireNativeDialect) {
 		return nil, fmt.Errorf("%w: model %q speaks %v, endpoint expects %q", ErrDialectMismatch, rt.CanonicalID, rt.ProviderCfg.Dialects, req.Dialect)
 	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
@@ -948,13 +952,13 @@ func (r *Router) classEligibleForClassification(
 
 	// Rule B: Dialect & Availability (health + circuit breaker + drains) checked on PRIMARY
 	// OR at least one healthy+capable+compatible fallback.
-	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) && r.isTargetAvailable(s, pruned.Target) {
+	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect, req.RequireNativeDialect) && r.isTargetAvailable(s, pruned.Target) {
 		return true, ""
 	}
 	if r.hasHealthyCapableFallback(s, pruned, req, localOnly) {
 		return true, ""
 	}
-	if !r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) {
+	if !r.isTargetDialectCompatible(s, pruned.Target, req.Dialect, req.RequireNativeDialect) {
 		return false, "dialect_mismatch"
 	}
 	return false, "unhealthy_or_circuit_open"
@@ -978,7 +982,7 @@ func (r *Router) virtualModelReachable(
 	if vm.Type == "complex" {
 		if localOnly {
 			clf := pruneRouteForLocalOnly(s, vm.Classifier, true)
-			if clf == nil || clf.Target == "" || !r.hasAnyAvailableTarget(s, clf, "") {
+			if clf == nil || clf.Target == "" || !r.hasAnyAvailableTarget(s, clf, "", false) {
 				return false
 			}
 		}
@@ -989,13 +993,13 @@ func (r *Router) virtualModelReachable(
 		}
 		// Catch-all is never capability-checked, only local-only & availability checked.
 		ca := pruneRouteForLocalOnly(s, vm.CatchAll, localOnly)
-		return ca != nil && ca.Target != "" && r.hasAnyAvailableTarget(s, ca, req.Dialect)
+		return ca != nil && ca.Target != "" && r.hasAnyAvailableTarget(s, ca, req.Dialect, req.RequireNativeDialect)
 	}
 	pruned := pruneRouteForLocalOnly(s, vm.Route, localOnly)
-	return pruned != nil && pruned.Target != "" && r.hasAnyAvailableTarget(s, pruned, req.Dialect)
+	return pruned != nil && pruned.Target != "" && r.hasAnyAvailableTarget(s, pruned, req.Dialect, req.RequireNativeDialect)
 }
 
-func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, dialect string) bool {
+func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, reqDialect string, requireNative bool) bool {
 	if pruned == nil {
 		return false
 	}
@@ -1006,7 +1010,7 @@ func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, dialect
 		if _, isVM := s.VirtualModels[t]; isVM {
 			return true
 		}
-		return r.isTargetDialectCompatible(s, t, dialect) && r.isTargetAvailable(s, t)
+		return r.isTargetDialectCompatible(s, t, reqDialect, requireNative) && r.isTargetAvailable(s, t)
 	}
 	if check(pruned.Target) || check(pruned.PriorityFallback) {
 		return true
@@ -1030,7 +1034,7 @@ func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req 
 		if localOnly && !r.isTargetLocal(s, target) {
 			return false
 		}
-		if !r.isTargetDialectCompatible(s, target, req.Dialect) {
+		if !r.isTargetDialectCompatible(s, target, req.Dialect, req.RequireNativeDialect) {
 			return false
 		}
 		if !r.isTargetAvailable(s, target) {
@@ -1066,7 +1070,7 @@ func (r *Router) resolveRouteSpec(
 	depth int,
 	isCatchAll bool,
 	forClassifier bool,
-	dialect string,
+	reqDialect string,
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
 ) ([]PlanStep, error) {
@@ -1090,7 +1094,7 @@ func (r *Router) resolveRouteSpec(
 		if err != nil {
 			return
 		}
-		if dialect != "" && rt.ProviderCfg != nil && !rt.ProviderCfg.Speaks(dialect) {
+		if !providerCompatibleWithDialect(rt.ProviderCfg, reqDialect, req.RequireNativeDialect) {
 			return
 		}
 		capOK := skipCaps || r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities) == nil
@@ -1143,7 +1147,7 @@ func (r *Router) resolveRouteSpec(
 			eligibleFB = append(eligibleFB, fb)
 			continue
 		}
-		if dialect != "" && !r.isTargetDialectCompatible(s, fb.Target, dialect) {
+		if reqDialect != "" && !r.isTargetDialectCompatible(s, fb.Target, reqDialect, req.RequireNativeDialect) {
 			continue
 		}
 		if !r.isTargetAvailable(s, fb.Target) {
@@ -1192,7 +1196,7 @@ func (r *Router) resolveRouteSpec(
 					d, _ := r.breaker.IsDrained(rt.CanonicalID, rt.ProviderID)
 					return d
 				}()
-				if !drained && (dialect == "" || rt.ProviderCfg.Speaks(dialect)) {
+				if !drained && providerCompatibleWithDialect(rt.ProviderCfg, reqDialect, req.RequireNativeDialect) {
 					out = append(out, PlanStep{Target: &rt})
 				}
 			}
@@ -1401,8 +1405,8 @@ func (r *Router) isTargetLocal(s *Snapshot, target string) bool {
 	return ok && p.Local
 }
 
-func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, dialect string) bool {
-	if dialect == "" {
+func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, reqDialect string, requireNative bool) bool {
+	if reqDialect == "" {
 		return true
 	}
 	ref, err := config.ParseModelRef(target)
@@ -1410,7 +1414,23 @@ func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, dialect s
 		return false
 	}
 	p, ok := s.Cfg.Providers[ref.Provider]
-	return ok && p.Speaks(dialect)
+	return ok && providerCompatibleWithDialect(p, reqDialect, requireNative)
+}
+
+func providerCompatibleWithDialect(p *config.ProviderConfig, reqDialect string, requireNative bool) bool {
+	if reqDialect == "" {
+		return true
+	}
+	if p == nil {
+		return false
+	}
+	if p.Speaks(reqDialect) {
+		return true
+	}
+	if requireNative {
+		return false
+	}
+	return dialect.CanTranslate(reqDialect, p.Dialect)
 }
 
 func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {
