@@ -298,9 +298,11 @@ type Capabilities struct {
 	OutputLimitField string `yaml:"output_limit_field,omitempty" json:"output_limit_field,omitempty"`
 
 	// ResponsesAPI says whether the model can be reached through the OpenAI
-	// Responses API (POST /v1/responses) on its provider. False prunes the
-	// model for /v1/responses requests before dispatch; unknown is found out at
-	// request time (a 404/405 falls back to the next candidate).
+	// Responses API (POST /v1/responses) on its provider. False sends a
+	// /v1/responses request to the model translated to Chat Completions, and
+	// prunes the model before dispatch for a request that cannot be translated
+	// (server-held state, built-in tools). Unknown is found out at request
+	// time: a 404/405 retries a translatable request as Chat Completions.
 	ResponsesAPI *bool `yaml:"responses_api,omitempty" json:"responses_api,omitempty"`
 	// HostedTools is the set of Responses API built-in tool types (every tool
 	// type other than "function" and "custom") the model supports on its

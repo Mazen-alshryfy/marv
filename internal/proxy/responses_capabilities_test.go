@@ -111,22 +111,24 @@ func (h *responsesCapsHarness) post(t *testing.T, path, body string) (int, http.
 	return resp.StatusCode, resp.Header, string(b)
 }
 
-// A provider declared responses_api: false is pruned for /v1/responses before
-// dispatch (it is never asked), while its other endpoints are unaffected.
+// A provider declared responses_api: false is pruned before dispatch (it is never asked)
+// for a /v1/responses request that needs the Responses API itself, here a built-in
+// tool. Its other endpoints are unaffected.
 func TestResponsesAPICapabilityPrunesBeforeDispatch(t *testing.T) {
 	h := newResponsesCapsHarness(t)
+	const nativeOnly = `,"input":"hi","tools":[{"type":"web_search"}]}`
 
-	status, hdr, body := h.post(t, responsesPath, `{"model":"virtual/declared-first","input":"hi"}`)
+	status, hdr, body := h.post(t, responsesPath, `{"model":"virtual/declared-first"`+nativeOnly)
 	if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" || !strings.Contains(body, "from-good") {
 		t.Fatalf("expected good/m to serve, got status=%d model=%q body=%s", status, hdr.Get("X-Marv-Model"), body)
 	}
 	if n := h.declared.hits.Load(); n != 0 {
-		t.Fatalf("a provider declared responses_api: false must not be sent a /v1/responses request, got %d", n)
+		t.Fatalf("a provider declared responses_api: false must not be sent a request that needs the Responses API, got %d", n)
 	}
 
 	// Named directly there is nowhere else to go: the client is told why, and the
 	// upstream is still not asked.
-	status, _, body = h.post(t, responsesPath, `{"model":"declared/m","input":"hi"}`)
+	status, _, body = h.post(t, responsesPath, `{"model":"declared/m"`+nativeOnly)
 	if status != http.StatusBadRequest || !strings.Contains(body, "Responses API") || !strings.Contains(body, "set in marv's config") {
 		t.Fatalf("expected a 400 naming the Responses API and its source, got %d: %s", status, body)
 	}

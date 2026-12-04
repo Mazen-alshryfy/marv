@@ -54,6 +54,10 @@ const (
 	Anthropic = "anthropic"
 )
 
+// Responses names the OpenAI Responses API request and response shape in messages and
+// records. It is not a provider dialect: providers that serve it speak OpenAI.
+const Responses = "openai-responses"
+
 // CanTranslate reports whether marv can translate inference requests and responses
 // between fromDialect and toDialect. Same-dialect pairs return true (though callers
 // should always prefer lossless passthrough when the upstream speaks the client dialect).

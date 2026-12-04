@@ -16,8 +16,10 @@ import (
 )
 
 // responsesPath is the OpenAI Responses API endpoint. It is a different API from Chat
-// Completions, not another spelling of it: it is stateful, many OpenAI-compatible servers do
-// not implement it, and marv cannot translate it to any other wire format.
+// Completions, not another spelling of it: it is stateful and many OpenAI-compatible
+// servers do not implement it. A request that uses none of its server-held state or
+// built-in tools can be translated (see dialect.TranslateResponsesRequest); any other is
+// passed through unchanged, to a server that implements the endpoint.
 const responsesPath = "/v1/responses"
 
 // errUpstreamResponseFailed marks a Responses API generation that the upstream reported as
@@ -25,23 +27,47 @@ const responsesPath = "/v1/responses"
 // though the HTTP status was 2xx.
 var errUpstreamResponseFailed = errors.New("upstream reported the response as failed")
 
-// checkResponsesEgress fails closed unless a /v1/responses request is about to be sent,
-// unchanged in kind, to a provider that natively speaks OpenAI at its own /v1/responses
-// route. No translation exists for this API: a request rewritten for another endpoint (such
-// as /v1/messages or /v1/chat/completions) would lose its `input` and reach the upstream
-// with an empty conversation, so it must never leave marv.
-func checkResponsesEgress(endpointPath string, p *config.ProviderConfig, upstreamURL string) error {
+// checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
+// fails closed both ways: a request sent unchanged must be going to a provider that
+// natively speaks OpenAI at its own /v1/responses route (anywhere else it would lose its
+// `input` and arrive as an empty conversation), and a request translated into another
+// shape must not be going to a /v1/responses route.
+func checkResponsesEgress(endpointPath string, translated bool, p *config.ProviderConfig, upstreamURL string) error {
 	if endpointPath != responsesPath {
+		return nil
+	}
+	u, err := url.Parse(upstreamURL)
+	toResponses := err == nil && strings.HasSuffix(u.Path, responsesPath)
+	if translated {
+		if err != nil || toResponses {
+			return fmt.Errorf("%w: a translated %s request may not be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath, responsesPath)
+		}
 		return nil
 	}
 	if p == nil || !p.Speaks("openai") {
 		return fmt.Errorf("%w: %s requires a provider that natively serves the OpenAI Responses API", router.ErrDialectMismatch, responsesPath)
 	}
-	u, err := url.Parse(upstreamURL)
-	if err != nil || !strings.HasSuffix(u.Path, responsesPath) {
+	if !toResponses {
 		return fmt.Errorf("%w: %s request may only be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath, responsesPath)
 	}
 	return nil
+}
+
+// responsesTranslatable reports whether a /v1/responses request can be served by an
+// upstream without the Responses API. State held by the server that created it and
+// built-in tools (every tool type but "function") cannot be translated.
+func responsesTranslatable(ins tokenest.Inspection) bool {
+	return !ins.Responses.Stateful && !ins.Responses.Background && len(ins.Responses.HostedTools) == 0
+}
+
+// responsesAPIDeclaredOff reports whether the model is known not to be served through
+// the Responses API (capabilities.responses_api: false).
+func (s *Server) responsesAPIDeclaredOff(canonicalID string) bool {
+	if s.catalog == nil {
+		return false
+	}
+	e, ok := s.catalog.Get(canonicalID)
+	return ok && e != nil && e.Capabilities != nil && e.Capabilities.ResponsesAPI != nil && !*e.Capabilities.ResponsesAPI
 }
 
 // responsesRequestError returns a client-facing reason to reject a /v1/responses request
@@ -83,7 +109,7 @@ func (s *Server) noteResponsesUnsupported(providerID, upstreamURL string, status
 		"provider", providerID,
 		"url", upstreamURL,
 		"status", status,
-		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv tries the next candidate, if any (an unknown model can also cause this)",
+		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv retries a request that needs no server-held state or built-in tools as Chat Completions, and otherwise tries the next candidate; declare responses_api: false in the provider's default_capabilities to skip the failed attempt (an unknown model can also cause this)",
 	)
 }
 
