@@ -99,6 +99,46 @@ func TestOpenAIToAnthropicThinkingLevelMapping(t *testing.T) {
 			t.Fatalf("max with xhigh declared: effort = %q, want xhigh", got)
 		}
 	})
+
+	t.Run("budget-only request is mapped through the same policy", func(t *testing.T) {
+		var gotReq, gotEff string
+		opts := &RequestOptions{
+			ThinkingLevels: []string{"medium", "xhigh"},
+			OnThinkingAdjustment: func(requested, effective string) {
+				gotReq, gotEff = requested, effective
+			},
+		}
+		// No reasoning_effort: the candidate comes from the budget ladder (16384 ->
+		// high), then maps onto {medium, xhigh} like an explicit request would.
+		out, err := TranslateRequest(OpenAI, Anthropic, []byte(`{
+			"reasoning": {"max_tokens": 16384},
+			"messages": [{"role":"user","content":"q"}]
+		}`), "claude-opus-5-5", opts)
+		if err != nil {
+			t.Fatalf("TranslateRequest: %v", err)
+		}
+		if got := effortOf(t, decodeTranslatable(t, out)); got != "xhigh" {
+			t.Fatalf("budget-only on {medium,xhigh}: effort = %q, want xhigh; body must not carry an unsupported level", got)
+		}
+		if gotReq != "high" || gotEff != "xhigh" {
+			t.Fatalf("adjustment hook: got (%q,%q), want (high,xhigh)", gotReq, gotEff)
+		}
+	})
+
+	t.Run("effort none with a budget falls back to the budget ladder", func(t *testing.T) {
+		// reasoning.effort "none" alongside reasoning.max_tokens: "none" never becomes
+		// an output_config.effort value beside adaptive thinking, so the budget wins.
+		out, err := TranslateRequest(OpenAI, Anthropic, []byte(`{
+			"reasoning": {"effort": "none", "max_tokens": 4096},
+			"messages": [{"role":"user","content":"q"}]
+		}`), "claude-opus-5-5", &RequestOptions{ThinkingLevels: []string{"low", "medium", "high"}})
+		if err != nil {
+			t.Fatalf("TranslateRequest: %v", err)
+		}
+		if got := effortOf(t, decodeTranslatable(t, out)); got != "medium" {
+			t.Fatalf("none+budget: effort = %q, want medium (budget ladder); body: %s", got, out)
+		}
+	})
 }
 
 func TestAnthropicToOpenAIThinkingLevelMapping(t *testing.T) {

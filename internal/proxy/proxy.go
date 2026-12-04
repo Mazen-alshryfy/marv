@@ -450,6 +450,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		translated := upstreamDialect != clientDialect
 		rec.UpstreamDialect = upstreamDialect
 		rec.Translated = translated
+		// Cleared per candidate alongside the dialect fields: a mapping recorded for an
+		// earlier, failed candidate must not leak onto this one (which may pass through
+		// natively, or translate without any level adjustment).
+		rec.ThinkingMapping = ""
 
 		var rewritten []byte
 		var rewriteErr error

@@ -123,3 +123,107 @@ virtual_providers:
 		t.Fatalf("decision record lacks the thinking mapping: %+v", recs)
 	}
 }
+
+// A thinking mapping recorded for a candidate that then fails must not leak onto
+// the final decision record when fallback lands on a native, unmapped candidate.
+func TestThinkingMappingClearedOnFallbackToNativeCandidate(t *testing.T) {
+	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"claude-opus-5-5"}]}`))
+			return
+		}
+		// Translation runs (and records a mapping), but the upstream rejects: fall back.
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"boom"}}`))
+	}))
+	defer anthUpstream.Close()
+
+	oaiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"qwen3.8-27b"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{
+			"id": "chatcmpl_1", "object": "chat.completion", "created": 1700000000,
+			"model": "qwen3.8-27b",
+			"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+			"usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+		}`))
+	}))
+	defer oaiUpstream.Close()
+
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+  response_model_mode: requested
+providers:
+  anth:
+    type: anthropic-compatible
+    dialect: anthropic
+    local: false
+    base_url: ` + anthUpstream.URL + `
+    keys: ["anth-secret"]
+    passthrough: ["claude-opus-5-5"]
+    models:
+      claude-opus-5-5:
+        capabilities:
+          reasoning: true
+          thinking_levels: [medium, xhigh]
+  oai2:
+    type: openai
+    dialect: openai
+    local: true
+    base_url: ` + oaiUpstream.URL + `
+    keys: ["oai-secret"]
+    passthrough: ["qwen3.8-27b"]
+virtual_providers:
+  virtual:
+    models:
+      fb:
+        type: simple
+        route:
+          target: anth/claude-opus-5-5
+          fallbacks:
+            - target: oai2/qwen3.8-27b
+              weight: 100
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	tel := telemetry.New(cfg.Telemetry, nil)
+	srv := httptest.NewServer(New(rt, cat, tel).DataHandler())
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{
+		"model": "virtual/fb",
+		"reasoning_effort": "high",
+		"messages": [{"role": "user", "content": "Hi"}]
+	}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected fallback to serve 200, got %d: %s", resp.StatusCode, body)
+	}
+	recs := tel.RingBuffer().Recent(1)
+	if len(recs) != 1 {
+		t.Fatalf("want one decision record, got %d", len(recs))
+	}
+	if recs[0].Translated || recs[0].ThinkingMapping != "" {
+		t.Fatalf("stale mapping/dialect leaked from the failed translated candidate: %+v", recs[0])
+	}
+}

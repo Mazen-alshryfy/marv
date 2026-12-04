@@ -219,6 +219,7 @@ function capsCompact(c, src) {
   if (c.tools != null) add("tools", c.tools ? "tools" : "no tools");
   if (c.structured_outputs != null) add("structured_outputs", c.structured_outputs ? "structured" : "no structured");
   if (c.reasoning != null) add("reasoning", c.reasoning ? "reasoning" : "no reasoning");
+  if (c.thinking_levels && c.thinking_levels.length) add("thinking_levels", "levels " + c.thinking_levels.join(" < "));
   if (c.context_window) add("context_window", "ctx " + c.context_window.toLocaleString());
   if (c.max_input_tokens) add("max_input_tokens", "maxin " + c.max_input_tokens.toLocaleString());
   if (c.max_output_tokens) add("max_output_tokens", "maxout " + c.max_output_tokens.toLocaleString());

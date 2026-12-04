@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/mwpastore/marv/internal/config"
@@ -455,5 +456,29 @@ func TestEmbeddedCapabilitiesGPT5Limits(t *testing.T) {
 		if err := CheckCapabilities(c, RequestCapabilities{HasImages: true, HasTools: true, RequestedMaxOutput: 1000, EstimatedInputTokens: within}); err != nil {
 			t.Errorf("%s: a request within the documented limits was rejected: %v", tc.id, err)
 		}
+	}
+}
+
+// The embedded-table parser validates thinking_levels like a config override, so
+// a typo in a future table row fails loudly at load instead of shipping into translation.
+func TestParseEmbeddedCapabilitiesValidatesThinkingLevels(t *testing.T) {
+	row := func(levels string) []byte {
+		return []byte("models:\n  - match: \"m1\"\n    source: https://example.test/m1\n    examples: [\"m1\"]\n    capabilities:\n      reasoning: true\n" + levels)
+	}
+	if _, err := parseEmbeddedCapabilities(row("      thinking_levels: [low, ultra]\n")); err == nil ||
+		!strings.Contains(err.Error(), "unknown thinking level") {
+		t.Fatalf("want unknown-level error from table parse, got: %v", err)
+	}
+	if _, err := parseEmbeddedCapabilities(row("      thinking_levels: []\n")); err == nil ||
+		!strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("want empty-list rejection from table parse, got: %v", err)
+	}
+	rules, err := parseEmbeddedCapabilities(row("      thinking_levels: [XHIGH, low]\n"))
+	if err != nil {
+		t.Fatalf("valid levels rejected: %v", err)
+	}
+	got := rules[0].Capabilities.ThinkingLevels
+	if len(got) != 2 || got[0] != "low" || got[1] != "xhigh" {
+		t.Fatalf("table levels not normalized: %q", got)
 	}
 }

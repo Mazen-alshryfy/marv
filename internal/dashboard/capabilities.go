@@ -6,6 +6,10 @@ import "github.com/mwpastore/marv/internal/config"
 // with each attribute classified as auto-discoverable for the provider type or
 // manual-config-only. A nil caps pointer reports all 8 attributes as missing.
 func missingCapabilities(providerType string, caps *config.Capabilities) []AttrGap {
+	// A model known to have no reasoning support cannot declare thinking levels,
+	// so a gap there would be un-clearable noise: only flag it when reasoning is
+	// unknown or true.
+	reasoningOff := caps != nil && caps.Reasoning != nil && !*caps.Reasoning
 	checks := []struct {
 		name    string
 		missing bool
@@ -14,7 +18,7 @@ func missingCapabilities(providerType string, caps *config.Capabilities) []AttrG
 		{"tools", caps == nil || caps.Tools == nil},
 		{"structured_outputs", caps == nil || caps.StructuredOutputs == nil},
 		{"reasoning", caps == nil || caps.Reasoning == nil},
-		{"thinking_levels", caps == nil || caps.ThinkingLevels == nil},
+		{"thinking_levels", !reasoningOff && (caps == nil || len(caps.ThinkingLevels) == 0)},
 		{"context_window", caps == nil || caps.ContextWindow == nil},
 		{"max_input_tokens", caps == nil || caps.MaxInputTokens == nil},
 		{"max_output_tokens", caps == nil || caps.MaxOutputTokens == nil},

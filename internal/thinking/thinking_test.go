@@ -52,10 +52,13 @@ func TestMapPolicy(t *testing.T) {
 		{"high on defaults identity", "high", []string{"low", "medium", "high"}, "high", false},
 		{"xhigh when declared", "xhigh", []string{"low", "medium", "high", "xhigh"}, "xhigh", false},
 		{"max with xhigh declared", "max", []string{"low", "medium", "high", "xhigh"}, "xhigh", true},
-		// none is never a mapping target.
+		// none is neither a mapping target nor a source: asking for no thinking
+		// is a request-level decision that mapping must never reverse.
 		{"minimal never maps to none", "minimal", []string{"none", "medium"}, "medium", true},
 		{"low with only none stays", "low", []string{"none"}, "low", false},
 		{"none identity when declared", "none", []string{"none", "low"}, "none", false},
+		{"none is never escalated into a level", "none", []string{"low", "medium", "high"}, "none", false},
+		{"none stays none next to nearer levels", "NONE", []string{"low", "high"}, "NONE", false},
 		// Passthrough cases: no change.
 		{"empty supported", "high", nil, "high", false},
 		{"unknown requested", "ultra", []string{"low", "high"}, "ultra", false},

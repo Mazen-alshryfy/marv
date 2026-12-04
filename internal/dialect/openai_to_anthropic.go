@@ -879,25 +879,30 @@ func thinkingBudgetForEffort(effort string, explicitBudget int) int {
 }
 
 // adaptiveEffortForBudget picks an Anthropic output_config.effort for an OpenAI
-// reasoning effort (or, with only reasoning.max_tokens given, for its budget). A
-// canonical effort is mapped onto the target model's supported level set (its
-// thinking_levels, or {low, medium, high} when undeclared) by marv's mismatch
-// policy: nearest supported, ties up — so xhigh reaches the model only when the
-// model declares it, and max maps to xhigh when declared and high otherwise.
+// reasoning effort (or, with only reasoning.max_tokens given, for its budget).
+// The candidate level is derived first — the request's explicit effort when it
+// names an active thinking level, otherwise the budget ladder — and then always
+// runs through the mismatch policy against the target's supported set (its
+// thinking_levels, or {low, medium, high} when undeclared): nearest supported,
+// ties up. So a budget-only request on a {medium, xhigh} model yields xhigh,
+// not an unsupported high, and effort "none" falls back to the budget ladder
+// rather than emitting effort "none" beside adaptive thinking.
 func adaptiveEffortForBudget(effort string, budget int, opts *RequestOptions) string {
-	if thinking.IsValid(effort) {
-		if mapped := mapThinkingLevel(opts, effort, defaultAdaptiveThinkingLevels); mapped != "" {
-			return mapped
+	candidate := ""
+	if thinking.IsValid(effort) && effort != "none" {
+		candidate = effort
+	}
+	if candidate == "" {
+		switch {
+		case budget <= 2048:
+			candidate = "low"
+		case budget <= 8192:
+			candidate = "medium"
+		default:
+			candidate = "high"
 		}
 	}
-	switch {
-	case budget <= 2048:
-		return "low"
-	case budget <= 8192:
-		return "medium"
-	default:
-		return "high"
-	}
+	return mapThinkingLevel(opts, candidate, defaultAdaptiveThinkingLevels)
 }
 
 // claudeVersionRe finds a Claude family and version in a model ID across naming schemes

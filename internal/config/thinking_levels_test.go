@@ -52,6 +52,28 @@ func TestThinkingLevelsValidation(t *testing.T) {
 			t.Fatalf("want empty-list rejection, got: %v", err)
 		}
 	})
+
+	t.Run("none-only set is rejected", func(t *testing.T) {
+		_, err := Load(thinkingLevelsCfg("none"), LoadOptions{})
+		if err == nil || !strings.Contains(err.Error(), "at least one level other than") {
+			t.Fatalf("want none-only rejection, got: %v", err)
+		}
+	})
+
+	t.Run("valid sets are normalized in place", func(t *testing.T) {
+		cfg, err := Load(thinkingLevelsCfg("XHIGH, ' low ', xhigh, Medium"), LoadOptions{})
+		if err != nil {
+			t.Fatalf("mixed-case/duplicate levels should load after normalization: %v", err)
+		}
+		got := cfg.Providers["p"].Models["m"].Capabilities.ThinkingLevels
+		if len(got) != 3 || got[0] != "low" || got[1] != "medium" || got[2] != "xhigh" {
+			t.Fatalf("loaded levels not normalized/sorted: %q", got)
+		}
+		def := cfg.Providers["p"].DefaultCapabilities.ThinkingLevels
+		if len(def) != 3 || def[0] != "low" || def[2] != "xhigh" {
+			t.Fatalf("default_capabilities levels not normalized: %q", def)
+		}
+	})
 }
 
 func TestThinkingLevelsMergeClones(t *testing.T) {
@@ -66,9 +88,27 @@ func TestThinkingLevelsMergeClones(t *testing.T) {
 	if override.ThinkingLevels[0] != "medium" || base.ThinkingLevels[0] != "low" {
 		t.Fatal("Merge must deep-copy the thinking_levels slice")
 	}
-	// A nil override leaves the base set untouched.
-	if got := base.Merge(&Capabilities{}); len(got.ThinkingLevels) != 2 {
+	// A nil override keeps the base levels but never aliases their backing array:
+	// mutating the result must not corrupt the base.
+	got := base.Merge(&Capabilities{})
+	if len(got.ThinkingLevels) != 2 {
 		t.Fatalf("unset override must keep the base levels: %v", got.ThinkingLevels)
+	}
+	got.ThinkingLevels[0] = "tampered"
+	if base.ThinkingLevels[0] != "low" {
+		t.Fatal("Merge aliased the base slice when the override left thinking_levels unset")
+	}
+
+	// A non-nil empty slice counts as unset everywhere Merge is concerned: it
+	// keeps the base set and records no provenance (config validation rejects
+	// explicit empty lists, so this cannot swallow an operator's intent).
+	empty := &Capabilities{ThinkingLevels: []string{}}
+	kept := base.Merge(empty)
+	if len(kept.ThinkingLevels) != 2 || kept.ThinkingLevels[0] != "low" {
+		t.Fatalf("empty override must act as unset: %v", kept.ThinkingLevels)
+	}
+	if _, p := kept.MergeTraced(nil, empty, CapabilitySource{Kind: SourceModelConfig}); len(p) != 0 {
+		t.Fatalf("empty override must record no provenance, got %+v", p)
 	}
 }
 

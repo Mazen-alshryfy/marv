@@ -92,7 +92,10 @@ func sortByRank(levels []string) {
 func Map(requested string, supported []string) (effective string, changed bool) {
 	r := normalize(requested)
 	rr, ok := ranks[r]
-	if !ok || len(supported) == 0 {
+	// An explicit "none" asks for no thinking: omitting thinking is a request-level
+	// decision, so it is never mapped either way — not into an active level here,
+	// and (above the loop) no supported level ever targets it.
+	if !ok || r == "none" || len(supported) == 0 {
 		return requested, false
 	}
 	for _, s := range supported {

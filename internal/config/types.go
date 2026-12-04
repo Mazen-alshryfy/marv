@@ -266,10 +266,19 @@ type Capabilities struct {
 }
 
 // Merge returns a new Capabilities where non-nil fields in override take precedence over base.
+// Slice fields are always deep-copied, and an empty-but-non-nil slice counts as
+// unset so callers cannot alias the base's backing array or record provenance
+// for a field whose merged value is nil. (Config validation rejects explicit
+// empty thinking_levels lists, so this cannot swallow an operator's intent.)
 func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	out := &Capabilities{}
 	if c != nil {
 		*out = *c
+		if len(c.ThinkingLevels) > 0 {
+			out.ThinkingLevels = append([]string(nil), c.ThinkingLevels...)
+		} else {
+			out.ThinkingLevels = nil
+		}
 	}
 	if override == nil {
 		return out
@@ -290,7 +299,7 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 		v := *override.Reasoning
 		out.Reasoning = &v
 	}
-	if override.ThinkingLevels != nil {
+	if len(override.ThinkingLevels) > 0 {
 		out.ThinkingLevels = append([]string(nil), override.ThinkingLevels...)
 	}
 	if override.ContextWindow != nil {
