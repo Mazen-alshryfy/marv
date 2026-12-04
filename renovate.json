@@ -5,6 +5,7 @@
     "What is pinned where, and which manager moves it: actions carry a full commit SHA with a `# vX.Y.Z` comment (github-actions); `golang` and distroless carry tag + digest in the Dockerfile's `FROM`s (dockerfile) and in three workflow `container:` `image:` lines (github-actions, depType `container`); go.mod's requires and its `go` directive are exact (gomod); mise.toml pins `go` exactly and `shellcheck` (mise — the shellcheck entry is switched off again below, and the reason is there); scripts/lint.sh and scripts/audit.sh pin actionlint, govulncheck and an x/tools override as `module@version` (custom.regex below). Verified against renovate:45.14.1 with `--dry-run` (full lookups).",
     "`helm-values` and every other manager are switched off by the allowlist below. No `helm-values` in particular: charts/marv/values.yaml's `image.tag` is empty by design and is filled from `.Chart.AppVersion`, which CI stamps per build (`sha-<full sha>` on main, the release tag on a release); a Renovate-written tag there would contradict release.yaml, which refuses an explicit `chart-version` precisely because no image set would match it. Same argument for `git-submodules`: nothing here to manage.",
     "Assignees, not reviewers: the Renovate PAT is mwpastore's, and GitHub refuses a review request naming the PR's author.",
+    "Weekly, all of it: one top-level `on monday` (UTC) schedule covers every group, a solo module major, and anything no rule below matches. `prHourlyLimit: 0` because the default (2 per clock hour; `config:recommended` does not change it) would let a single Monday run open only two of the five groups and push the rest to the next week, where they compete again; this file makes that independent of the homelab job's global config. `prConcurrentLimit` stays at its default of 10, well above five groups plus the odd major. `gomodTidy` because nothing in scripts/ or CI checks that go.mod/go.sum are tidy, so an untidy bot bump would otherwise merge green.",
     "Two repo invariants decide the grouping. (1) scripts/lint.sh greps every `image:`/`FROM` naming golang and fails unless they are all ONE digest-pinned reference, so those four references must move in one PR — that is the `golang toolchain` group, and it is why the GitHub Actions group below matches depTypes rather than the manager. (2) Pins verified by a hand-copied sha256 — helm 4.2.4 (_chart.yaml) and shellcheck 0.11.0 (ci.yaml) — are deliberately outside Renovate's reach: it cannot recompute a tarball digest, and a PR that moves a version past a stale checksum is a red PR that teaches people to revert the bot. docs/CI.md's Pins section says where to refresh each one.",
     "Two measurements from the verification run (renovate:45.14.1, `--dry-run`, full lookups), for whoever adds the RenovateJob and for anyone reading a skipped update: hub.docker.com answers 403 on `page=11` of `library/golang`'s tag list, so the job needs `dockerMaxPages: 10` like homelab's — the same limit Docker Hub applies to every caller — and the digest lookups still succeed under it. distroless `nonroot` is `unsupported/unversioned value` to the docker versioning, so its PRs are digest-only; that is the whole of what can be said about that tag automatically."
   ],
@@ -16,6 +17,9 @@
   ],
   "enabledManagers": ["gomod", "github-actions", "dockerfile", "mise", "custom.regex"],
   "assignees": ["mwpastore"],
+  "schedule": ["on monday"],
+  "prHourlyLimit": 0,
+  "postUpdateOptions": ["gomodTidy"],
   "packageRules": [
     {
       "description": [
@@ -27,7 +31,7 @@
     {
       "description": [
         "shellcheck is pinned twice and verified once: `mise.toml` (what a workstation runs) and ci.yaml's `Install shellcheck` step (what CI runs), the latter fetched by version and checked against a hand-copied sha256 with `sha256sum --check --strict`.",
-        "The mise manager sees only the first. A PR that bumps mise.toml alone leaves CI on the old release, and nothing in the suite complains — the two pins exist precisely so local and CI lint with the same rule set, so half-moving them is a silent breakage rather than a red build.",
+        "The mise manager sees only the first, so a bot PR could only ever half-move it. scripts/lint.sh fails when the two disagree (that check holds for a hand edit too), so such a PR would be red, not silently wrong — but a PR that cannot go green without a human re-taking the checksum is noise, not a reminder.",
         "Off entirely, as the helm pin is: moving this one means editing both version strings and re-taking the checksum (`sha256sum` the release tarball; upstream publishes no sidecar, the release API's asset `digest` field is the cross-check). docs/CI.md's Pins section is the pointer."
       ],
       "matchDepNames": ["shellcheck"],
@@ -35,7 +39,7 @@
     },
     {
       "description": [
-        "`runs-on: ubuntu-24.04` (ci.yaml's `changes` job) is the only GitHub-hosted runner in the suite; everything else runs on the `shire` ARC labels, whose images are mwpastore/homelab's business, not marv's. A new hosted image is a platform choice — and the current candidate is still flagged preview upstream."
+        "`runs-on: ubuntu-24.04` (ci.yaml's `cancel-superseded` job, push-only) is the only GitHub-hosted runner in the suite; everything else runs on the `shire` ARC labels, whose images are mwpastore/homelab's business, not marv's. A new hosted image is a platform choice — and the current candidate is still flagged preview upstream."
       ],
       "matchDepTypes": ["github-runner"],
       "enabled": false
@@ -48,7 +52,7 @@
       ],
       "matchDepTypes": ["action", "uses-with"],
       "groupName": "GitHub Actions",
-      "schedule": ["on monday"]
+      "minimumReleaseAge": "3 days"
     },
     {
       "description": [
@@ -58,18 +62,25 @@
         "Weekly, like the rest: the golang images rebuild on a near-daily cadence, so digest-only churn belongs in a batch, not in the review queue every morning."
       ],
       "matchDepNames": ["golang", "go"],
-      "groupName": "golang toolchain",
-      "schedule": ["on monday"]
+      "groupName": "golang toolchain"
     },
     {
       "description": [
-        "Module bumps (direct and indirect) in one weekly PR: they share go.sum, and two concurrent branches editing go.mod/go.sum rebase onto each other badly — every conflict in a Renovate branch is a human minute this batch avoids."
+        "go.mod's `go` directive is a minimum, not a pin, to Renovate: its `go-mod-directive` versioning reads `1.27.4` as `^1.27.4`, and the default rangeStrategy leaves any in-range release alone — so 1.27.5 and 1.28.0 would both be no-ops and the group above would move images and mise but not go.mod. `bump` makes it follow the release like the other two version strings. scripts/lint.sh (CI's lint job, inside the golang image) then checks that go.mod, mise.toml and the image's `go env GOVERSION` agree, because the image's patch release and the two version strings are looked up from different sources and can arrive in different weeks."
       ],
       "matchManagers": ["gomod"],
-      "matchDepTypes": ["require", "indirect"],
+      "matchDepTypes": ["golang"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": [
+        "Direct module bumps in one weekly PR: they share go.sum, and two concurrent branches editing go.mod/go.sum rebase onto each other badly — every conflict in a Renovate branch is a human minute this batch avoids.",
+        "Direct only. The gomod manager extracts every `// indirect` require disabled, and this rule leaves them that way: an indirect module moves when a direct one that needs it does (`go get`, then `gomodTidy`), not on its own. Enabling them is a separate choice — about 19 more deps, two of them pseudo-versioned genproto."
+      ],
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["require"],
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
-      "groupName": "go modules",
-      "schedule": ["on monday"]
+      "groupName": "go modules"
     },
     {
       "description": [
@@ -81,16 +92,20 @@
     },
     {
       "description": [
-        "The tools CI builds from the module proxy: actionlint (scripts/lint.sh) and govulncheck + its x/tools override (scripts/audit.sh). These are the pins Renovate CAN move — `go run`/`go get` verify against the Go module checksum database, so there is no hand-copied sha256 to go stale beside them."
+        "The tools CI builds from the module proxy: actionlint (scripts/lint.sh) and govulncheck + its x/tools override (scripts/audit.sh). These are the pins Renovate CAN move — `go run`/`go get` verify against the Go module checksum database, so there is no hand-copied sha256 to go stale beside them.",
+        "The checksum database proves everyone gets the same bytes, not that the bytes are benign: a compromised tag is in sumdb as soon as anyone fetches it, and this PR's own CI runs the new tool on a `shire` runner before anyone merges anything. Hence `minimumReleaseAge` here and on the Actions group (whose SHAs include ones holding registry write on main): three days for a bad release to be noticed and yanked first. Under the default `minimumReleaseAgeBehaviour` (`timestamp-required`) an update without a release timestamp would wait forever; both the `go` and `github-tags` datasources return one, which is why the docker digests carry no such rule.",
+        "Scoped to `custom.regex`, so that if x/vuln or x/tools ever becomes a go.mod requirement too, that copy stays in `go modules`."
       ],
-      "matchDepNames": ["rhysd/actionlint", "golang.org/x/vuln", "golang.org/x/tools"],
+      "matchManagers": ["custom.regex"],
+      "matchDepNames": ["github.com/rhysd/actionlint", "golang.org/x/vuln", "golang.org/x/tools"],
       "groupName": "CI tool pins",
-      "schedule": ["on monday"]
+      "minimumReleaseAge": "3 days"
     },
     {
       "description": [
         "audit.sh overrides x/vuln's bundled x/tools because x/vuln v1.1.4's own pin panics on go1.27 stdlib (`panic: unexpected expr: *ast.KeyValueExpr`) before it scans anything. A govulncheck release is only mergeable if that scratch build still works: run `scripts/audit.sh` locally."
       ],
+      "matchManagers": ["custom.regex"],
       "matchDepNames": ["golang.org/x/vuln", "golang.org/x/tools"],
       "prBodyNotes": ["`scripts/audit.sh` must complete without the SSA panic — if it does not, raise `TOOLS_VERSION` in the same PR, or leave both pins alone."]
     },
@@ -100,20 +115,19 @@
       ],
       "matchDatasources": ["docker"],
       "matchDepNames": ["gcr.io/distroless/static-debian12", "docker/dockerfile"],
-      "groupName": "base images",
-      "schedule": ["on monday"]
+      "groupName": "base images"
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
       "description": [
-        "actionlint's pin, in the script CI calls — `go run github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION:-v1.7.12}`. No built-in manager reads scripts/, and the `${VAR:-default}` default IS the pin: CI sets no ACTIONLINT_VERSION, so this string is what both CI and a local `scripts/lint.sh` resolve."
+        "actionlint's pin, in the script CI calls — `go run github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION:-v1.7.12}`. No built-in manager reads scripts/, and the `${VAR:-default}` default IS the pin: CI sets no ACTIONLINT_VERSION, so this string is what both CI and a local `scripts/lint.sh` resolve. Looked up through the module proxy (`go` datasource, module path), which is where `go run` fetches it, like the other two."
       ],
       "managerFilePatterns": ["/^scripts/lint\\.sh$/"],
       "matchStrings": ["ACTIONLINT_VERSION:-(?<currentValue>v\\d+\\.\\d+\\.\\d+)"],
-      "depNameTemplate": "rhysd/actionlint",
-      "datasourceTemplate": "github-tags"
+      "depNameTemplate": "github.com/rhysd/actionlint",
+      "datasourceTemplate": "go"
     },
     {
       "customType": "regex",
