@@ -118,6 +118,9 @@ type RouteHop struct {
 	ClassifierStart   time.Time     `json:"-"` // when this hop's classifier loop began (trace span start)
 	UsedCatchAll      bool          `json:"used_catch_all,omitempty"`
 	ResponseModelMode string        `json:"response_model_mode,omitempty"`
+
+	// ClassifierAttempts has one entry per classifier model called, in order (trace spans).
+	ClassifierAttempts []ClassifierAttempt `json:"-"`
 }
 
 // Decision captures the full routing outcome and diagnostic trace.
@@ -868,7 +871,9 @@ func (r *Router) resolveComplex(
 		hop.ClassifierModel = clfTarget.CanonicalID
 		dec.ClassifierModel = clfTarget.CanonicalID
 
+		attemptStart := time.Now()
 		c, err := r.classifier.Classify(clfCtx, clfTarget, dec.LocalOnly, req.PromptExcerpt, surviving)
+		hop.ClassifierAttempts = append(hop.ClassifierAttempts, newClassifierAttempt(clfTarget.CanonicalID, attemptStart, err))
 		if r.breaker != nil {
 			if err == nil {
 				r.breaker.ReleaseWithToken(clfTok, clfTarget.CanonicalID, clfTarget.ProviderID, clfTarget.ProviderCfg, 0, 0, OutcomeSuccess, "")

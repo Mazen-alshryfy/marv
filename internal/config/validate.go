@@ -52,6 +52,9 @@ func Validate(cfg *Config) error {
 			errs = append(errs, errors.New("telemetry.otlp.endpoint must not contain userinfo credentials; put them in telemetry.otlp.headers"))
 		}
 	}
+	if r := cfg.Telemetry.OTLP.SampleRatio; r != nil && !(*r >= 0 && *r <= 1) {
+		errs = append(errs, fmt.Errorf("telemetry.otlp.sample_ratio must be between 0 and 1, got %v", *r))
+	}
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
 	}

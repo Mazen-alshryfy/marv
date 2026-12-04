@@ -28,6 +28,7 @@ telemetry:
   otlp:
     enabled: false
     endpoint: http://alloy.monitoring.svc:4318
+    sample_ratio: 0.25 # requests without a caller traceparent; a caller's sampled flag always wins (default 1)
 
 control_plane:
   rest_enabled: true

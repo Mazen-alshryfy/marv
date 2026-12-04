@@ -15,6 +15,7 @@ func (c *Config) Clone() *Config {
 			out.Telemetry.OTLP.Headers[k] = v
 		}
 	}
+	out.Telemetry.OTLP.SampleRatio = cloneFloat64Ptr(c.Telemetry.OTLP.SampleRatio)
 	out.ControlPlane.RestEnabled = cloneBoolPtr(c.ControlPlane.RestEnabled)
 	out.ControlPlane.MCPEnabled = cloneBoolPtr(c.ControlPlane.MCPEnabled)
 
@@ -137,6 +138,14 @@ func (c *Config) Clone() *Config {
 }
 
 func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
 	if p == nil {
 		return nil
 	}

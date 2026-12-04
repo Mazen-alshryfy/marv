@@ -14,6 +14,7 @@ import (
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/dialect"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/telemetry"
 )
@@ -177,6 +178,12 @@ func TestOTLPErrorTypeKnowsProxyAndRouterSentinels(t *testing.T) {
 	for err, want := range map[error]string{
 		errTTFTTimeout:                                   "ttft_timeout",
 		errStreamIdleTimeout:                             "stream_idle_timeout",
+		errContextOverflow:                               "context_overflow",
+		errUpstreamResponseFailed:                        "response_failed",
+		dialect.ErrMalformedResponse:                     "upstream_malformed_response",
+		dialect.ErrStreamTruncated:                       "stream_error",
+		dialect.ErrSSEEventTooLarge:                      "stream_error",
+		&dialect.UpstreamError{Type: "overloaded_error"}: "upstream_stream_error",
 		router.ErrUnauthorized:                           "unauthorized",
 		router.ErrModelNotAllowed:                        "model_not_allowed",
 		router.ErrModelNotFound:                          "model_not_found",

@@ -64,6 +64,10 @@ type DecisionRecord struct {
 	// classify), with real start times for the OTLP classifier spans.
 	ClassifierHops []ClassifierHop `json:"-"`
 
+	// UpstreamAttempts has one entry per upstream attempt when the request is traced
+	// (see BeginUpstreamAttempt), exported as per-attempt client spans.
+	UpstreamAttempts []UpstreamAttempt `json:"-"`
+
 	// CapabilityRejections lists targets dropped by a capability check and where
 	// the failing value came from (embedded table rule and source URL, config, discovery).
 	CapabilityRejections []CapabilityRejection `json:"capability_rejections,omitempty"`
@@ -80,6 +84,18 @@ type ClassifierHop struct {
 	Error        string
 	Start        time.Time
 	Latency      time.Duration
+	// Attempts has one entry per classifier model actually called in this hop, in order;
+	// each becomes its own classifier span.
+	Attempts []ClassifierAttempt
+}
+
+// ClassifierAttempt is one classifier call within a hop. Error is raw log-only text,
+// exported only as a ClassifierErrorType code; "" means this call produced the choice.
+type ClassifierAttempt struct {
+	Model   string
+	Error   string
+	Start   time.Time
+	Latency time.Duration
 }
 
 // TraceContext is the trace identity of one request.
@@ -168,6 +184,12 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 	}
 	for _, h := range r.ClassifierHops {
 		n += len(h.VirtualModel) + len(h.Model) + len(h.Choice) + len(h.Error) + 64
+		for _, a := range h.Attempts {
+			n += len(a.Model) + len(a.Error) + 64
+		}
+	}
+	for _, a := range r.UpstreamAttempts {
+		n += len(a.SpanID) + len(a.Provider) + len(a.Model) + len(a.Host) + len(a.FallbackReason) + len(a.ErrorType) + 128
 	}
 	n += capabilityRejectionsBytes(r.CapabilityRejections)
 	return int64(n)
@@ -280,8 +302,10 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 // StartTrace extracts an incoming W3C traceparent header when present, or generates a new
 // trace ID when OTLP export is enabled so slog logs and Tempo traces share a trace_id.
 // marv ingests the caller's context but does not inject traceparent into upstream or
-// classifier requests. A caller that cleared the sampled flag gets its trace_id logged
-// but no spans exported (parent-based sampling); otherwise marv exports every request.
+// classifier requests. Sampling is parent-based and decided here, before any span exists:
+// a caller's traceparent decides by its sampled flag (an unsampled request gets its
+// trace_id logged but no spans exported); a request without one is sampled by
+// telemetry.otlp.sample_ratio applied to its new trace ID (default 1: export everything).
 func (c *Collector) StartTrace(traceparent string) TraceContext {
 	otlpOn := c != nil && c.otlp != nil
 	tc := TraceContext{Sampled: true}
@@ -289,6 +313,7 @@ func (c *Collector) StartTrace(traceparent string) TraceContext {
 		tc.TraceID, tc.ParentSpanID, tc.Sampled = tid, pid, sampled
 	} else if otlpOn {
 		tc.TraceID = NewTraceID()
+		tc.Sampled = traceIDRatioSampled(tc.TraceID, c.cfg.OTLP.EffectiveSampleRatio())
 	}
 	if otlpOn && tc.Sampled {
 		tc.SpanID = NewSpanID()
