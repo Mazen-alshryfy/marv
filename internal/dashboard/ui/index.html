@@ -79,6 +79,12 @@ input[type=search] { background: var(--panel); border: 1px solid var(--border); 
 .empty { color: var(--muted); padding: 14px; background: var(--panel); border: 1px dashed var(--border);
   border-radius: 8px; text-align: center; }
 .legend { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+.legend ul { list-style: none; margin: 0; padding: 0; }
+/* role="list" on the ul restores list semantics that list-style: none strips
+   in Safari/VoiceOver. Hanging indent: a wrapped entry's continuation lines stay indented so entry
+   boundaries stay visible even when an entry wraps at narrow widths */
+.legend li { padding-left: 1.4em; text-indent: -1.4em; }
+.legend li + li { margin-top: 6px; }
 #status-bar { color: var(--muted); font-size: 12px; }
 #status-bar.error { color: var(--err); }
 .prov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; margin-bottom: 18px; }
@@ -419,11 +425,15 @@ function renderModels() {
     }
   }
   html += "</table>";
-  html += '<div class="legend"><b>LOCAL</b> = served by a <code>local: true</code> provider, data stays on-prem · ' +
-    '<b>LOCAL-CAPABLE</b> = a virtual model that still has a local candidate when the request carries <code>:local-only</code>; ' +
-    "without that modifier it routes to its configured primary, which may be remote · " +
-    'VIRTUAL = composable virtual model · ALIASED / PASSTHROUGH / HEALTH-CHECKED = why the model is listed · ' +
-    "<b>†</b> = capability value from marv's embedded capability table (hover a value for its source) · click a virtual model to expand its rendered routing rules.</div>";
+  html += '<div class="legend"><ul role="list">' +
+    "<li><b>LOCAL</b> = served by a <code>local: true</code> provider, data stays on-prem.</li>" +
+    '<li><b>LOCAL-CAPABLE</b> = a virtual model that still has a local candidate when the request carries <code>:local-only</code>; ' +
+    "without that modifier it routes to its configured primary, which may be remote.</li>" +
+    "<li><b>VIRTUAL</b> = composable virtual model.</li>" +
+    "<li><b>ALIASED</b> / <b>PASSTHROUGH</b> / <b>HEALTH-CHECKED</b> = why the model is listed.</li>" +
+    "<li><b>†</b> = capability value from marv's embedded capability table (hover a value for its source).</li>" +
+    "<li>Click a virtual model to expand its rendered routing rules.</li>" +
+    "</ul></div>";
   return html;
 }
 
@@ -500,10 +510,13 @@ function renderGaps() {
     html += "</td></tr>";
   }
   html += "</table>";
-  html += '<div class="legend"><b>manual</b> = never auto-discovered — only config. <b>auto*</b> = marv discovers it from ' +
-    "this server type when the server reports it (llama.cpp/strata <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
-    "if still unknown the server likely does not report it, so define it manually. <b>from table</b> = value filled by the embedded " +
-    "capability table rule shown (nothing in config or discovery set it). Virtual models are not listed (they route fail-open).</div>";
+  html += '<div class="legend"><ul role="list">' +
+    "<li><b>manual</b> = never auto-discovered — only config.</li>" +
+    "<li><b>auto*</b> = marv discovers it from this server type when the server reports it (llama.cpp/strata <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
+    "if still unknown the server likely does not report it, so define it manually.</li>" +
+    "<li><b>from table</b> = value filled by the embedded capability table rule shown (nothing in config or discovery set it).</li>" +
+    "<li>Virtual models are not listed (they route fail-open).</li>" +
+    "</ul></div>";
   return html;
 }
 

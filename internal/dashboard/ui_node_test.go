@@ -394,6 +394,17 @@ assert.ok(gapsHTML.includes("max_output_tokens from table"), "gaps view must mar
 assert.ok(gapsHTML.includes('href="https://platform.claude.com/docs/en/models/sonnet-5-5/overview"'), "gaps view must link the rule source: " + gapsHTML);
 assert.equal(sourceLink("javascript:alert(1)"), "", "sourceLink must only link https URLs");
 
+// Issue #54: legends are per-entry lists, not run-on lines. Pin the structure
+// so a legend cannot regress to '·'-joined definitions or anonymous divs.
+function legendEntries(html, label) {
+  const m = html.match(/<div class="legend"><ul role="list">([\s\S]*?)<\/ul><\/div>/);
+  assert.ok(m, label + " legend must be a ul inside div.legend");
+  assert.ok(!m[1].includes("·"), label + " legend must not join entries with '·': " + m[1]);
+  return (m[1].match(/<li>/g) || []).length;
+}
+assert.equal(legendEntries(modelsHTML, "models"), 6, "models legend must have six entries (LOCAL, LOCAL-CAPABLE, VIRTUAL, ALIASED/PASSTHROUGH/HEALTH-CHECKED, †, click hint)");
+assert.equal(legendEntries(gapsHTML, "gaps"), 4, "gaps legend must have four entries (manual, auto*, from table, virtual note)");
+
 // reRenderPaused must only pause for expanded rows when on the models tab.
 expanded.clear();
 expanded.add("virtual/fast");
