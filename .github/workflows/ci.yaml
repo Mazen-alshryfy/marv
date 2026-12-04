@@ -271,37 +271,50 @@ jobs:
         with:
           persist-credentials: false
 
-      # shellcheck, pinned by version and verified by the SHA-256 GitHub's
-      # own release API reports for the tarball. The golang image does not
-      # ship it, and without it actionlint silently skips the pass that
-      # checks every `run:` script -- the script refuses to run in that state.
-      # Same version as mise.toml, so local and CI lint with the same rule set.
+      # shellcheck, version-pinned twice (here and mise.toml -- local and CI
+      # must lint with one rule set, and scripts/lint.sh enforces it). The
+      # golang image does not ship it, and without it actionlint silently
+      # skips the pass that checks every `run:` script -- the script refuses
+      # to run in that state.
       #
-      # Verification design (2026-12-04, the shellcheck half of the helm PR
-      # #55 story, now merged): the hand-copied sha256 is gone. The digest
-      # comes from the SAME GitHub releases object that serves the download
-      # URL -- two fields of one TLS-authenticated GitHub response, so an
-      # attacker who swaps the tarball cannot also rewrite the digest without
-      # owning the release. The trade mirrors helm's: pin ("these exact
-      # bytes") -> check ("GitHub says these are the bytes"). No key trust
-      # is added beyond TLS: upstream signs no release assets (no .asc, no
-      # KEYS file, no checksum sidecars), so a GPG anchor -- helm's model --
-      # does not exist for shellcheck.
+      # Verification design (2026-12-04): the tarball's sha256 is checked
+      # against the `digest` GitHub's release API reports for that asset --
+      # an integrity check BETWEEN two GitHub services (the asset CDN the
+      # download redirects to, and api.github.com), replacing the
+      # hand-copied sha256 that rotted beside every version bump. Precise
+      # about what it buys and what it gives up:
+      #   * Guards: corruption or tampering of the bytes served by
+      #     release-assets.githubusercontent.com independent of
+      #     api.github.com, plus transport corruption.
+      #   * Gives up vs the old pinned sha256, and vs helm's PR #55 model:
+      #     no cryptographic anchor lives in this repo. GitHub computes
+      #     asset.digest from whatever bytes are uploaded, and this release
+      #     is immutable:false with a bot author -- whoever controls
+      #     koalaman/shellcheck's releases can re-upload the asset and the
+      #     digest follows. Helm kept a real anchor (the vendored maintainer
+      #     keyring); none EXISTS to vendor here -- upstream publishes no
+      #     signature, KEYS file, or checksum sidecar.
+      #   * The accepted residual risk (upstream release compromise) is
+      #     bounded by running the linter in an ephemeral contents:read
+      #     container and by the 3-day Renovate minimumReleaseAge on this
+      #     pin, giving upstream time to notice before CI executes it.
       #
       # amd64 only, matching the repo's platform policy.
       - name: Install shellcheck
         shell: bash
         env:
           SHELLCHECK_VERSION: 0.12.0
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The deleted hand-move discipline used to validate the format for
-          # free; do it explicitly, so a wrong shape fails here with a named
-          # reason instead of as an opaque 404 or a weird local filename.
-          # Here-string, not a pipe: under pipefail `printf | grep -q` can
-          # race (SC2337, new in shellcheck 0.12.0) -- same reasoning as the
-          # version check in _chart.yaml's Install helm step.
-          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"${SHELLCHECK_VERSION}"; then
+          # [[ =~ ]] rather than grep: the WHOLE value must match (grep
+          # matches ANY line of a multi-line value) and there is no pipeline
+          # to race under pipefail (SC2337) -- same guard style as the
+          # version check in _chart.yaml's Install helm step. The deleted
+          # hand-move discipline validated the format for free; do it
+          # explicitly, so a wrong shape fails here with a named reason
+          # instead of as an opaque 404 or a weird local filename.
+          if [[ ! "${SHELLCHECK_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::SHELLCHECK_VERSION must be a bare X.Y.Z semver (no leading v); got '${SHELLCHECK_VERSION}'"
             exit 1
           fi
@@ -314,39 +327,97 @@ jobs:
           esac
           tarball="shellcheck-v${SHELLCHECK_VERSION}.linux.${arch}.tar.gz"
           tmp="$(mktemp -d)"
+
+          # Metadata FIRST: a wrong tag or a digest-less release fails here,
+          # before paying for the tarball download.
+          #
+          # Authenticated with the workflow's own GITHUB_TOKEN: an anonymous
+          # api.github.com call shares the 60 req/hr per-IP budget of
+          # everything egressing the shire NAT, and GitHub answers exhausted
+          # with HTTP 403 -- which curl does not retry -- turning lint red
+          # on healthy PRs. The repo token lifts this call to 1000 req/hr.
+          # No --location: a bearer token must never follow a redirect.
+          if ! release_json="$(curl --fail --silent --show-error \
+              --proto '=https' --tlsv1.2 \
+              --retry 3 --retry-connrefused \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/koalaman/shellcheck/releases/tags/v${SHELLCHECK_VERSION}" \
+              2>&1)"; then
+            echo "::error::shellcheck release metadata lookup failed for v${SHELLCHECK_VERSION}: ${release_json}"
+            exit 1
+          fi
+
+          # Parse with the Go stdlib. encoding/json is the only JSON parser
+          # on this image worth trusting: a sed/grep cut of a ~28 KB
+          # pretty-printed payload is exactly the brittle hand-rolled parse
+          # this repo keeps deleting (greedy matches, object-boundary
+          # failures, SIGPIPE races under pipefail). cd into ${tmp} with
+          # GOTOOLCHAIN=local so `go run` sees no go.mod and compiles the
+          # stdlib-only program with zero network.
+          cat > "${tmp}/assetdigest.go" <<'GO'
+          package main
+
+          import (
+          	"encoding/json"
+          	"fmt"
+          	"os"
+          	"strings"
+          )
+
+          func main() {
+          	if len(os.Args) != 2 {
+          		fmt.Fprintln(os.Stderr, "usage: assetdigest <asset-name> < release.json")
+          		os.Exit(2)
+          	}
+          	want := os.Args[1]
+          	var rel struct {
+          		Assets []struct {
+          			Name   string `json:"name"`
+          			Digest string `json:"digest"`
+          		} `json:"assets"`
+          	}
+          	if err := json.NewDecoder(os.Stdin).Decode(&rel); err != nil {
+          		fmt.Fprintf(os.Stderr, "decoding release JSON: %v", err)
+          		os.Exit(1)
+          	}
+          	for _, a := range rel.Assets {
+          		if a.Name != want {
+          			continue
+          		}
+          		digest, ok := strings.CutPrefix(a.Digest, "sha256:")
+          		if !ok || len(digest) != 64 || strings.TrimLeft(digest, "0123456789abcdef") != "" {
+          			fmt.Fprintf(os.Stderr, "asset %s has no well-formed sha256 digest (got %q)", want, a.Digest)
+          			os.Exit(1)
+          		}
+          		fmt.Print(digest)
+          		return
+          	}
+          	fmt.Fprintf(os.Stderr, "release has no asset named %s", want)
+          	os.Exit(1)
+          }
+          GO
+          if ! expected="$(cd "${tmp}" && GOTOOLCHAIN=local go run ./assetdigest.go "${tarball}" \
+              <<<"${release_json}" 2>&1)"; then
+            echo "::error::shellcheck release digest lookup failed for ${tarball}: ${expected}"
+            exit 1
+          fi
+          if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::digest for ${tarball} is not 64 lowercase hex chars: '${expected}'"
+            exit 1
+          fi
+
           # --proto/--tlsv1.2: redirects may not downgrade to plaintext.
+          # The URL is constructed here, not taken from the API's
+          # browser_download_url, and redirects to the asset CDN -- NOT the
+          # service the digest above came from; that separation is exactly
+          # the boundary this check spans.
           curl --fail --silent --show-error --location \
             --proto '=https' --tlsv1.2 \
             --retry 3 --retry-connrefused \
             -o "${tmp}/${tarball}" \
             "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${tarball}"
-          # The digest for THIS release object, fetched by tag (not by asset
-          # id) and matched by asset name -- both from the same API host that
-          # serves the download above. The release API's `digest` field is
-          # present for current releases; anything else fails the step loudly
-          # rather than skipping the check. No jq: the lint job's golang
-          # image does not carry one. The parse strips whitespace, cuts at
-          # the `assets` array's opening bracket, splits the array on object
-          # boundaries, keeps the asset object that contains this asset's
-          # name, and pulls the digest out of THAT object alone -- so a
-          # digest from another asset cannot be picked up. Every failure
-          # mode (no such asset, no digest field, non-hex digest) lands in
-          # the same empty-string check.
-          release_json="$(curl --fail --silent --show-error --location \
-            --proto '=https' --tlsv1.2 \
-            --retry 3 --retry-connrefused \
-            "https://api.github.com/repos/koalaman/shellcheck/releases/tags/v${SHELLCHECK_VERSION}" \
-            | tr -d '[:space:]')"
-          expected="$(printf '%s' "${release_json}" \
-            | sed -E 's/.*"assets":\[//p' \
-            | sed -E 's/\},\{/}\n{/g' \
-            | grep -F "\"name\":\"${tarball}\"" \
-            | head -1 \
-            | sed -nE 's/.*"digest":"sha256:([0-9a-f]{64})".*/\1/p')"
-          if [ -z "${expected}" ]; then
-            echo "::error::Release API returned no sha256 digest for ${tarball}"
-            exit 1
-          fi
           echo "${expected}  ${tmp}/${tarball}" | sha256sum --check --strict
           echo "Checksum verified against the GitHub release API: ${expected}"
           tar -xzf "${tmp}/${tarball}" -C "${tmp}"

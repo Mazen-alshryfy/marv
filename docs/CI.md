@@ -137,8 +137,8 @@ affordances guarded by the `preflight` job:
 ## Pins
 
 Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
-`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` is version-pinned in the `helm-version` input default; the tarball is GPG-verified at install time against the signature published on the GitHub release, trusting only the keyring vendored at `.github/helm-release-keyring.asc`, and the installed binary must report the pinned version. `shellcheck` (0.12.0) is version-pinned twice —
-`mise.toml` and the `lint` job's `SHELLCHECK_VERSION` — and its tarball is verified in the install step against the GitHub release API's own sha256 digest field (no checksum in the repo to refresh); `scripts/lint.sh` refuses to run
+`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` is version-pinned in the `helm-version` input default; the tarball is GPG-verified at install time against the signature published on the GitHub release, trusting only the keyring vendored at `.github/helm-release-keyring.asc`, and the installed binary must report the pinned version. `shellcheck` is version-pinned twice —
+`mise.toml` and the `lint` job's `SHELLCHECK_VERSION` — and its tarball is verified in the install step against the GitHub release API's sha256 digest field (no checksum in the repo to refresh; the step comment carries the threat model); `scripts/lint.sh` refuses to run
 without it (actionlint otherwise skips `run:` scripts silently). It also
 fails unless every golang `image:`/`FROM` carries one identical digest; unless
 go.mod's `go` directive, `mise.toml`'s `go` and the running toolchain's
@@ -199,7 +199,7 @@ go.mod's directive and mise's `go` to 1.26.0, in a scratch copy: one branch
 | `golang` tag+digest (4 sites), `go` directive (go.mod) + `go` (mise.toml) | Renovate, group `golang toolchain` | one PR, because lint.sh refuses a split; the image's patch release and the two version strings come from different lookups, so lint.sh may hold the PR red until a later run brings the other half |
 | distroless `nonroot`, BuildKit `# syntax` | Renovate, group `base images` | distroless moves by digest only — `nonroot` is not a version |
 | `actionlint`, `govulncheck`, `x/tools` in `scripts/`, `helm` in `_chart.yaml` | Renovate, group `CI tool pins` | the first three are looked up and fetched through the module proxy, so the checksum DB verifies them; helm's tarball is GPG-verified at install time (signature from the GitHub release, keys from the keyring vendored at `.github/helm-release-keyring.asc`), so no in-repo checksum can go stale. `minimumReleaseAge: 3 days`, like the Actions group, since the PR's own CI runs the new release |
-| `shellcheck` 0.12.0 ×2 (mise.toml + `lint` job) | Renovate, group `shellcheck` | one PR moves both version strings (the `mise` manager and a `custom.regex` on ci.yaml's env, matched by the shared depName `koalaman/shellcheck`); the install step verifies the tarball against GitHub's release API digest, so no checksum lives in the repo. PR is green as written |
+| `shellcheck` ×2 (mise.toml + `lint` job) | Renovate, group `shellcheck` | one PR moves both version strings (the `mise` manager and a `custom.regex` on ci.yaml's env, paired by `matchPackageNames: koalaman/shellcheck` — their depNames differ, their packageName does not); the install step verifies the tarball against GitHub's release API digest, so no checksum lives in the repo. `minimumReleaseAge: 3 days`, like the CI tool pins: the PR's own CI runs the new release, and shellcheck's verification is weaker than sumdb or a vendored keyring. PR is green as written |
 
 Nothing is held behind dashboard approval any more: the last such pin
 (shellcheck, with helm before it) now moves in ordinary green PRs, because
@@ -208,10 +208,9 @@ shellcheck by GitHub's release API digest.
 
 Measured with renovate 45.14.1: shellcheck is found twice — by the `mise`
 manager in `mise.toml` and by the `custom.regex` manager in `ci.yaml` — both
-as `koalaman/shellcheck`, datasource `github-releases`, current `0.12.0`
-(`--platform=local` with `--dry-run=extract`; a local platform stops before
-branches are processed, so the grouped PR itself is only visible on a real
-run). helm is found by the `custom.regex`
+resolving packageName `koalaman/shellcheck` on the `github-releases`
+datasource (`--platform=local` with `--dry-run=extract`, and a full local
+dry-run in which both updates land on the one branch `renovate/shellcheck`). helm is found by the `custom.regex`
 manager in `_chart.yaml` as `helm/helm`, datasource `github-releases`, in
 the full `--dry-run` -- and a new release there now opens an ordinary PR
 for the `helm-version` default.
