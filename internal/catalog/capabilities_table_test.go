@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/mwpastore/marv/internal/config"
@@ -268,13 +269,13 @@ func TestResolveCapsLooksUpUpstreamIDOnly(t *testing.T) {
 
 	// Familiar alias name -> unknown upstream: nothing from the table.
 	c, _ = resolveCaps(remote, "claude-haiku-4-5", "my-private-finetune", nil)
-	if *c != (config.Capabilities{}) {
+	if !reflect.DeepEqual(*c, config.Capabilities{}) {
 		t.Fatalf("alias claude-haiku-4-5 -> unknown upstream: want empty caps, got %+v", c)
 	}
 
 	// Alias with no resolved upstream (zero hits): nothing from the table either.
 	c, _ = resolveCaps(remote, "gpt-4o", "", nil)
-	if *c != (config.Capabilities{}) {
+	if !reflect.DeepEqual(*c, config.Capabilities{}) {
 		t.Fatalf("zero-hit alias gpt-4o: want empty caps, got %+v", c)
 	}
 }
@@ -348,7 +349,7 @@ providers:
 		t.Fatalf("embedded_capabilities: false not honoured by UseEmbeddedCapabilities")
 	}
 	c, _ := resolveCaps(p, "claude-haiku-4-5", "claude-haiku-4-5", nil)
-	if *c != (config.Capabilities{}) {
+	if !reflect.DeepEqual(*c, config.Capabilities{}) {
 		t.Fatalf("embedded_capabilities: false still applied the table: %+v", c)
 	}
 }

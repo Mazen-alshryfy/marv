@@ -454,7 +454,17 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		var rewritten []byte
 		var rewriteErr error
 		if translated {
-			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamDialect, body, cand.UpstreamModel)
+			rOpts := &dialect.RequestOptions{
+				ThinkingLevels: s.thinkingLevelsFor(cand.CanonicalID),
+				OnThinkingAdjustment: func(requested, effective string) {
+					// Make a level mapping visible: per-attempt record field and debug log.
+					rec.ThinkingMapping = requested + "->" + effective
+					s.logger.Debug("translated thinking level",
+						"request_id", reqID, "model", cand.CanonicalID,
+						"requested", requested, "effective", effective)
+				},
+			}
+			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamDialect, body, cand.UpstreamModel, rOpts)
 			if rewriteErr != nil {
 				// Specific to this candidate's dialect: a later candidate (possibly one that
 				// speaks the client's dialect natively) may still take the request unchanged.
@@ -1188,6 +1198,17 @@ func copySafeResponseHeaders(dst, src http.Header) {
 			dst.Set(k, vals[0])
 		}
 	}
+}
+
+// thinkingLevelsFor returns the target model's resolved thinking-level set from
+// the catalog (empty when unknown, which leaves translation to its per-model
+// defaults). Virtual targets never reach here with their own ID: translation
+// runs only on the resolved real model, so levels are always the upstream's.
+func (s *Server) thinkingLevelsFor(canonicalID string) []string {
+	if e, ok := s.catalog.Get(canonicalID); ok && e != nil && e.Capabilities != nil {
+		return e.Capabilities.ThinkingLevels
+	}
+	return nil
 }
 
 func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {

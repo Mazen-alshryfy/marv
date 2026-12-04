@@ -236,7 +236,7 @@ func TestSSEReaderOnLineReportsComments(t *testing.T) {
 
 func translateOAIToAnth(t *testing.T, body, model string) map[string]any {
 	t.Helper()
-	out, err := TranslateRequest(OpenAI, Anthropic, []byte(body), model)
+	out, err := TranslateRequest(OpenAI, Anthropic, []byte(body), model, nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestOpenAIToAnthropicEmptyTextNeverSerialisedWithoutText(t *testing.T) {
 		{"role":"user","content":""},
 		{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"real"}]},
 		{"role":"assistant","content":""},
-		{"role":"user","content":"again"}]}`), "claude-sonnet-4-5")
+		{"role":"user","content":"again"}]}`), "claude-sonnet-4-5", nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
@@ -331,10 +331,10 @@ func TestOpenAIToAnthropicEmptyTextNeverSerialisedWithoutText(t *testing.T) {
 		t.Fatalf("empty text block serialised: %s", out)
 	}
 	// Nothing left to send at all is untranslatable rather than `messages: []`.
-	if _, err := TranslateRequest(OpenAI, Anthropic, []byte(`{"messages":[{"role":"user","content":""}]}`), "c"); !errors.Is(err, ErrUntranslatable) {
+	if _, err := TranslateRequest(OpenAI, Anthropic, []byte(`{"messages":[{"role":"user","content":""}]}`), "c", nil); !errors.Is(err, ErrUntranslatable) {
 		t.Fatalf("expected ErrUntranslatable for no content, got %v", err)
 	}
-	if _, err := TranslateRequest(OpenAI, Anthropic, []byte(`{"input":"responses-style body"}`), "c"); !errors.Is(err, ErrUntranslatable) {
+	if _, err := TranslateRequest(OpenAI, Anthropic, []byte(`{"input":"responses-style body"}`), "c", nil); !errors.Is(err, ErrUntranslatable) {
 		t.Fatalf("expected ErrUntranslatable for a body without messages, got %v", err)
 	}
 }
@@ -350,7 +350,7 @@ func TestOpenAIToAnthropicUnsupportedPartsAreUntranslatable(t *testing.T) {
 		if name == "in tool msgs" {
 			body = `{"messages":[{"role":"user","content":"q"},{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":[{"type":"file","file":{"file_id":"f1"}}]}]}`
 		}
-		if _, err := TranslateRequest(OpenAI, Anthropic, []byte(body), "c"); !errors.Is(err, ErrUntranslatable) {
+		if _, err := TranslateRequest(OpenAI, Anthropic, []byte(body), "c", nil); !errors.Is(err, ErrUntranslatable) {
 			t.Fatalf("%s: expected ErrUntranslatable, got %v", name, err)
 		}
 	}
@@ -394,19 +394,19 @@ func TestToolChoiceRequiresTools(t *testing.T) {
 	if m := translateOAIToAnth(t, `{"tool_choice":"auto","parallel_tool_calls":false,"messages":[{"role":"user","content":"q"}]}`, "c"); m["tool_choice"] != nil {
 		t.Fatalf("tool_choice without tools must be omitted, got %v", m["tool_choice"])
 	}
-	if _, err := TranslateRequest(OpenAI, Anthropic, []byte(`{"tools":[{"type":"custom","custom":{"name":"x"}}],"tool_choice":{"type":"function","function":{"name":"x"}},"messages":[{"role":"user","content":"q"}]}`), "c"); !errors.Is(err, ErrUntranslatable) {
+	if _, err := TranslateRequest(OpenAI, Anthropic, []byte(`{"tools":[{"type":"custom","custom":{"name":"x"}}],"tool_choice":{"type":"function","function":{"name":"x"}},"messages":[{"role":"user","content":"q"}]}`), "c", nil); !errors.Is(err, ErrUntranslatable) {
 		t.Fatalf("named tool_choice for a dropped tool: expected ErrUntranslatable, got %v", err)
 	}
 
 	// A->O: built-in server tools are dropped, so their tool_choice must go too.
-	out, err := TranslateRequest(Anthropic, OpenAI, []byte(`{"max_tokens":5,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"q"}]}`), "gpt-4.1")
+	out, err := TranslateRequest(Anthropic, OpenAI, []byte(`{"max_tokens":5,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"q"}]}`), "gpt-4.1", nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
 	if strings.Contains(string(out), "tool_choice") || strings.Contains(string(out), "parallel_tool_calls") {
 		t.Fatalf("tool_choice/parallel_tool_calls without tools: %s", out)
 	}
-	if _, err := TranslateRequest(Anthropic, OpenAI, []byte(`{"max_tokens":5,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"q"}]}`), "gpt-4.1"); !errors.Is(err, ErrUntranslatable) {
+	if _, err := TranslateRequest(Anthropic, OpenAI, []byte(`{"max_tokens":5,"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"q"}]}`), "gpt-4.1", nil); !errors.Is(err, ErrUntranslatable) {
 		t.Fatalf("named tool_choice for a dropped tool: expected ErrUntranslatable, got %v", err)
 	}
 }
@@ -423,7 +423,7 @@ func TestOpenAIToAnthropicJSONObjectAddsInstruction(t *testing.T) {
 
 func translateAnthToOAI(t *testing.T, body, model string) map[string]any {
 	t.Helper()
-	out, err := TranslateRequest(Anthropic, OpenAI, []byte(body), model)
+	out, err := TranslateRequest(Anthropic, OpenAI, []byte(body), model, nil)
 	if err != nil {
 		t.Fatalf("TranslateRequest: %v", err)
 	}
@@ -476,7 +476,7 @@ func TestAnthropicToOpenAIUnsupportedBlocksAreUntranslatable(t *testing.T) {
 		"server tool":     `[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"web_search","input":{}}]}]`,
 		"tool_result doc": `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"document","source":{"type":"text","data":"x"}}]}]}]`,
 	} {
-		if _, err := TranslateRequest(Anthropic, OpenAI, []byte(`{"max_tokens":5,"messages":`+msgs+`}`), "gpt-4.1"); !errors.Is(err, ErrUntranslatable) {
+		if _, err := TranslateRequest(Anthropic, OpenAI, []byte(`{"max_tokens":5,"messages":`+msgs+`}`), "gpt-4.1", nil); !errors.Is(err, ErrUntranslatable) {
 			t.Fatalf("%s: expected ErrUntranslatable, got %v", name, err)
 		}
 	}

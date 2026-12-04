@@ -40,6 +40,7 @@ type DecisionRecord struct {
 	ClientDialect     string        `json:"client_dialect,omitempty"`   // wire dialect of the client request
 	UpstreamDialect   string        `json:"upstream_dialect,omitempty"` // wire dialect spoken to the upstream
 	Translated        bool          `json:"translated,omitempty"`       // true when cross-dialect translation ran
+	ThinkingMapping   string        `json:"thinking_mapping,omitempty"` // translation mapped a thinking level, e.g. "xhigh->high" (last translated attempt)
 	UpstreamHost      string        `json:"upstream_host,omitempty"`    // host:port the last attempt was sent to
 	LocalOnly         bool          `json:"local_only"`
 	MatchedRule       string        `json:"matched_rule,omitempty"`
@@ -168,6 +169,7 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 		len(r.UpstreamModel) +
 		len(r.ClientDialect) +
 		len(r.UpstreamDialect) +
+		len(r.ThinkingMapping) +
 		len(r.UpstreamHost) +
 		len(r.MatchedRule) +
 		len(r.ClassifierModel) +
@@ -443,6 +445,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"client_dialect", rec.ClientDialect,
 		"upstream_dialect", rec.UpstreamDialect,
 		"translated", rec.Translated,
+		"thinking_mapping", rec.ThinkingMapping,
 		"upstream_host", rec.UpstreamHost,
 		"local_only", rec.LocalOnly,
 		"matched_rule", rec.MatchedRule,
