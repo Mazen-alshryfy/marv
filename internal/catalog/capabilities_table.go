@@ -1,8 +1,12 @@
 package catalog
 
 import (
+	"bytes"
 	_ "embed"
+	"errors"
 	"fmt"
+	"io"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -15,7 +19,12 @@ import (
 var embeddedCapabilitiesYAML []byte
 
 type embeddedCapRule struct {
-	Match        string               `yaml:"match"`
+	Match string `yaml:"match"`
+	// Source cites where the values come from (vendor doc or model card).
+	Source string `yaml:"source"`
+	// Examples are IDs that must select this rule; the tests check that no
+	// earlier rule shadows them.
+	Examples     []string             `yaml:"examples"`
 	Capabilities *config.Capabilities `yaml:"capabilities"`
 	compiled     *glob.Pattern
 }
@@ -28,34 +37,52 @@ var (
 
 func loadEmbeddedCapabilities() ([]embeddedCapRule, error) {
 	embeddedCapsOnce.Do(func() {
-		var doc struct {
-			Models []embeddedCapRule `yaml:"models"`
-		}
-		if err := yaml.Unmarshal(embeddedCapabilitiesYAML, &doc); err != nil {
-			embeddedCapsErr = fmt.Errorf("parse embedded capabilities table: %w", err)
-			return
-		}
-		for i := range doc.Models {
-			pat := strings.ToLower(strings.TrimSpace(doc.Models[i].Match))
-			if pat == "" {
-				embeddedCapsErr = fmt.Errorf("embedded capabilities entry %d has empty match", i)
-				return
-			}
-			g, err := glob.Compile(pat)
-			if err != nil {
-				embeddedCapsErr = fmt.Errorf("compile embedded capabilities glob %q: %w", pat, err)
-				return
-			}
-			doc.Models[i].Match = pat
-			doc.Models[i].compiled = g
-		}
-		embeddedCapsRules = doc.Models
+		rules, err := parseEmbeddedCapabilities(embeddedCapabilitiesYAML)
+		embeddedCapsRules, embeddedCapsErr = rules, err
 	})
 	return embeddedCapsRules, embeddedCapsErr
 }
 
+// parseEmbeddedCapabilities decodes the table strictly: an unknown key (such as a
+// misspelled capability) or a rule without a match, source or capabilities is an
+// error rather than a silently dropped field.
+func parseEmbeddedCapabilities(data []byte) ([]embeddedCapRule, error) {
+	var doc struct {
+		Models []embeddedCapRule `yaml:"models"`
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse embedded capabilities table: %w", err)
+	}
+	if len(doc.Models) == 0 {
+		return nil, errors.New("embedded capabilities table has no models")
+	}
+	for i := range doc.Models {
+		pat := strings.ToLower(strings.TrimSpace(doc.Models[i].Match))
+		if pat == "" {
+			return nil, fmt.Errorf("embedded capabilities entry %d has empty match", i)
+		}
+		if doc.Models[i].Capabilities == nil {
+			return nil, fmt.Errorf("embedded capabilities entry %q has no capabilities", pat)
+		}
+		if strings.TrimSpace(doc.Models[i].Source) == "" {
+			return nil, fmt.Errorf("embedded capabilities entry %q has no source", pat)
+		}
+		g, err := glob.Compile(pat)
+		if err != nil {
+			return nil, fmt.Errorf("compile embedded capabilities glob %q: %w", pat, err)
+		}
+		doc.Models[i].Match = pat
+		doc.Models[i].compiled = g
+	}
+	return doc.Models, nil
+}
+
 // openRouterRoutingTags are suffix tags appended by aggregators like OpenRouter that do
-// not change the underlying model identity.
+// not change the underlying model's capabilities. Tags that select a different variant
+// (":thinking", ":extended") or different limits (":batch") are deliberately absent, so
+// such IDs stay unmatched and fail open.
 var openRouterRoutingTags = []string{
 	":free",
 	":beta",
@@ -63,8 +90,6 @@ var openRouterRoutingTags = []string{
 	":floor",
 	":online",
 	":exacto",
-	":extended",
-	":thinking",
 }
 
 // LookupEmbeddedCapabilities looks up offline static capabilities for a well-known model ID
@@ -81,15 +106,23 @@ func LookupEmbeddedCapabilities(modelID string) *config.Capabilities {
 		return nil
 	}
 
-	for _, rule := range rules {
+	if i := matchEmbeddedRule(rules, candidates); i >= 0 {
+		// Return a fresh deep copy via Merge so callers can never mutate table state.
+		return (*config.Capabilities)(nil).Merge(rules[i].Capabilities)
+	}
+	return nil
+}
+
+// matchEmbeddedRule returns the index of the first rule matching any candidate, or -1.
+func matchEmbeddedRule(rules []embeddedCapRule, candidates []string) int {
+	for i, rule := range rules {
 		for _, cand := range candidates {
 			if rule.compiled.Match(cand) {
-				// Return a fresh deep copy via Merge so callers can never mutate table state.
-				return (*config.Capabilities)(nil).Merge(rule.Capabilities)
+				return i
 			}
 		}
 	}
-	return nil
+	return -1
 }
 
 func normalizeModelCandidates(modelID string) []string {
@@ -97,10 +130,14 @@ func normalizeModelCandidates(modelID string) []string {
 	if s == "" {
 		return nil
 	}
-	for _, tag := range openRouterRoutingTags {
-		if strings.HasSuffix(s, tag) {
-			s = strings.TrimSuffix(s, tag)
-			break
+	// Strip routing tags repeatedly so stacked tags (":free:online") are all removed.
+	for stripped := true; stripped; {
+		stripped = false
+		for _, tag := range openRouterRoutingTags {
+			if strings.HasSuffix(s, tag) {
+				s = strings.TrimSuffix(s, tag)
+				stripped = true
+			}
 		}
 	}
 	if s == "" {
@@ -109,10 +146,18 @@ func normalizeModelCandidates(modelID string) []string {
 	out := []string{s}
 	// Strip HuggingFace / OpenRouter org prefix (e.g. "qwen/qwen2.5-coder-32b-instruct").
 	if idx := strings.LastIndexByte(s, '/'); idx >= 0 && idx+1 < len(s) {
-		base := s[idx+1:]
-		if base != "" {
-			out = append(out, base)
+		out = append(out, s[idx+1:])
+	}
+	// OpenRouter spells Claude versions with a dot ("claude-opus-4.5"); Anthropic
+	// uses a dash ("claude-opus-4-5").
+	for _, c := range out {
+		if strings.HasPrefix(c, "claude-") {
+			if d := claudeDottedVersion.ReplaceAllString(c, "$1-$2"); d != c {
+				out = append(out, d)
+			}
 		}
 	}
 	return out
 }
+
+var claudeDottedVersion = regexp.MustCompile(`(\d)\.(\d)`)

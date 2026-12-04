@@ -42,14 +42,8 @@ func TestLookupEmbeddedCapabilitiesMatchingAndFailOpen(t *testing.T) {
 		t.Fatalf("expected qwen2.5-coder to have vision=false, got %+v", qwenCoder)
 	}
 
-	// Specific Haiku 3.5 rule wins before Sonnet 3.5 rule.
-	haiku := LookupEmbeddedCapabilities("claude-3-5-haiku-20241022")
-	if haiku == nil || haiku.Vision == nil || *haiku.Vision != false {
-		t.Fatalf("expected claude-3-5-haiku vision=false, got %+v", haiku)
-	}
-
-	// Unknown/private/future models MUST return nil (fail-open).
-	for _, unknown := range []string{"", "typesafe/jev-latest", "custom-finetune-7b", "gpt-5-nano", "qwen3.8-vl"} {
+	// Unknown/private/future/retired models MUST return nil (fail-open).
+	for _, unknown := range []string{"", "typesafe/jev-latest", "custom-finetune-7b", "gpt-5-nano", "qwen3.8-vl", "claude-3-5-haiku-20241022"} {
 		if got := LookupEmbeddedCapabilities(unknown); got != nil {
 			t.Fatalf("expected unknown model %q to return nil (fail-open), got %+v", unknown, got)
 		}
@@ -144,5 +138,217 @@ providers:
 	}
 	if lc.MaxOutputTokens == nil || *lc.MaxOutputTokens != 4096 {
 		t.Fatalf("expected provider default max_output_tokens=4096, got %+v", lc.MaxOutputTokens)
+	}
+}
+
+// Every rule's examples must select that rule, not an earlier one that shadows it.
+func TestEmbeddedCapabilitiesRuleExamplesSelectTheirRule(t *testing.T) {
+	rules, err := loadEmbeddedCapabilities()
+	if err != nil {
+		t.Fatalf("loadEmbeddedCapabilities: %v", err)
+	}
+	for i, rule := range rules {
+		if len(rule.Examples) == 0 {
+			t.Errorf("rule %d %q has no examples", i, rule.Match)
+		}
+		for _, ex := range rule.Examples {
+			if got := matchEmbeddedRule(rules, normalizeModelCandidates(ex)); got != i {
+				name := "no rule"
+				if got >= 0 {
+					name = rules[got].Match
+				}
+				t.Errorf("example %q of rule %d %q selected %s (index %d)", ex, i, rule.Match, name, got)
+			}
+		}
+		if rule.Capabilities.MaxInputTokens != nil {
+			t.Errorf("rule %q sets max_input_tokens; the table publishes context_window only", rule.Match)
+		}
+	}
+}
+
+// Near-misses of every family: newer releases and non-chat variants that share a
+// prefix with a rule must stay unmatched (fail open), not inherit a neighbour's
+// limits or `false` values.
+func TestEmbeddedCapabilitiesNearMissesFailOpen(t *testing.T) {
+	for _, id := range []string{
+		"claude-opus-4-7", "claude-opus-4-8", "anthropic/claude-opus-4.8:batch", "claude-opus-5",
+		"claude-sonnet-4-7", "claude-sonnet-5", "anthropic/claude-3.7-sonnet:thinking",
+		"gpt-4o-audio-preview", "gpt-4o-transcribe", "gpt-4o-mini-tts", "gpt-4o-mini-realtime-preview",
+		"gpt-4o-2024-05-13", "gpt-4.1-turbo", "o3-pro", "o1-mini", "o1-preview",
+		"gemini-2.5-flash-image", "gemini-2.5-flash-preview-tts", "gemini-2.5-flash-lite", "gemini-2.0-flash-lite",
+		"deepseek-v3.2", "deepseek-v3.1", "deepseek-chat", "deepseek-reasoner",
+		"qwen2.5-omni-7b", "qwen2.5-math-7b-instruct", "qwen3-omni-30b-a3b-instruct", "qwen3.5-32b",
+		"llama-3.1-nemotron-nano-vl-8b-v1", "llama-4-behemoth",
+		"mistral-large-2512", "mistral-large-4-0", "mistral-large-latest", "devstral-2512", "devstral-small-latest",
+		"codestral-embed", "codestral-latest",
+		"kimi-k2.5", "kimi-k2.6", "kimi-k2.7-code", "kimi-k2-thinking", "moonshotai/kimi-k2-thinking",
+	} {
+		if got := LookupEmbeddedCapabilities(id); got != nil {
+			t.Errorf("near-miss %q matched the embedded table: %+v", id, got)
+		}
+	}
+}
+
+func TestNormalizeModelCandidates(t *testing.T) {
+	for in, want := range map[string]string{
+		"anthropic/claude-opus-4.5":        "claude-opus-4-5",
+		"deepseek/deepseek-r1:free:online": "deepseek-r1",
+	} {
+		got := normalizeModelCandidates(in)
+		found := false
+		for _, c := range got {
+			found = found || c == want
+		}
+		if !found {
+			t.Errorf("normalizeModelCandidates(%q) = %v, want it to contain %q", in, got, want)
+		}
+	}
+	// Variant-selecting tags are not stripped.
+	if got := normalizeModelCandidates("anthropic/claude-opus-4.6:thinking"); len(got) == 0 || got[0] != "anthropic/claude-opus-4.6:thinking" {
+		t.Errorf(":thinking must not be stripped, got %v", got)
+	}
+}
+
+func TestParseEmbeddedCapabilitiesIsStrict(t *testing.T) {
+	for name, doc := range map[string]string{
+		"misspelled capability": "models:\n  - match: a\n    source: s\n    capabilities:\n      max_output_token: 1\n",
+		"unknown rule key":      "models:\n  - match: a\n    source: s\n    sauce: x\n    capabilities: {vision: true}\n",
+		"no capabilities":       "models:\n  - match: a\n    source: s\n",
+		"no source":             "models:\n  - match: a\n    capabilities: {vision: true}\n",
+		"empty match":           "models:\n  - match: \"\"\n    source: s\n    capabilities: {vision: true}\n",
+		"bad glob":              "models:\n  - match: \"{a\"\n    source: s\n    capabilities: {vision: true}\n",
+		"empty table":           "models: []\n",
+	} {
+		if _, err := parseEmbeddedCapabilities([]byte(doc)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+	if _, err := parseEmbeddedCapabilities([]byte("models:\n  - match: a\n    source: s\n    capabilities: {vision: true}\n")); err != nil {
+		t.Errorf("valid doc rejected: %v", err)
+	}
+}
+
+func intp(i int) *int { return &i }
+
+// An alias name is an operator-chosen label; only the upstream ID identifies the model.
+func TestResolveCapsLooksUpUpstreamIDOnly(t *testing.T) {
+	remote := &config.ProviderConfig{}
+
+	// Familiar alias name -> local VL model: upstream decides (vision true, no gpt-4o-mini limits).
+	c := resolveCaps(remote, "gpt-4o-mini", "Qwen/Qwen2.5-VL-7B-Instruct", nil)
+	if c.Vision == nil || !*c.Vision || c.MaxOutputTokens != nil || c.ContextWindow != nil {
+		t.Fatalf("alias gpt-4o-mini -> Qwen2.5-VL: want upstream caps (vision=true, no limits), got %+v", c)
+	}
+	if err := CheckCapabilities(c, RequestCapabilities{HasImages: true, RequestedMaxOutput: 32000}); err != nil {
+		t.Fatalf("image request to aliased VL model rejected: %v", err)
+	}
+
+	// Familiar alias name -> unknown upstream: nothing from the table.
+	c = resolveCaps(remote, "claude-sonnet-4-5", "my-private-finetune", nil)
+	if *c != (config.Capabilities{}) {
+		t.Fatalf("alias claude-sonnet-4-5 -> unknown upstream: want empty caps, got %+v", c)
+	}
+
+	// Alias with no resolved upstream (zero hits): nothing from the table either.
+	c = resolveCaps(remote, "gpt-4o", "", nil)
+	if *c != (config.Capabilities{}) {
+		t.Fatalf("zero-hit alias gpt-4o: want empty caps, got %+v", c)
+	}
+}
+
+// An operator's context_window must not be undercut by table limits it did not set.
+func TestResolveCapsDoesNotMixTokenLimitSources(t *testing.T) {
+	big := RequestCapabilities{EstimatedInputTokens: 500000, RequestedMaxOutput: 100000}
+
+	// Provider default sets only context_window.
+	p := &config.ProviderConfig{DefaultCapabilities: &config.Capabilities{ContextWindow: intp(1000000)}}
+	c := resolveCaps(p, "claude-sonnet-4-5", "claude-sonnet-4-5", nil)
+	if c.MaxInputTokens != nil || c.MaxOutputTokens != nil || *c.ContextWindow != 1000000 {
+		t.Fatalf("default context_window override: want only cw=1000000, got cw=%v in=%v out=%v", c.ContextWindow, c.MaxInputTokens, c.MaxOutputTokens)
+	}
+	if err := CheckCapabilities(c, big); err != nil {
+		t.Fatalf("operator's 1M context_window defeated: %v", err)
+	}
+	if c.Vision == nil || !*c.Vision {
+		t.Fatalf("non-limit table values must still apply, got %+v", c)
+	}
+
+	// Per-model override sets only context_window (smaller than the table's).
+	p = &config.ProviderConfig{Models: map[string]*config.ModelOverrideCfg{
+		"gpt-4.1": {Capabilities: &config.Capabilities{ContextWindow: intp(32768)}},
+	}}
+	c = resolveCaps(p, "gpt-4.1", "gpt-4.1", nil)
+	if c.MaxInputTokens != nil || c.MaxOutputTokens != nil || *c.ContextWindow != 32768 {
+		t.Fatalf("per-model context_window override: want only cw=32768, got cw=%v in=%v out=%v", c.ContextWindow, c.MaxInputTokens, c.MaxOutputTokens)
+	}
+
+	// Discovery sets a window smaller than the table's max_output_tokens.
+	c = resolveCaps(&config.ProviderConfig{}, "gpt-4.1", "gpt-4.1", &config.Capabilities{ContextWindow: intp(16384), MaxInputTokens: intp(16384)})
+	if c.MaxOutputTokens != nil {
+		t.Fatalf("discovered 16k window kept table max_output_tokens=%d", *c.MaxOutputTokens)
+	}
+
+	// No higher layer sets a limit: the table's limits apply.
+	c = resolveCaps(&config.ProviderConfig{}, "claude-sonnet-4-5", "claude-sonnet-4-5", nil)
+	if c.ContextWindow == nil || *c.ContextWindow != 200000 || c.MaxOutputTokens == nil || *c.MaxOutputTokens != 64000 {
+		t.Fatalf("table limits missing: %+v", c)
+	}
+}
+
+func TestResolveCapsLocalProviderTakesNoTableLimits(t *testing.T) {
+	c := resolveCaps(&config.ProviderConfig{Local: true}, "gpt-4.1", "gpt-4.1", nil)
+	if c.ContextWindow != nil || c.MaxInputTokens != nil || c.MaxOutputTokens != nil {
+		t.Fatalf("local provider took table limits: %+v", c)
+	}
+	if c.Vision == nil || !*c.Vision {
+		t.Fatalf("local provider should still take table flags, got %+v", c)
+	}
+}
+
+func TestResolveCapsEmbeddedCapabilitiesOptOut(t *testing.T) {
+	cfg, err := config.Load([]byte(`
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  cloud:
+    type: anthropic
+    dialect: anthropic
+    keys: [sk-test]
+    embedded_capabilities: false
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	p := cfg.Providers["cloud"]
+	if p.UseEmbeddedCapabilities() {
+		t.Fatalf("embedded_capabilities: false not honoured by UseEmbeddedCapabilities")
+	}
+	c := resolveCaps(p, "claude-sonnet-4-5", "claude-sonnet-4-5", nil)
+	if *c != (config.Capabilities{}) {
+		t.Fatalf("embedded_capabilities: false still applied the table: %+v", c)
+	}
+}
+
+// Requests that passed before the table existed must not be rejected by it for
+// models it does not know, and current limits must be the vendor's.
+func TestEmbeddedTableDoesNotRejectNewerModels(t *testing.T) {
+	for _, tc := range []struct {
+		id  string
+		req RequestCapabilities
+	}{
+		{"claude-opus-4-8", RequestCapabilities{RequestedMaxOutput: 64000, EstimatedInputTokens: 500000}},
+		{"anthropic/claude-opus-4.6", RequestCapabilities{RequestedMaxOutput: 128000, EstimatedInputTokens: 500000}},
+		{"claude-sonnet-4-6", RequestCapabilities{RequestedMaxOutput: 128000, EstimatedInputTokens: 500000}},
+		{"moonshotai/kimi-k2.5", RequestCapabilities{HasImages: true, EstimatedInputTokens: 200000}},
+		{"mistral-large-2512", RequestCapabilities{HasImages: true}},
+		{"qwen2.5-omni-7b", RequestCapabilities{HasImages: true}},
+		{"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B", RequestCapabilities{EstimatedInputTokens: 150000}},
+		{"meta-llama/Llama-4-Scout-17B-16E-Instruct", RequestCapabilities{HasImages: true, EstimatedInputTokens: 500000}},
+	} {
+		c := resolveCaps(&config.ProviderConfig{}, tc.id, tc.id, nil)
+		if err := CheckCapabilities(c, tc.req); err != nil {
+			t.Errorf("%s: request rejected by embedded table: %v (caps %+v)", tc.id, err, c)
+		}
 	}
 }
