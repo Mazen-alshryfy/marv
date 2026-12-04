@@ -137,8 +137,8 @@ affordances guarded by the `preflight` job:
 ## Pins
 
 Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
-`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` is version-pinned in the `helm-version` input default; the tarball is GPG-verified at install time against the signature published on the GitHub release, trusting only the keyring vendored at `.github/helm-release-keyring.asc`, and the installed binary must report the pinned version. `shellcheck` (0.12.0) is sha256-pinned in the `lint` job
-and version-pinned in `mise.toml`; `scripts/lint.sh` refuses to run
+`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` is version-pinned in the `helm-version` input default; the tarball is GPG-verified at install time against the signature published on the GitHub release, trusting only the keyring vendored at `.github/helm-release-keyring.asc`, and the installed binary must report the pinned version. `shellcheck` is version-pinned twice —
+`mise.toml` and the `lint` job's `SHELLCHECK_VERSION` — and its tarball is verified in the install step against the GitHub release API's sha256 digest field (no checksum in the repo to refresh; the step comment carries the threat model); `scripts/lint.sh` refuses to run
 without it (actionlint otherwise skips `run:` scripts silently). It also
 fails unless every golang `image:`/`FROM` carries one identical digest; unless
 go.mod's `go` directive, `mise.toml`'s `go` and the running toolchain's
@@ -154,23 +154,18 @@ go.mod's directive and `mise.toml`'s tool pin, so a workstation cannot build
 with a toolchain no CI job runs — and `scripts/lint.sh` checks that, since
 the image reference (`1.27-bookworm@sha256:…`) does not show its patch release.
 
-shellcheck moves by hand only. Renovate lists a new release on its dependency
-dashboard (see below) but opens nothing for it; helm, by contrast, opens an
-ordinary green PR, because its bytes are GPG-verified at install time rather
-than against an in-repo checksum. To move shellcheck:
+shellcheck needs no hand move: both version strings ride one Renovate PR
+(the `shellcheck` group, below) and the install step verifies the tarball
+against GitHub's own release API digest, so the PR is green as written.
+`scripts/lint.sh` checks that the two version strings agree.
 
-- **shellcheck**: `mise.toml`'s `shellcheck` and the `lint` job's
-  `SHELLCHECK_VERSION`, then the `sum=` from `sha256sum` of the release
-  tarball (upstream publishes no checksum file; the release API's asset
-  `digest` field is the cross-check). `scripts/lint.sh` checks that the two
-  version strings agree.
-
-- **helm keyring**: `.github/helm-release-keyring.asc` is re-exported from
-  helm/helm's `KEYS` file at the pinned tag — the command is in the
-  `Install helm` step comment — when upstream adds or revokes a maintainer
-  key (about 3 times in 5 years), or when the expired and revoked keys in
-  it should finally age out. Until it is rotated, upstream revocations are
-  invisible to CI; expiry is enforced, from the vendored self-certifications.
+The one hand-maintained trust artifact is the helm keyring:
+`.github/helm-release-keyring.asc` is re-exported from helm/helm's `KEYS`
+file at the pinned tag — the command is in the `Install helm` step comment —
+when upstream adds or revokes a maintainer key (about 3 times in 5 years),
+or when the expired and revoked keys in it should finally age out. Until it
+is rotated, upstream revocations are invisible to CI; expiry is enforced,
+from the vendored self-certifications.
 
 ## Dependency updates (Renovate)
 
@@ -179,9 +174,9 @@ that reads it is the self-hosted one in mwpastore/homelab — so the repo still
 needs a `RenovateJob` there (`k8s/gitops/renovate/job/renovatejob.yaml`,
 `discoveryFilters: [mwpastore/marv]`, the same `requireConfig: "required"` the
 other jobs use) before anything scans marv. Managers are allow-listed: `gomod`,
-`github-actions`, `dockerfile`, `mise`, plus four `custom.regex` pins: the
-three versions the scripts carry, and helm's `helm-version` default in
-`_chart.yaml`. `helm-values` is off on purpose —
+`github-actions`, `dockerfile`, `mise`, plus five `custom.regex` pins: the
+three versions the scripts carry, helm's `helm-version` default in
+`_chart.yaml`, and shellcheck's `SHELLCHECK_VERSION` env in `ci.yaml`. `helm-values` is off on purpose —
 `charts/marv/values.yaml`'s `image.tag` is empty by design and filled from
 `.Chart.AppVersion`, which CI stamps per build.
 
@@ -204,34 +199,18 @@ go.mod's directive and mise's `go` to 1.26.0, in a scratch copy: one branch
 | `golang` tag+digest (4 sites), `go` directive (go.mod) + `go` (mise.toml) | Renovate, group `golang toolchain` | one PR, because lint.sh refuses a split; the image's patch release and the two version strings come from different lookups, so lint.sh may hold the PR red until a later run brings the other half |
 | distroless `nonroot`, BuildKit `# syntax` | Renovate, group `base images` | distroless moves by digest only — `nonroot` is not a version |
 | `actionlint`, `govulncheck`, `x/tools` in `scripts/`, `helm` in `_chart.yaml` | Renovate, group `CI tool pins` | the first three are looked up and fetched through the module proxy, so the checksum DB verifies them; helm's tarball is GPG-verified at install time (signature from the GitHub release, keys from the keyring vendored at `.github/helm-release-keyring.asc`), so no in-repo checksum can go stale. `minimumReleaseAge: 3 days`, like the Actions group, since the PR's own CI runs the new release |
-| `shellcheck` 0.12.0 + sha256 | **hand**; Renovate lists new releases on the dashboard | Renovate cannot recompute a tarball digest; the pin is written twice (mise.toml + the `lint` job), the `mise` manager sees only one, and lint.sh fails if they disagree. See "Dashboard-only notice" below |
+| `shellcheck` ×2 (mise.toml + `lint` job) | Renovate, group `shellcheck` | one PR moves both version strings (the `mise` manager and a `custom.regex` on ci.yaml's env, paired by `matchPackageNames: koalaman/shellcheck` — their depNames differ, their packageName does not); the install step verifies the tarball against GitHub's release API digest, so no checksum lives in the repo. `minimumReleaseAge: 3 days`, like the CI tool pins: the PR's own CI runs the new release, and shellcheck's verification is weaker than sumdb or a vendored keyring. PR is green as written |
 
-### Dashboard-only notice (shellcheck)
+Nothing is held behind dashboard approval any more: the last such pin
+(shellcheck, with helm before it) now moves in ordinary green PRs, because
+neither install step trusts an in-repo checksum — helm by GPG signature,
+shellcheck by GitHub's release API digest.
 
-The shellcheck pin is looked up but held behind `dependencyDashboardApproval: true`
-(one package rule). A new release shows up in the dependency dashboard issue's
-**Pending Approval** list, and Renovate creates no branch and no PR for it. The
-point is to know a release exists; moving the pin is still the hand procedure in
-[Pins](#pins).
-
-Ticking the box does produce a PR, and that PR is red as Renovate writes it: it
-moves only `mise.toml`, so `scripts/lint.sh` fails the lockstep check against the
-`lint` job's `SHELLCHECK_VERSION`, and the checksum beside that is still the old
-tarball's. Finish it by hand on the PR branch (the other version string plus a
-re-taken checksum), or close it and make the change yourself.
-
-In Renovate 45.14.1 the approval check runs before the schedule check. So a
-pending update is listed on any run, not just Mondays, and a ticked box
-creates its branch on the next run whatever the day. A rule with
-`dependencyDashboardApproval` also keeps the dashboard issue open when
-`dependencyDashboard` itself is off (`ensureDependencyDashboard` treats either
-one as enabling it). `config:recommended` turns the dashboard on anyway.
-
-Measured with renovate 45.14.1: shellcheck is found by the `mise` manager as
-`koalaman/shellcheck`, datasource `github-releases`, current `0.12.0`
-(`--platform=local` with `--dry-run=extract` and `--dry-run=lookup`; a local
-platform stops before branches are processed, so the Pending Approval listing
-itself is only visible on a real run). helm is found by the `custom.regex`
+Measured with renovate 45.14.1: shellcheck is found twice — by the `mise`
+manager in `mise.toml` and by the `custom.regex` manager in `ci.yaml` — both
+resolving packageName `koalaman/shellcheck` on the `github-releases`
+datasource (`--platform=local` with `--dry-run=extract`, and a full local
+dry-run in which both updates land on the one branch `renovate/shellcheck`). helm is found by the `custom.regex`
 manager in `_chart.yaml` as `helm/helm`, datasource `github-releases`, in
 the full `--dry-run` -- and a new release there now opens an ordinary PR
 for the `helm-version` default.

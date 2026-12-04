@@ -9,7 +9,7 @@
 # Two things this script refuses to leave to chance:
 #   * shellcheck must be on PATH. actionlint only checks `run:` scripts when
 #     it finds one and SKIPS THAT PASS SILENTLY otherwise, so a machine
-#     without it would lint less and still print "clean". Pinned at 0.12.0 in
+#     without it would lint less and still print "clean". Pinned in
 #     mise.toml (local) and in ci.yaml's lint job (CI).
 #   * every `image:` / `FROM` that names the golang toolchain must carry the
 #     SAME digest. The pin lives in four places (Dockerfile builder,
@@ -58,8 +58,9 @@ fi
 echo "go version lockstep: ${running_go}"
 
 # The shellcheck pin exists twice -- mise.toml (local) and the lint job's
-# install step in ci.yaml (CI, with its sha256) -- and no bot moves either. A hand edit to one of them must not leave local and CI
-# linting with different rule sets.
+# install step in ci.yaml (CI, which verifies the tarball against the GitHub
+# release API's digest, so no checksum lives in the repo). A bot or hand edit
+# to one of them must not leave local and CI linting with different rule sets.
 mise_shellcheck="$(sed -nE 's/^shellcheck[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' mise.toml)"
 ci_shellcheck="$(sed -nE 's/^[[:space:]]*SHELLCHECK_VERSION:[[:space:]]*([^[:space:]#]+).*/\1/p' .github/workflows/ci.yaml)"
 if [ -z "${mise_shellcheck}" ] || [ "${mise_shellcheck}" != "${ci_shellcheck}" ]; then
