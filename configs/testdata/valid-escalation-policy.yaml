@@ -84,3 +84,39 @@ virtual_providers:
             examples: ["Prove this lemma"]
             route:
               target: cloud/big
+      # Nested: outer-nested routes to another complex model, so one session
+      # holds a floor in each of the two models.
+      inner-lab:
+        type: complex
+        classifier:
+          target: local/lite-vision-64k
+        catch_all:
+          target: local/catchall
+        classes:
+          - name: inner-small
+            signals: ["Tool-calling workflow"]
+            examples: ["Call get_weather for Chicago"]
+            route:
+              target: local/mid-text-16k
+          - name: inner-big
+            signals: ["Hard problem"]
+            examples: ["Prove this lemma"]
+            route:
+              target: cloud/big
+      nested-lab:
+        type: complex
+        classifier:
+          target: local/lite-vision-64k
+        catch_all:
+          target: local/catchall
+        classes:
+          - name: outer-small
+            signals: ["Quick question"]
+            examples: ["What is 2+2?"]
+            route:
+              target: local/lite-vision-64k
+          - name: outer-nested
+            signals: ["Anything harder"]
+            examples: ["Refactor this module"]
+            route:
+              target: virtual/inner-lab
