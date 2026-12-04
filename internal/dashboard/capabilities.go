@@ -41,3 +41,15 @@ func isCapabilityDiscoverable(providerType, name string) bool {
 		return false
 	}
 }
+
+// tableFilledCapabilities lists the attributes whose value came from the
+// embedded capability table, in config.CapabilityFields order.
+func tableFilledCapabilities(src config.CapabilityProvenance) []TableAttr {
+	var out []TableAttr
+	for _, name := range config.CapabilityFields {
+		if s, ok := src[name]; ok && s.Kind == config.SourceEmbeddedTable {
+			out = append(out, TableAttr{Name: name, Rule: s.Rule, URL: s.URL})
+		}
+	}
+	return out
+}

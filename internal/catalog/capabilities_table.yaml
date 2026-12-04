@@ -42,6 +42,17 @@
 #
 # `examples` are IDs that must select this rule (and not an earlier one); the
 # tests enforce it.
+#
+# Keeping the table current: whenever the table is touched (any row added,
+# changed or removed), re-check every rule's `source` against the vendor, not
+# just the rows being edited, and update the "checked" date above. For each
+# hosted-vendor row confirm the ID (and each listed snapshot) is still served
+# under that ID, the limits and flags still match the page, and any retirement
+# date on the row still holds; remove rows that are shut down or rerouted, and
+# rows whose retirement date has passed. Also check the vendor's deprecations
+# page for newly announced dates. A value the source no longer states is
+# removed rather than kept from memory. Say in the PR which sources were
+# re-checked.
 models:
   # --- Anthropic Claude ---
   # IDs: https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions
@@ -206,6 +217,171 @@ models:
       max_output_tokens: 64000
 
   # --- OpenAI ---
+  # Models: https://developers.openai.com/api/docs/models/all
+  # Deprecations: https://developers.openai.com/api/docs/deprecations
+  #
+  # GPT-5 family (checked 2026-12-03). Each model page gives the context window,
+  # max output tokens, "text, image" input, reasoning token support, and lists
+  # function calling; structured_outputs is set only where the page lists it.
+  # These models take max_completion_tokens on Chat Completions (and
+  # max_output_tokens on Responses); marv reads either as the requested output
+  # and checks it against max_output_tokens, OpenAI's "max output tokens".
+  # Some pages also give a smaller maximum input (e.g. 922,000 for gpt-5.6-sol,
+  # 272,000 for gpt-5.4-mini); per the rule above it is not set here.
+  # Not listed:
+  #   - gpt-5, gpt-5-mini, gpt-5-nano, gpt-5-pro and their snapshots: deprecated,
+  #     shut down 2026-12-11 (days away when checked).
+  #   - gpt-5-codex, gpt-5.1-codex, gpt-5.1-codex-max, gpt-5.1-codex-mini,
+  #     gpt-5.2-codex and the gpt-5*-chat-latest aliases: shut down.
+  #   - gpt-5.6-cyber, gpt-5.5-cyber-preview: access-gated (Daybreak Red).
+  - match: "{gpt-5.6-sol,gpt-5.6}"
+    # The page: "The gpt-5.6 alias routes requests to GPT-5.6 Sol."
+    source: https://developers.openai.com/api/docs/models/gpt-5.6-sol
+    examples: ["gpt-5.6-sol", "gpt-5.6", "openai/gpt-5.6-sol"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1050000
+      max_output_tokens: 128000
+
+  - match: "gpt-5.6-terra"
+    source: https://developers.openai.com/api/docs/models/gpt-5.6-terra
+    examples: ["gpt-5.6-terra"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1050000
+      max_output_tokens: 128000
+
+  - match: "gpt-5.6-luna"
+    source: https://developers.openai.com/api/docs/models/gpt-5.6-luna
+    examples: ["gpt-5.6-luna"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1050000
+      max_output_tokens: 128000
+
+  # Responses API only.
+  - match: "{gpt-5.5-pro,gpt-5.5-pro-2026-04-23}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.5-pro
+    examples: ["gpt-5.5-pro", "gpt-5.5-pro-2026-04-23"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1050000
+      max_output_tokens: 128000
+
+  - match: "{gpt-5.5,gpt-5.5-2026-04-23}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.5
+    examples: ["gpt-5.5", "gpt-5.5-2026-04-23", "openai/gpt-5.5"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1050000
+      max_output_tokens: 128000
+
+  # Responses API only. The page does not list structured outputs.
+  - match: "{gpt-5.4-pro,gpt-5.4-pro-2026-03-05}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.4-pro
+    examples: ["gpt-5.4-pro", "gpt-5.4-pro-2026-03-05"]
+    capabilities:
+      vision: true
+      tools: true
+      reasoning: true
+      context_window: 1050000
+      max_output_tokens: 128000
+
+  - match: "{gpt-5.4-mini,gpt-5.4-mini-2026-03-17}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.4-mini
+    examples: ["gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 400000
+      max_output_tokens: 128000
+
+  # Deprecated 2026-10-01; gpt-5.4-nano and gpt-5.4-nano-2026-03-17 shut down 2027-04-01. Remove then.
+  - match: "{gpt-5.4-nano,gpt-5.4-nano-2026-03-17}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.4-nano
+    examples: ["gpt-5.4-nano", "gpt-5.4-nano-2026-03-17"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 400000
+      max_output_tokens: 128000
+
+  - match: "{gpt-5.4,gpt-5.4-2026-03-05}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.4
+    examples: ["gpt-5.4", "gpt-5.4-2026-03-05"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 1050000
+      max_output_tokens: 128000
+
+  # Responses API only. Deprecated 2026-10-01; shuts down 2027-04-01. No dated snapshot is published. Remove then.
+  - match: "gpt-5.3-codex"
+    source: https://developers.openai.com/api/docs/models/gpt-5.3-codex
+    examples: ["gpt-5.3-codex"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 400000
+      max_output_tokens: 128000
+
+  # Responses API only. The page does not list structured outputs.
+  - match: "{gpt-5.2-pro,gpt-5.2-pro-2025-12-11}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.2-pro
+    examples: ["gpt-5.2-pro", "gpt-5.2-pro-2025-12-11"]
+    capabilities:
+      vision: true
+      tools: true
+      reasoning: true
+      context_window: 400000
+      max_output_tokens: 128000
+
+  - match: "{gpt-5.2,gpt-5.2-2025-12-11}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.2
+    examples: ["gpt-5.2", "gpt-5.2-2025-12-11"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 400000
+      max_output_tokens: 128000
+
+  # Deprecated 2026-10-01; gpt-5.1 and gpt-5.1-2025-11-13 shut down 2027-04-01. Remove then.
+  - match: "{gpt-5.1,gpt-5.1-2025-11-13}"
+    source: https://developers.openai.com/api/docs/models/gpt-5.1
+    examples: ["gpt-5.1", "gpt-5.1-2025-11-13"]
+    capabilities:
+      vision: true
+      tools: true
+      structured_outputs: true
+      reasoning: true
+      context_window: 400000
+      max_output_tokens: 128000
+
   # Deprecated 2026-10-14; gpt-4.1-mini-2025-04-14 shuts down 2027-01-14 (https://developers.openai.com/api/docs/deprecations).
   # The dateless alias is not listed separately there; its model page marks it deprecated. Remove then.
   - match: "{gpt-4.1-mini,gpt-4.1-mini-2025-04-14}"

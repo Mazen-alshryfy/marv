@@ -379,6 +379,14 @@ assert.equal(timeUntil(new Date(Date.now() - 5000).toISOString()), "expired", "p
 const modelsHTML = renderModels();
 assert.ok(modelsHTML.includes('for="show-hidden"'), "show-hidden label must be linked via for='show-hidden'");
 assert.ok(modelsHTML.includes("maxin 65,536") || modelsHTML.includes("maxin 65536"), "capsCompact must render max_input_tokens: " + modelsHTML);
+// Table-filled values are marked and carry their rule and source in the title.
+assert.ok(modelsHTML.includes("maxout 128,000†") || modelsHTML.includes("maxout 128000†"), "table-filled value must be marked †: " + modelsHTML);
+assert.ok(modelsHTML.includes("rule claude-sonnet-5-5") && modelsHTML.includes("sonnet-5-5/overview"), "table value title must name rule and source: " + modelsHTML);
+assert.ok(modelsHTML.includes("from per-model config"), "config value title must name its source: " + modelsHTML);
+const gapsHTML = renderGaps();
+assert.ok(gapsHTML.includes("max_output_tokens from table"), "gaps view must mark table-filled attributes: " + gapsHTML);
+assert.ok(gapsHTML.includes('href="https://platform.claude.com/docs/en/models/sonnet-5-5/overview"'), "gaps view must link the rule source: " + gapsHTML);
+assert.equal(sourceLink("javascript:alert(1)"), "", "sourceLink must only link https URLs");
 
 // reRenderPaused must only pause for expanded rows when on the models tab.
 expanded.clear();

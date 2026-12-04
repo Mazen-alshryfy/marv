@@ -1188,6 +1188,12 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 			}
 		}
 	}
+	rec.CapabilityRejections = nil
+	for _, cr := range dec.CapabilityRejections {
+		rec.CapabilityRejections = append(rec.CapabilityRejections, telemetry.CapabilityRejection{
+			Target: cr.Target, Field: cr.Field, Detail: cr.Detail, Source: cr.Source,
+		})
+	}
 	rec.ClassifierModel = dec.ClassifierModel
 	rec.ClassifierChoice = dec.ClassifierChoice
 	rec.ClassifierError = dec.ClassifierError

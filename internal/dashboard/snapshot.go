@@ -91,7 +91,11 @@ func (d *Dashboard) buildState() *StateView {
 	}
 	for i := range models {
 		m := &models[i]
-		if m.Virtual || len(m.MissingAttrs) == 0 {
+		if m.Virtual {
+			continue
+		}
+		tableAttrs := tableFilledCapabilities(m.CapabilitySources)
+		if len(m.MissingAttrs) == 0 && len(tableAttrs) == 0 {
 			continue
 		}
 		gaps = append(gaps, ModelCapabilityGap{
@@ -99,6 +103,7 @@ func (d *Dashboard) buildState() *StateView {
 			Provider:     m.Provider,
 			ProviderType: provTypeByID[m.Provider],
 			MissingAttrs: m.MissingAttrs,
+			TableAttrs:   tableAttrs,
 		})
 	}
 
@@ -454,6 +459,8 @@ func modelViewFromEntry(e *catalog.ModelEntry, referenced map[string]struct{}, p
 		StatusReason: e.StatusReason,
 		Capabilities: e.Capabilities,
 		LastChecked:  timePtr(e.LastChecked),
+
+		CapabilitySources: e.CapSources,
 	}
 }
 
