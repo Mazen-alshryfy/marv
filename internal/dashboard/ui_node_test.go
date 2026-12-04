@@ -378,6 +378,12 @@ assert.equal(timeUntil(new Date(Date.now() - 5000).toISOString()), "expired", "p
 
 const modelsHTML = renderModels();
 assert.ok(modelsHTML.includes('for="show-hidden"'), "show-hidden label must be linked via for='show-hidden'");
+assert.ok(modelsHTML.includes('<div><b>LOCAL</b> = served by a <code>local: true</code> provider, data stays on-prem</div>'), "models legend must render LOCAL on its own line: " + modelsHTML);
+assert.ok(modelsHTML.includes('<div><b>LOCAL-CAPABLE</b> = a virtual model that still has a local candidate when the request carries <code>:local-only</code>; without that modifier it routes to its configured primary, which may be remote</div>'), "models legend must render LOCAL-CAPABLE on its own line: " + modelsHTML);
+assert.ok(modelsHTML.includes('<div><b>VIRTUAL</b> = composable virtual model</div>'), "models legend must render VIRTUAL on its own line: " + modelsHTML);
+assert.ok(modelsHTML.includes('<div><b>ALIASED</b> / <b>PASSTHROUGH</b> / <b>HEALTH-CHECKED</b> = why the model is listed</div>'), "models legend must render status labels on their own line: " + modelsHTML);
+assert.ok(modelsHTML.includes("<div><b>†</b> = capability value from marv's embedded capability table (hover a value for its source)</div>"), "models legend must render † on its own line: " + modelsHTML);
+assert.ok(modelsHTML.includes("<div>click a virtual model to expand its rendered routing rules.</div>"), "models legend must render expand hint on its own line: " + modelsHTML);
 assert.ok(modelsHTML.includes("maxin 65,536") || modelsHTML.includes("maxin 65536"), "capsCompact must render max_input_tokens: " + modelsHTML);
 // Table-filled values are marked and carry their rule and source in the title.
 assert.ok(modelsHTML.includes("maxout 128,000†") || modelsHTML.includes("maxout 128000†"), "table-filled value must be marked †: " + modelsHTML);
@@ -391,6 +397,10 @@ assert.ok(modelsHTML.includes("from <code>anthropic/claude-opus-5-5</code>"), "v
 assert.ok(modelsHTML.includes("capabilities_from: anthropic/claude-opus-5-5"), "expanded virtual model detail must include capabilities_from: " + modelsHTML);
 const gapsHTML = renderGaps();
 assert.ok(gapsHTML.includes("max_output_tokens from table"), "gaps view must mark table-filled attributes: " + gapsHTML);
+assert.ok(gapsHTML.includes("<div><b>manual</b> = never auto-discovered — only config.</div>"), "gaps legend must render manual on its own line: " + gapsHTML);
+assert.ok(gapsHTML.includes("<div><b>auto*</b> = marv discovers it from this server type when the server reports it (llama.cpp/strata <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); if still unknown the server likely does not report it, so define it manually.</div>"), "gaps legend must render auto* on its own line: " + gapsHTML);
+assert.ok(gapsHTML.includes("<div><b>from table</b> = value filled by the embedded capability table rule shown (nothing in config or discovery set it).</div>"), "gaps legend must render from table on its own line: " + gapsHTML);
+assert.ok(gapsHTML.includes("<div>Virtual models are not listed (they route fail-open).</div>"), "gaps legend must render final note on its own line: " + gapsHTML);
 assert.ok(gapsHTML.includes('href="https://platform.claude.com/docs/en/models/sonnet-5-5/overview"'), "gaps view must link the rule source: " + gapsHTML);
 assert.equal(sourceLink("javascript:alert(1)"), "", "sourceLink must only link https URLs");
 
