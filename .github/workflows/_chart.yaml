@@ -65,11 +65,13 @@ on:
         default: false
       helm-version:
         description: >-
-          Helm release to install. The single source of the version: the
-          install step below downloads this release and GPG-verifies it --
-          the signature comes from the GitHub release, the keys from the
-          KEYS file pinned at that same release tag -- and fails the job
-          if the tarball does not carry a good signature from one of them.
+          Helm release to install: a bare X.Y.Z semver (no leading `v`).
+          The single source of the version -- the install step below
+          downloads this release, GPG-verifies the tarball against the
+          release's signature using the keyring vendored at
+          .github/helm-release-keyring.asc, rejects revoked or expired
+          signing keys, and asserts the installed binary reports this
+          exact version.
         type: string
         required: false
         default: 4.3.2
@@ -118,29 +120,58 @@ jobs:
 
       # ------------------------------------------------------------------
       # Helm, version-pinned and byte-verified by the project's own
-      # signature. A pinned install beats the runner's drifting default, and
-      # an installer action would add third-party code to the chain without
-      # verifying anything. The runner image may ship a helm, but its version
-      # is whatever the image happens to carry this month -- and helm is what
-      # decides whether a chart version is legal and how it will later be
-      # ordered against other versions. That is not a thing to leave to the
-      # image.
+      # signature, against a trust root VENDORED IN THIS REPOSITORY.
+      # A pinned install beats the runner's drifting default, and an
+      # installer action would add third-party code to the chain without
+      # verifying anything. The runner image may ship a helm, but its
+      # version is whatever the image happens to carry this month -- and
+      # helm is what decides whether a chart version is legal and how it
+      # will later be ordered against other versions. That is not a thing
+      # to leave to the image.
       #
-      # The bytes: the tarball comes from get.helm.sh, and it must carry a
-      # GOOD GPG signature from a key listed in helm/helm's KEYS file at
-      # that release tag. The signature (.asc) is fetched from the GitHub
-      # release and KEYS from git content, so the bytes, the proof, and the
-      # key anchor all come from different places: a CDN compromise can serve
-      # poison plus a forged signature only if it can also forge a key that
-      # signed a public, reviewable tag of the helm repository. gpg runs
-      # against a throwaway keyring built from KEYS alone -- "good signature"
-      # means "signed by a key the project listed at that tag", which is the
-      # check, and the homedir's trustdb plays no part in it. That is the
-      # trade against the old design (a hand-copied sha256 plus a
-      # matching-version guard in this file): the pin was "these exact
-      # bytes", the check is "the project signed these bytes" -- and it is
-      # what lets Renovate move the helm-version default on its own, because
-      # no checksum lives in the repo any more for a bump to outlive.
+      # The check, and where each piece comes from:
+      #   * bytes:  the tarball, from get.helm.sh (the project's release
+      #     CDN -- CloudFront, fed by the project's release pipeline);
+      #   * proof:  the detached signature (.asc), from the helm/helm
+      #     GitHub release -- a different publisher and CDN for the proof;
+      #   * trust root: .github/helm-release-keyring.asc, vendored here
+      #     and exported from helm/helm's KEYS file at the pinned release
+      #     tag. NOT fetched at runtime: a compromise of either network
+      #     source (they share one trust domain -- helm/helm's GitHub, or
+      #     the CDN) cannot introduce a signing key, because gpg only
+      #     trusts keys reviewed into this file, and this file only moves
+      #     through a PR in this repository.
+      #
+      # gpg's exit status alone is NOT a sufficient check: --batch --verify
+      # also exits 0 for signatures made by REVOKED or EXPIRED keys. So the
+      # verification runs the documented machine interface (--status-fd)
+      # and requires GOODSIG and VALIDSIG while rejecting BADSIG, ERRSIG,
+      # REVKEYSIG, EXPKEYSIG and EXPSIG, then logs the signing key's
+      # fingerprint. Finally the installed binary must report v${HELM_VER-
+      # SION} itself: KEYS carries a decade of maintainer keys, so with-
+      # out that assert a validly-signed OLD release could be substituted
+      # (a version rollback) and still pass every byte check.
+      #
+      # What this does NOT do: check a git tag signature (KEYS is fetched
+      # over HTTPS as file content, nothing here validates a tag object),
+      # and it cannot see an upstream REVOCATION until the vendored key-
+      # ring is rotated. That rotation is deliberately rare and manual --
+      # helm/helm's KEYS has changed ~3 times in 5 years -- and when it
+      # happens (a maintainer key added or revoked upstream), re-export
+      # from the KEYS file at the pinned tag and open a PR:
+      #   tmp=$(mktemp -d); mkdir -m 0700 "$tmp/gnupg"
+      #   curl -sSL -o "$tmp/KEYS" "https://raw.githubusercontent.com/helm/helm/refs/tags/v<pin>/KEYS"
+      #   gpg --homedir "$tmp/gnupg" --batch --quiet --import "$tmp/KEYS"
+      #   gpg --homedir "$tmp/gnupg" --batch --quiet --export --armor \
+      #     > .github/helm-release-keyring.asc
+      #
+      # That is the trade against the old design (a hand-copied sha256 plus
+      # a matching-version guard in this file): the pin said "these exact
+      # bytes"; the check says "a key this repository trusts signed these
+      # exact bytes, and the binary claims the version it was asked for".
+      # It is what lets Renovate move the helm-version default on its own,
+      # because no checksum lives in the repo any more for a bump to
+      # outlive.
       #
       # amd64 only, matching the repo's platform policy.
       # ------------------------------------------------------------------
@@ -153,6 +184,15 @@ jobs:
             echo "::error::gpg is required to verify the helm release, but the runner image does not carry it"
             exit 1
           fi
+          # The deleted version guard used to validate the format for free;
+          # do it explicitly, so a wrong shape (a leading `v`, an empty
+          # string, anything path- or URL-shaped) fails here with a named
+          # reason instead of as an opaque 404 from three URLs and a weird
+          # local filename.
+          if ! printf '%s' "${HELM_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::helm-version must be a bare X.Y.Z semver (no leading v); got '${HELM_VERSION}'"
+            exit 1
+          fi
           case "$(uname -m)" in
             x86_64)
               arch=amd64 ;;
@@ -162,31 +202,53 @@ jobs:
           esac
           tarball="helm-v${HELM_VERSION}-linux-${arch}.tar.gz"
           tmp="$(mktemp -d)"
+          # --proto/--tlsv1.2: redirects may not downgrade to plaintext --
+          # the proof's integrity comes from gpg, but nothing should be
+          # negotiable in transit.
           curl --fail --silent --show-error --location \
+            --proto '=https' --tlsv1.2 \
             --retry 3 --retry-connrefused \
             -o "${tmp}/${tarball}" \
             "https://get.helm.sh/${tarball}"
           curl --fail --silent --show-error --location \
+            --proto '=https' --tlsv1.2 \
             --retry 3 --retry-connrefused \
             -o "${tmp}/${tarball}.asc" \
             "https://github.com/helm/helm/releases/download/v${HELM_VERSION}/${tarball}.asc"
-          curl --fail --silent --show-error --location \
-            --retry 3 --retry-connrefused \
-            -o "${tmp}/KEYS" \
-            "https://raw.githubusercontent.com/helm/helm/v${HELM_VERSION}/KEYS"
+          # 0700: gpg warns (twice, noisily) on group-readable homedirs.
           gnupg="${tmp}/gnupg"
-          mkdir -p "${gnupg}"
-          gpg --homedir "${gnupg}" --batch --import "${tmp}/KEYS" >/dev/null
-          if ! gpg --homedir "${gnupg}" --batch --verify \
-              "${tmp}/${tarball}.asc" "${tmp}/${tarball}"; then
-            echo "::error::The ${tarball} does not carry a good signature from a key listed in helm/helm's KEYS at v${HELM_VERSION}"
+          mkdir -m 0700 "${gnupg}"
+          gpg --homedir "${gnupg}" --batch --quiet \
+            --import .github/helm-release-keyring.asc
+          status="$(mktemp)"
+          rc=0
+          gpg --homedir "${gnupg}" --batch --status-fd 1 --verify -- \
+              "${tmp}/${tarball}.asc" "${tmp}/${tarball}" \
+            >"${status}" 2>/dev/null || rc=$?
+          if [ "${rc}" -ne 0 ] \
+              || ! grep -q '^\[GNUPG:\] GOODSIG' "${status}" \
+              || ! grep -q '^\[GNUPG:\] VALIDSIG ' "${status}" \
+              || grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|REVKEYSIG|EXPKEYSIG|EXPSIG)' "${status}"; then
+            echo "::error::helm signature verification failed for ${tarball} (gpg rc=${rc}; [GNUPG:] status log follows)"
+            cat "${status}"
             exit 1
           fi
+          echo "Signature verified. Signing key: $(sed -n 's/^\[GNUPG:\] VALIDSIG \([0-9A-F]\{40\}\) .*/\1/p' "${status}" | head -1)"
+          rm -f "${status}"
           mkdir -p "${HOME}/.local/bin"
           tar -xzf "${tmp}/${tarball}" -C "${tmp}"
           install -m 0755 "${tmp}/linux-${arch}/helm" "${HOME}/.local/bin/helm"
           rm -rf "${tmp}"
           echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          # The binary must claim the version that was asked for: every
+          # key in the vendored keyring signed real releases, so bytes +
+          # signature alone cannot tell a substituted (older) release from
+          # the one this job meant to run.
+          installed="$("${HOME}/.local/bin/helm" version --template='{{.Version}}')"
+          if [ "${installed}" != "v${HELM_VERSION}" ]; then
+            echo "::error::The installed helm reports ${installed}, expected v${HELM_VERSION}"
+            exit 1
+          fi
           "${HOME}/.local/bin/helm" version
 
       # ------------------------------------------------------------------
@@ -329,7 +391,7 @@ jobs:
             echo "- version packaged: \`${packaged}\`"
             echo "- pushed: \`${PUSHED}\` to \`oci://ghcr.io/mwpastore/charts\`"
             echo "- ALLOW_OFFMAIN: \`${OFFMAIN}\`"
-            echo "- helm: \`${HELM_VERSION}\` (checksum-pinned)"
+            echo "- helm: \`${HELM_VERSION}\` (signature-verified against the vendored keyring)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Kept short: this is a build artifact, and the registry is where a chart

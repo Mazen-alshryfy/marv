@@ -265,7 +265,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # shellcheck, pinned by version AND SHA-256 like helm. The
+      # shellcheck, pinned by version AND a hand-copied SHA-256. The
       # golang image does not ship it, and without it actionlint silently
       # skips the pass that checks every `run:` script -- the script refuses
       # to run in that state. Same pin as mise.toml, so local and CI lint

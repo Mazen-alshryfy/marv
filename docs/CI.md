@@ -137,7 +137,7 @@ affordances guarded by the `preflight` job:
 ## Pins
 
 Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
-`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` (4.2.4) is version-pinned in the `helm-version` input default; the tarball is GPG-verified at install time, against the signature published on the GitHub release with a keyring built from the project's KEYS file at that same release tag. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
+`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` is version-pinned in the `helm-version` input default; the tarball is GPG-verified at install time against the signature published on the GitHub release, trusting only the keyring vendored at `.github/helm-release-keyring.asc`, and the installed binary must report the pinned version. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
 and version-pinned in `mise.toml`; `scripts/lint.sh` refuses to run
 without it (actionlint otherwise skips `run:` scripts silently). It also
 fails unless every golang `image:`/`FROM` carries one identical digest; unless
@@ -164,6 +164,13 @@ than against an in-repo checksum. To move shellcheck:
   tarball (upstream publishes no checksum file; the release API's asset
   `digest` field is the cross-check). `scripts/lint.sh` checks that the two
   version strings agree.
+
+- **helm keyring**: `.github/helm-release-keyring.asc` is re-exported from
+  helm/helm's `KEYS` file at the pinned tag — the command is in the
+  `Install helm` step comment — when upstream adds or revokes a maintainer
+  key (about 3 times in 5 years), or when the expired and revoked keys in
+  it should finally age out. Until it is rotated, upstream revocations are
+  invisible to CI; expiry is enforced, from the vendored self-certifications.
 
 ## Dependency updates (Renovate)
 
@@ -196,7 +203,7 @@ go.mod's directive and mise's `go` to 1.26.0, in a scratch copy: one branch
 | action SHAs + `# vX.Y.Z` | Renovate, group `GitHub Actions` | `helpers:pinGitHubActionDigests` adds a SHA to any that lack one |
 | `golang` tag+digest (4 sites), `go` directive (go.mod) + `go` (mise.toml) | Renovate, group `golang toolchain` | one PR, because lint.sh refuses a split; the image's patch release and the two version strings come from different lookups, so lint.sh may hold the PR red until a later run brings the other half |
 | distroless `nonroot`, BuildKit `# syntax` | Renovate, group `base images` | distroless moves by digest only — `nonroot` is not a version |
-| `actionlint`, `govulncheck`, `x/tools` in `scripts/`, `helm` in `_chart.yaml` | Renovate, group `CI tool pins` | the first three are looked up and fetched through the module proxy, so the checksum DB verifies them; helm's tarball is GPG-verified at install time (signature from the GitHub release, keys from the KEYS file at the release tag), so no in-repo checksum can go stale. `minimumReleaseAge: 3 days`, like the Actions group, since the PR's own CI runs the new release |
+| `actionlint`, `govulncheck`, `x/tools` in `scripts/`, `helm` in `_chart.yaml` | Renovate, group `CI tool pins` | the first three are looked up and fetched through the module proxy, so the checksum DB verifies them; helm's tarball is GPG-verified at install time (signature from the GitHub release, keys from the keyring vendored at `.github/helm-release-keyring.asc`), so no in-repo checksum can go stale. `minimumReleaseAge: 3 days`, like the Actions group, since the PR's own CI runs the new release |
 | `shellcheck` 0.11.0 + sha256 | **hand**; Renovate lists new releases on the dashboard | Renovate cannot recompute a tarball digest; the pin is written twice (mise.toml + the `lint` job), the `mise` manager sees only one, and lint.sh fails if they disagree. See "Dashboard-only notice" below |
 
 ### Dashboard-only notice (shellcheck)
@@ -225,9 +232,9 @@ Measured with renovate 45.14.1: shellcheck is found by the `mise` manager as
 (`--platform=local` with `--dry-run=extract` and `--dry-run=lookup`; a local
 platform stops before branches are processed, so the Pending Approval listing
 itself is only visible on a real run). helm is found by the `custom.regex`
-manager in `_chart.yaml` as `helm/helm`, datasource `github-releases`, current
-`4.2.4`, in the full `--dry-run` -- and a new release there now opens an
-ordinary PR for the `helm-version` default.
+manager in `_chart.yaml` as `helm/helm`, datasource `github-releases`, in
+the full `--dry-run` -- and a new release there now opens an ordinary PR
+for the `helm-version` default.
 
 Nothing is automerged, and the whole config is scheduled `on monday` (UTC) —
 every group, a lone module major, anything else — with `prHourlyLimit: 0` so
