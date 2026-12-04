@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -341,8 +342,11 @@ func Validate(cfg *Config) error {
 				if strings.TrimSpace(cls.Name) == "" {
 					errs = append(errs, fmt.Errorf("%s: name is required", cCtx))
 				} else {
-					if cls.Name == "bail_out" {
-						errs = append(errs, fmt.Errorf("%s: class name 'bail_out' is reserved", cCtx))
+					if cls.Name == "bail_out" || cls.Name == "catch_all" {
+						errs = append(errs, fmt.Errorf("%s: class name %q is reserved", cCtx, cls.Name))
+					}
+					if strings.ContainsRune(cls.Name, '/') {
+						errs = append(errs, fmt.Errorf("%s: class name %q must not contain '/'", cCtx, cls.Name))
 					}
 					if _, dup := seenClassNames[cls.Name]; dup {
 						errs = append(errs, fmt.Errorf("%s: duplicate class name %q", cCtx, cls.Name))
@@ -369,9 +373,7 @@ func Validate(cfg *Config) error {
 	if err := validateDAG(vmIndex, cfg.Server.MaxNestingDepth); err != nil {
 		errs = append(errs, err)
 	}
-	if err := validateCapabilitiesCycles(vmIndex); err != nil {
-		errs = append(errs, err)
-	}
+	errs = append(errs, validateCapabilitiesCycles(vmIndex)...)
 
 	return errors.Join(errs...)
 }
@@ -713,43 +715,56 @@ func validateCapabilitiesFrom(
 	*errs = append(*errs, fmt.Errorf("virtual model %q: capabilities_from references unknown provider or virtual model %q", fullID, raw))
 }
 
-// validateCapabilitiesCycles detects cycles in the virtual model capability
-// inheritance graph (formed via default targets and/or explicit capabilities_from).
-func validateCapabilitiesCycles(vmIndex map[string]*VirtualModel) error {
-	// 0 = unvisited, 1 = on recursion stack, 2 = acyclic
-	state := make(map[string]int, len(vmIndex))
+// validateCapabilitiesCycles detects every cycle in the virtual model
+// capability inheritance graph (formed via default targets and/or explicit
+// capabilities_from). IDs are traversed in sorted order so reported cycle paths
+// are deterministic, and all independent cycles are accumulated into the
+// returned error slice.
+func validateCapabilitiesCycles(vmIndex map[string]*VirtualModel) []error {
+	ids := make([]string, 0, len(vmIndex))
+	for id := range vmIndex {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
 
-	var dfs func(node string, path []string) error
-	dfs = func(node string, path []string) error {
+	// 0 = unvisited, 1 = on recursion stack, 2 = finished
+	state := make(map[string]int, len(vmIndex))
+	var errs []error
+
+	var dfs func(node string, path []string)
+	dfs = func(node string, path []string) {
 		if state[node] == 1 {
-			cycle := append(append([]string(nil), path...), node)
-			return fmt.Errorf("capability inheritance cycle detected: %s", strings.Join(cycle, " -> "))
+			start := 0
+			for i, p := range path {
+				if p == node {
+					start = i
+					break
+				}
+			}
+			cycle := append(append([]string(nil), path[start:]...), node)
+			errs = append(errs, fmt.Errorf("virtual model %q: capability inheritance cycle detected: %s", node, strings.Join(cycle, " -> ")))
+			return
 		}
 		if state[node] == 2 {
-			return nil
+			return
 		}
 		state[node] = 1
 		path = append(path, node)
 		if vm := vmIndex[node]; vm != nil {
 			next := vm.ResolveCapabilitiesTarget()
 			if _, isVM := vmIndex[next]; isVM {
-				if err := dfs(next, path); err != nil {
-					return err
-				}
+				dfs(next, path)
 			}
 		}
 		state[node] = 2
-		return nil
 	}
 
-	for id := range vmIndex {
+	for _, id := range ids {
 		if state[id] == 0 {
-			if err := dfs(id, nil); err != nil {
-				return err
-			}
+			dfs(id, nil)
 		}
 	}
-	return nil
+	return errs
 }
 
 // knownDialect reports whether d is a wire dialect marv can speak to an upstream.

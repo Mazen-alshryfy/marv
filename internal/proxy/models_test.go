@@ -547,6 +547,22 @@ virtual_providers:
             signals: ["deep"]
             examples: ["design"]
             route: { target: local/large-model }
+      coder_manual:
+        type: complex
+        capabilities:
+          context_window: 100000
+          max_output_tokens: 16384
+        classifier: { target: local/opaque }
+        catch_all: { target: local/large-model }
+        classes:
+          - name: small
+            signals: ["short"]
+            examples: ["hi"]
+            route: { target: local/small-model }
+          - name: large
+            signals: ["deep"]
+            examples: ["design"]
+            route: { target: local/large-model }
       coder_override:
         type: complex
         capabilities_from: large
@@ -626,7 +642,8 @@ virtual_providers:
 		wantHasCaps bool
 	}{
 		{"virtual/coder", "262144", "32768", true},
-		{"virtual/coder_default", "65536", "8192", true},
+		{"virtual/coder_default", "null", "null", false},
+		{"virtual/coder_manual", "100000", "16384", true},
 		{"virtual/coder_override", "131072", "32768", true},
 		{"virtual/opaque_vm", "null", "null", false},
 	}

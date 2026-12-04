@@ -119,7 +119,7 @@ virtual_providers:
             route: { target: p2/large }
 `,
 			wantTarget: map[string]string{
-				"coder_default":   "p1/small",
+				"coder_default":   "",
 				"coder_class":     "p2/large",
 				"coder_catch_all": "p2/fallback",
 				"coder_canonical": "p2/external-ref",
@@ -223,6 +223,50 @@ virtual_providers:
 			wantSub: "must not be whitespace",
 		},
 		{
+			name: "complex class name containing slash",
+			yaml: baseVirtualCapsConfig() + `
+virtual_providers:
+  virtual:
+    models:
+      c:
+        type: complex
+        classifier: { target: p1/clf }
+        catch_all: { target: p2/fb }
+        classes:
+          - name: p1/small
+            signals: ["a"]
+            examples: ["b"]
+            route: { target: p1/s }
+          - name: large
+            signals: ["c"]
+            examples: ["d"]
+            route: { target: p2/l }
+`,
+			wantSub: "must not contain '/'",
+		},
+		{
+			name: "complex class name reserved catch_all",
+			yaml: baseVirtualCapsConfig() + `
+virtual_providers:
+  virtual:
+    models:
+      c:
+        type: complex
+        classifier: { target: p1/clf }
+        catch_all: { target: p2/fb }
+        classes:
+          - name: catch_all
+            signals: ["a"]
+            examples: ["b"]
+            route: { target: p1/s }
+          - name: large
+            signals: ["c"]
+            examples: ["d"]
+            route: { target: p2/l }
+`,
+			wantSub: `class name "catch_all" is reserved`,
+		},
+		{
 			name: "indirect capability inheritance cycle",
 			yaml: baseVirtualCapsConfig() + `
 virtual_providers:
@@ -237,7 +281,7 @@ virtual_providers:
         capabilities_from: virtual/a
         route: { target: p2/m2 }
 `,
-			wantSub: "capability inheritance cycle detected",
+			wantSub: `virtual model "virtual/a": capability inheritance cycle detected: virtual/a -> virtual/b -> virtual/a`,
 		},
 	}
 
@@ -290,7 +334,43 @@ virtual_providers:
 	}
 }
 
-func TestReferencedRealModelsIncludesCapabilitiesFrom(t *testing.T) {
+func TestCapabilityInheritanceCyclesAccumulatedDeterministically(t *testing.T) {
+	raw := baseVirtualCapsConfig() + `
+virtual_providers:
+  virtual:
+    models:
+      a:
+        type: simple
+        capabilities_from: virtual/b
+        route: { target: p1/m1 }
+      b:
+        type: simple
+        capabilities_from: virtual/a
+        route: { target: p2/m2 }
+      c:
+        type: simple
+        capabilities_from: virtual/d
+        route: { target: p1/m1 }
+      d:
+        type: simple
+        capabilities_from: virtual/c
+        route: { target: p2/m2 }
+`
+	want1 := `virtual model "virtual/a": capability inheritance cycle detected: virtual/a -> virtual/b -> virtual/a`
+	want2 := `virtual model "virtual/c": capability inheritance cycle detected: virtual/c -> virtual/d -> virtual/c`
+	for i := 0; i < 10; i++ {
+		_, err := Load([]byte(raw), LoadOptions{})
+		if err == nil {
+			t.Fatalf("run %d: expected cycle error, got nil", i)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, want1) || !strings.Contains(msg, want2) {
+			t.Fatalf("run %d: error must deterministically report both cycles:\ngot:  %s\nwant: %s\nand:  %s", i, msg, want1, want2)
+		}
+	}
+}
+
+func TestReferencedRealModelsExcludesCapsOnlyTarget(t *testing.T) {
 	raw := baseVirtualCapsConfig() + `
 virtual_providers:
   virtual:
@@ -308,8 +388,11 @@ virtual_providers:
 	for _, r := range cfg.ReferencedRealModels() {
 		refs[r.String()] = true
 	}
-	if !refs["p1/m1"] || !refs["p2/caps-only-model"] {
-		t.Fatalf("ReferencedRealModels = %v, want p1/m1 and p2/caps-only-model", refs)
+	if !refs["p1/m1"] {
+		t.Fatalf("ReferencedRealModels = %v, want routed target p1/m1", refs)
+	}
+	if refs["p2/caps-only-model"] {
+		t.Fatalf("ReferencedRealModels must not auto-enroll caps-only target p2/caps-only-model: %v", refs)
 	}
 }
 

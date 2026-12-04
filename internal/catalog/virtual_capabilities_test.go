@@ -1,10 +1,13 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/mwpastore/marv/internal/config"
@@ -77,6 +80,12 @@ virtual_providers:
           target: vllm/qwen3.8-27b
         capabilities:
           context_window: 131072
+      simple_widen_ctx:
+        type: simple
+        route:
+          target: vllm/qwen3.8-27b
+        capabilities:
+          context_window: 262144
       simple_override_out:
         type: simple
         route:
@@ -94,8 +103,29 @@ virtual_providers:
         capabilities_from: cloud/custom-large
         route:
           target: vllm/opaque-model
+      simple_caps_only_unrouted:
+        type: simple
+        capabilities_from: cloud/claude-sonnet-5-5
+        route:
+          target: vllm/opaque-model
       complex_default:
         type: complex
+        classifier: { target: vllm/opaque-model }
+        catch_all: { target: cloud/claude-haiku-4-5 }
+        classes:
+          - name: small
+            signals: ["s"]
+            examples: ["e"]
+            route: { target: vllm/qwen3.8-27b }
+          - name: large
+            signals: ["l"]
+            examples: ["e"]
+            route: { target: cloud/custom-large }
+      complex_manual_only:
+        type: complex
+        capabilities:
+          context_window: 100000
+          max_output_tokens: 16384
         classifier: { target: vllm/opaque-model }
         catch_all: { target: cloud/claude-haiku-4-5 }
         classes:
@@ -147,7 +177,9 @@ virtual_providers:
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	cat, err := New(cfg, nil)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	cat, err := New(cfg, logger)
 	if err != nil {
 		t.Fatalf("new catalog: %v", err)
 	}
@@ -184,14 +216,14 @@ virtual_providers:
 		t.Errorf("simple_opaque should keep nil caps/sources, got caps=%+v src=%+v", opaque.Capabilities, opaque.CapSources)
 	}
 
-	// 3. Overriding context_window on top of discovered vLLM drops mirrored max_input_tokens
-	//    so /v1/models max_input_tokens reflects 131072 rather than stale 163840.
+	// 3. Narrowing context_window below inherited discovered max_input_tokens drops
+	//    the now-impossible inherited max_input_tokens so /v1/models reflects 131072.
 	overCtx, _ := cat.Get("virtual/simple_override_ctx")
 	if overCtx.Capabilities == nil || overCtx.Capabilities.ContextWindow == nil || *overCtx.Capabilities.ContextWindow != 131072 {
 		t.Fatalf("simple_override_ctx ContextWindow = %+v, want 131072", overCtx.Capabilities)
 	}
 	if overCtx.Capabilities.MaxInputTokens != nil {
-		t.Errorf("simple_override_ctx should drop stale mirrored MaxInputTokens, got %d", *overCtx.Capabilities.MaxInputTokens)
+		t.Errorf("simple_override_ctx should drop stale MaxInputTokens > ContextWindow, got %d", *overCtx.Capabilities.MaxInputTokens)
 	}
 	if _, has := overCtx.CapSources["max_input_tokens"]; has {
 		t.Errorf("dropped max_input_tokens must not remain in CapSources: %+v", overCtx.CapSources)
@@ -201,6 +233,28 @@ virtual_providers:
 	}
 	if overCtx.CapSources["context_window"].Kind != config.SourceModelConfig {
 		t.Errorf("overridden context_window provenance = %+v, want model_config", overCtx.CapSources["context_window"])
+	}
+
+	// 3b. Widening context_window above inherited discovered max_input_tokens keeps
+	//     the known inherited max_input_tokens (does not discard it) and emits a
+	//     deduplicated warning log.
+	widenCtx, _ := cat.Get("virtual/simple_widen_ctx")
+	if widenCtx.Capabilities == nil || widenCtx.Capabilities.ContextWindow == nil || *widenCtx.Capabilities.ContextWindow != 262144 {
+		t.Fatalf("simple_widen_ctx ContextWindow = %+v, want 262144", widenCtx.Capabilities)
+	}
+	if widenCtx.Capabilities.MaxInputTokens == nil || *widenCtx.Capabilities.MaxInputTokens != 163840 {
+		t.Errorf("widening context_window must preserve inherited MaxInputTokens=163840, got %+v", widenCtx.Capabilities.MaxInputTokens)
+	}
+	if widenCtx.CapSources["max_input_tokens"].Kind != config.SourceDiscovery {
+		t.Errorf("simple_widen_ctx max_input_tokens source = %+v, want discovery", widenCtx.CapSources["max_input_tokens"])
+	}
+	cat.RefreshAll(context.Background()) // second refresh must not duplicate warning
+	warnCount := strings.Count(logBuf.String(), "virtual_model=virtual/simple_widen_ctx")
+	if warnCount != 1 {
+		t.Errorf("expected exactly 1 deduplicated warn log for simple_widen_ctx, got %d:\n%s", warnCount, logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "virtual_model=virtual/simple_override_ctx") {
+		t.Errorf("narrowing override must not trigger exceed warning:\n%s", logBuf.String())
 	}
 
 	// 4. Overriding only max_output_tokens keeps discovered context_window and max_input_tokens.
@@ -239,11 +293,32 @@ virtual_providers:
 		t.Errorf("simple_explicit_from = %+v", expl)
 	}
 
-	// 7. Complex virtual model defaults to classes[0].route.target.
+	// 6b. Caps-only real target (not routed, exposed, or discovered) still resolves
+	//     embedded-table / config capabilities without synthesizing a catalog entry.
+	capsOnly, _ := cat.Get("virtual/simple_caps_only_unrouted")
+	if capsOnly.CapabilitiesFrom != "cloud/claude-sonnet-5-5" ||
+		capsOnly.Capabilities == nil || capsOnly.Capabilities.MaxOutputTokens == nil || *capsOnly.Capabilities.MaxOutputTokens != 128000 ||
+		capsOnly.CapSources["max_output_tokens"].Kind != config.SourceEmbeddedTable {
+		t.Errorf("simple_caps_only_unrouted = %+v", capsOnly)
+	}
+	if _, tracked := cat.Get("cloud/claude-sonnet-5-5"); tracked {
+		t.Errorf("caps-only real target cloud/claude-sonnet-5-5 must not be auto-enrolled into catalog.models")
+	}
+
+	// 7. Complex virtual model without capabilities_from does NOT inherit classes[0]
+	//    (keeps nil capabilities until operator opts in).
 	cDef, _ := cat.Get("virtual/complex_default")
-	if cDef.CapabilitiesFrom != "vllm/qwen3.8-27b" ||
-		cDef.Capabilities == nil || *cDef.Capabilities.ContextWindow != 163840 {
-		t.Errorf("complex_default = %+v", cDef)
+	if cDef.CapabilitiesFrom != "" || cDef.Capabilities != nil || cDef.CapSources != nil {
+		t.Errorf("complex_default without capabilities_from should keep empty/nil caps, got %+v", cDef)
+	}
+
+	// 7b. Complex virtual model without capabilities_from but with manual capabilities
+	//     publishes only its declared capabilities (attributed to model_config).
+	cManual, _ := cat.Get("virtual/complex_manual_only")
+	if cManual.CapabilitiesFrom != "" ||
+		cManual.Capabilities == nil || *cManual.Capabilities.ContextWindow != 100000 || *cManual.Capabilities.MaxOutputTokens != 16384 ||
+		cManual.CapSources["context_window"].Kind != config.SourceModelConfig {
+		t.Errorf("complex_manual_only = %+v", cManual)
 	}
 
 	// 8. Complex virtual model with capabilities_from: large inherits from class "large".
@@ -278,11 +353,11 @@ virtual_providers:
 
 	// 11. Control-plane ApplyConfig updating a class target refreshes the virtual model's caps.
 	nextCfg := cfg.Clone()
-	nextCfg.VirtualProviders["virtual"].Models["complex_default"].Classes[0].Route.Target = "cloud/custom-large"
+	nextCfg.VirtualProviders["virtual"].Models["complex_from_class"].Classes[1].Route.Target = "vllm/qwen3.8-27b"
 	cat.ApplyConfig(nextCfg)
-	cDefAfter, _ := cat.Get("virtual/complex_default")
-	if cDefAfter.CapabilitiesFrom != "cloud/custom-large" ||
-		cDefAfter.Capabilities == nil || *cDefAfter.Capabilities.ContextWindow != 262144 {
-		t.Errorf("complex_default after ApplyConfig = %+v", cDefAfter)
+	cClassAfter, _ := cat.Get("virtual/complex_from_class")
+	if cClassAfter.CapabilitiesFrom != "vllm/qwen3.8-27b" ||
+		cClassAfter.Capabilities == nil || *cClassAfter.Capabilities.ContextWindow != 163840 {
+		t.Errorf("complex_from_class after ApplyConfig = %+v", cClassAfter)
 	}
 }
