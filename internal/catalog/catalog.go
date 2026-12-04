@@ -1245,14 +1245,16 @@ func parsePromSampleLine(line string) (name string, val float64, ok bool) {
 	return name, f, true
 }
 
+// parseModelsResponse decodes a /v1/models-shaped list from any upstream marv
+// polls. The entry union and the lenient, per-field decoding rules live in
+// vendor_model_lists.go (issue #34): optional vendor metadata may never fail
+// discovery, so a foreign shape under these keys degrades one field, not the
+// provider. vLLM's max_model_len keeps its original strictly typed decode.
 func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {
 	var envelope struct {
-		Data []struct {
-			ID          string `json:"id"`
-			MaxModelLen int    `json:"max_model_len"` // vLLM field
-		} `json:"data"`
-		HasMore bool   `json:"has_more"`
-		LastID  string `json:"last_id"`
+		Data    []modelListEntry `json:"data"`
+		HasMore bool             `json:"has_more"`
+		LastID  string           `json:"last_id"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, false, "", err
@@ -1262,14 +1264,9 @@ func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMo
 		if item.ID == "" {
 			continue
 		}
-		var caps *config.Capabilities
-		if item.MaxModelLen > 0 {
-			n := item.MaxModelLen
-			caps = &config.Capabilities{ContextWindow: &n, MaxInputTokens: &n}
-		}
 		out[item.ID] = &discoveredModel{
 			upstreamID:   item.ID,
-			capabilities: caps,
+			capabilities: vendorEntryCaps(item),
 		}
 		lastID = item.ID
 	}
