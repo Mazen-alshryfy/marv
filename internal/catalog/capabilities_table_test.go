@@ -335,7 +335,7 @@ server:
   allow_anonymous: true
 providers:
   cloud:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     keys: [sk-test]
     embedded_capabilities: false

@@ -75,7 +75,7 @@ providers:
     keys: ["vllm-secret"]
     discover: true
   anthropic:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     local: false
     base_url: ` + cloudSrv.URL + `

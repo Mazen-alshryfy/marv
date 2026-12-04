@@ -86,7 +86,7 @@ server:
   allow_anonymous: true
 providers:
   ts:
-    type: typesafe
+    type: typesafe-compatible
     base_url: ` + ts.srv.URL + `
     keys: ["ts-secret"]
   chat:
@@ -125,7 +125,7 @@ virtual_providers:
 		t.Fatalf("load config: %v", err)
 	}
 	if p := cfg.Providers["ts"]; p.Dialect != config.DialectTypeSafe || len(p.Dialects) != 1 {
-		t.Fatalf("type typesafe should default to the typesafe dialect alone, got %q %v", p.Dialect, p.Dialects)
+		t.Fatalf("type typesafe-compatible should default to the typesafe dialect alone, got %q %v", p.Dialect, p.Dialects)
 	}
 	cat, err := catalog.New(cfg, nil)
 	if err != nil {

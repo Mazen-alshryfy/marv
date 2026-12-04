@@ -195,7 +195,7 @@ server:
   allow_anonymous: true
 providers:
   anth:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: `+up.URL+`
     keys: ["k"]
@@ -386,7 +386,7 @@ server:
   admin_key: a
 providers:
   cloud:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     local: false
     base_url: `+cloud.URL+`
@@ -461,7 +461,7 @@ server:
   admin_key: a
 providers:
   anth:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: `+up.URL+`
     keys: ["k"]
@@ -509,7 +509,7 @@ sessions:
   enabled: true
 providers:
   anth:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: `+up.URL+`
     keys: ["k"]
@@ -617,19 +617,19 @@ server:
   allow_anonymous: true
 providers:
   p1:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: `+up.URL+`
     keys: ["k-secret-one"]
     passthrough: ["m"]
   p2:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: `+up.URL+`
     keys: ["k-secret-two"]
     passthrough: ["m"]
   p3:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: `+up.URL+`
     keys: ["k-secret-three"]

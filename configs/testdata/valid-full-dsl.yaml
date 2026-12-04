@@ -58,7 +58,7 @@ circuit_breakers:
 
 providers:
   anthropic:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     local: false
     keys:

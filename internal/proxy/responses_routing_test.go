@@ -154,7 +154,7 @@ providers:
     keys: ["k"]
     passthrough: ["m"]
   anth:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: ` + h.anth.srv.URL + `
     keys: ["k"]

@@ -559,6 +559,21 @@ func (p *ProviderConfig) Speaks(dialect string) bool {
 // or Anthropic request to a provider of this dialect; marv uses it for classification.
 const DialectTypeSafe = "typesafe"
 
+// Provider types that select a dialect and a default base_url. They are named
+// "<vendor>-compatible" because any server speaking that vendor's API qualifies; set
+// base_url for one that is not the vendor's own.
+const (
+	TypeAnthropicCompatible = "anthropic-compatible" // dialect anthropic, https://api.anthropic.com
+	TypeTypeSafeCompatible  = "typesafe-compatible"  // dialect typesafe, https://api.typesafe.ai
+)
+
+// renamedProviderTypes maps a provider type that no longer exists to its replacement. The
+// old names would otherwise load as an untyped OpenAI-dialect provider, so they are refused.
+var renamedProviderTypes = map[string]string{
+	"anthropic": TypeAnthropicCompatible,
+	"typesafe":  TypeTypeSafeCompatible,
+}
+
 // Upstream auth header styles accepted in dialect_auth.
 const (
 	AuthStyleBearer  = "bearer"

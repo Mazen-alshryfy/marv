@@ -37,7 +37,7 @@ func usageTestConfig(oaiURL, anthURL string) string {
 	return usageTestYAML1 + oaiURL + `
     passthrough: ["m"]
   anth:
-    type: anthropic
+    type: anthropic-compatible
     base_url: ` + anthURL + `
     keys: ["k"]
     passthrough: ["c"]

@@ -112,7 +112,7 @@ providers:
     base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    type: anthropic
+    type: anthropic-compatible
     base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
@@ -148,12 +148,12 @@ server:
   allow_anonymous: true
 providers:
   failing:
-    type: anthropic
+    type: anthropic-compatible
     base_url: `+failing.URL+`
     keys: ["k"]
     passthrough: ["c"]
   late:
-    type: anthropic
+    type: anthropic-compatible
     base_url: `+lateFail.URL+`
     keys: ["k"]
     passthrough: ["c"]
@@ -200,7 +200,7 @@ providers:
     base_url: `+oai.URL+`
     passthrough: ["m"]
   anth:
-    type: anthropic
+    type: anthropic-compatible
     base_url: `+anth.URL+`
     keys: ["k"]
     passthrough: ["c"]
@@ -348,12 +348,12 @@ server:
     ttft_per_1k_tokens: 0ms
 providers:
   stall:
-    type: anthropic
+    type: anthropic-compatible
     base_url: `+stall.URL+`
     keys: ["k"]
     passthrough: ["c"]
   hangup:
-    type: anthropic
+    type: anthropic-compatible
     base_url: `+hangup.URL+`
     keys: ["k"]
     passthrough: ["c"]

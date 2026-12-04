@@ -42,7 +42,7 @@ providers:
     # but IS referenced by `virtual/reviewer` -> auto-enrolled in health checks (§2.2).
 
   anthropic:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     local: false
     keys:
@@ -50,12 +50,12 @@ providers:
     passthrough:
       - claude-*-5-5
 
-  # TypeSafe is not a chat API: `type: typesafe` selects its own dialect (GET /v1/models
+  # TypeSafe is not a chat API: `type: typesafe-compatible` selects its own dialect (GET /v1/models
   # listing `models[].name`, and POST /v1/systemone answering choice questions). marv uses
   # it only as a classifier; an OpenAI or Anthropic request is never routed to it, so it
   # needs no `passthrough`. base_url defaults to https://api.typesafe.ai.
   typesafe:
-    type: typesafe
+    type: typesafe-compatible
     local: false
     keys:
       - ${env.TYPESAFE_API_KEY}

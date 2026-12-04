@@ -78,6 +78,9 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("provider %q must not be empty", id))
 			continue
 		}
+		if to, ok := renamedProviderTypes[p.Type]; ok {
+			errs = append(errs, fmt.Errorf("provider %q: type %q was renamed to %q", id, p.Type, to))
+		}
 		if !knownDialect(p.Dialect) {
 			errs = append(errs, fmt.Errorf("provider %q: unsupported dialect %q (expected 'openai', 'anthropic' or 'typesafe')", id, p.Dialect))
 		}
