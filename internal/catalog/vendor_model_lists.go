@@ -149,7 +149,19 @@ type openRouterReasoning struct {
 }
 
 // vendorEntryCaps maps one list entry's stated vendor metadata into
-// capabilities, leaving every field nil unless positively stated:
+// capabilities, leaving every field nil unless positively stated.
+//
+// The window and input maximum always come from exactly ONE stated source,
+// resolved in a fixed precedence that governs all three of them —
+// max_model_len > Anthropic max_input_tokens > OpenRouter context_length
+// (first stated wins; the pair is set together or not at all, and an
+// unusable higher-ranked value falls through rather than blocking the next)
+// — so one entry never mixes two sources into one limit pair. On hosts
+// without max_model_len a bare context_length often means the TRAINED context
+// rather than the served window, which is why the more specific figures win.
+// The bullets below describe each source's mapping once it has won that
+// resolution; the output cap (max_tokens) is its own concept and maps
+// independently of the window source.
 //
 //   - vLLM max_model_len -> ContextWindow + MaxInputTokens (a local server's
 //     served window IS its input maximum);
@@ -161,11 +173,7 @@ type openRouterReasoning struct {
 //   - Anthropic capabilities.image_input / structured_outputs / thinking
 //     .supported -> Vision / StructuredOutputs / Reasoning; capabilities.effort
 //     per-level flags (gated on effort.supported) -> ThinkingLevels;
-//   - OpenRouter top-level context_length -> ContextWindow ONLY. The window
-//     and input maximum always come from ONE stated source, resolved in the
-//     fixed order max_model_len > Anthropic max_input_tokens > OpenRouter
-//     context_length (first stated wins; the pair is set together or not at
-//     all), so one entry never mixes two sources into one limit pair.
+//   - OpenRouter top-level context_length -> ContextWindow ONLY.
 //     top_provider.max_completion_tokens is deliberately NOT mapped: it
 //     describes a single endpoint whose fan-out marv does not see, and 124 of
 //     474 live entries carry a value synthesized as exactly 0.9 x the window —
