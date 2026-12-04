@@ -157,7 +157,7 @@ routing:
 
     - name: suffix-review
       scope: all
-      when: 'model.matches("\\breview$")'
+      when: 'model.matches(r"\breview$")'
       target: virtual/review
 
   catch_all: virtual/router-root

@@ -98,7 +98,7 @@
 
 ### 2.5 Top-Level Routing Rules & Catch-All
 - **CEL Routing Rules**: Ordered list of top-level routing rules (first match wins) evaluated via CEL (`github.com/google/cel-go`), scoped globally (`all`) or to a subset of virtual keys.
-  - Example: `model.matches("\\breview$")` -> `virtual/reviewer`.
+  - Example: `model.matches(r"\breview$")` -> `virtual/reviewer`.
 - **Top-Level `catch_all`**: Optional default target (e.g., `virtual/coder`) that applies **only** when no routing rule matched **and** the requested model is **not** an explicitly known model (discovered, passed-through, aliased, or virtual). This ensures direct requests to known models like `anthropic/claude-opus-5-5` or `virtual/large` are never hijacked by the default catch-all.
 
 ### 2.6 Virtual Models & Virtual Model Providers

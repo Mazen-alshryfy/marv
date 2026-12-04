@@ -80,6 +80,53 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 		t.Fatalf("unexpected review decision: %+v %+v", dec, dec.Candidates)
 	}
 
+	// Verify word-boundary semantics (\b) on every regex routing rule in real-world.yaml
+	// (positive matches at start-of-string and after non-word separators, plus negative
+	// cases where letters precede the suffix or follow it).
+	wordBoundaryCases := []struct {
+		model    string
+		wantRule string // "" means must NOT match any rule (falls through to catch_all)
+	}{
+		// route-reviewer: r"\breview$"
+		{model: "review", wantRule: "route-reviewer"},
+		{model: "code-review", wantRule: "route-reviewer"},
+		{model: "team/review", wantRule: "route-reviewer"},
+		{model: "preview", wantRule: ""},
+		{model: "codereview", wantRule: ""},
+		{model: "review-v2", wantRule: ""},
+		// route-small: r"\bsm(?:al|o)l$"
+		{model: "small", wantRule: "route-small"},
+		{model: "smol", wantRule: "route-small"},
+		{model: "my-small", wantRule: "route-small"},
+		{model: "my/smol", wantRule: "route-small"},
+		{model: "xsmall", wantRule: ""},
+		{model: "verysmol", wantRule: ""},
+		{model: "small-v2", wantRule: ""},
+		// route-system-one: r"\bs(?:ystem)?-?(?:1|one)$"
+		{model: "s1", wantRule: "route-system-one"},
+		{model: "system-1", wantRule: "route-system-one"},
+		{model: "system-one", wantRule: "route-system-one"},
+		{model: "my/systemone", wantRule: "route-system-one"},
+		{model: "foo-s-one", wantRule: "route-system-one"},
+		{model: "xs1", wantRule: ""},
+		{model: "mysystem1", wantRule: ""},
+		{model: "system-1-fast", wantRule: ""},
+	}
+	for _, tc := range wordBoundaryCases {
+		t.Run("word-boundary/"+tc.model, func(t *testing.T) {
+			got, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: tc.model})
+			if err != nil {
+				t.Fatalf("route %q: %v", tc.model, err)
+			}
+			if got.MatchedRule != tc.wantRule {
+				t.Fatalf("model %q: MatchedRule = %q, want %q (UsedTopCatchAll=%v)", tc.model, got.MatchedRule, tc.wantRule, got.UsedTopCatchAll)
+			}
+			if tc.wantRule == "" && !got.UsedTopCatchAll {
+				t.Fatalf("model %q: expected fallthrough to catch_all, got %+v", tc.model, got)
+			}
+		})
+	}
+
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "anthropic/claude-sonnet-5-5"})
 	if err != nil {
 		t.Fatalf("route direct anthropic: %v", err)

@@ -209,17 +209,17 @@ routing:
   rules:
     - name: route-system-one
       scope: all
-      when: 'model.matches("\\bs(?:ystem)?-?(?:1|one)$")'
+      when: 'model.matches(r"\bs(?:ystem)?-?(?:1|one)$")'
       target: typesafe/jev-latest
 
     - name: route-reviewer
       scope: all
-      when: 'model.matches("\\breview$")'
+      when: 'model.matches(r"\breview$")'
       target: virtual/reviewer
 
     - name: route-small
       scope: all
-      when: 'model.matches("\\bsm(?:al|o)l$")'
+      when: 'model.matches(r"\bsm(?:al|o)l$")'
       target: virtual/small
 
   catch_all: virtual/coder
