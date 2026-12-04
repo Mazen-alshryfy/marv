@@ -29,7 +29,7 @@ runs. Plain bash, no task runner to install.
 
 Everything is `runs-on: shire` — the marv scale set
 (`homelab k8s/gitops/ci-marv/runners.yaml`), `maxRunners: 2`, containers mode
-(dind) — with two deliberate exceptions:
+(dind) — with two deliberate exceptions (plus `fork-pr`, below):
 
 - `cancel-superseded` (in `ci.yaml`) runs hosted on `ubuntu-24.04`: its whole
   job is cancelling PR runs that may be holding both shire slots, so it must
@@ -39,6 +39,15 @@ Everything is `runs-on: shire` — the marv scale set
   needs a C compiler the bare runner lacks. Layer pulls go through the scale
   set's registry mirror (`homelab gitops/registry-mirror`), so the image is
   not a cold Docker Hub pull.
+
+Pull requests from forks never reach shire. `changes` and `ci` are both
+conditioned on the PR head living in this repository, and every job that
+touches a PR head hangs off `changes`, so on a fork PR the whole suite skips
+and the hosted `fork-pr` job fails with an explanation instead (failing, so
+that an untested PR is not green). To get a CI result for a fork's change, a
+maintainer reviews it and pushes it to a branch here. A new job that runs on
+`pull_request` must either gate on a `needs.changes.outputs.*` value (empty when
+`changes` is skipped) or carry the same condition itself.
 
 `runs-on:` is always a literal, never an input default: Renovate's
 `github-actions` manager only reads `jobs.<id>.runs-on`.

@@ -53,9 +53,18 @@ jobs:
   # Filtering here rather than with top-level `paths-ignore` matters for
   # branch protection: a skipped *job* still reports a conclusion, a skipped
   # *workflow* reports nothing at all and would block the PR forever.
+  #
+  # Fork guard. shire is a self-hosted scale set, and a pull request from a
+  # fork is code nobody here has read. This job is the root of every job that
+  # touches a PR head, so skipping it on a fork PR leaves all of their
+  # `needs.changes.outputs.*` conditions empty and they skip with it; the `ci`
+  # gate carries the same condition because it is `always()`. `fork-pr` below
+  # is what a fork PR gets instead. `head.repo` is null once a fork has been
+  # deleted, which compares unequal and is treated as a fork.
   # ------------------------------------------------------------------------
   changes:
     name: Detect changes
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: shire
     timeout-minutes: 5
     permissions:
@@ -455,6 +464,27 @@ jobs:
       allow-offmain: ${{ github.ref != 'refs/heads/main' }}
 
   # ------------------------------------------------------------------------
+  # What a fork PR gets instead of CI: one hosted job that fails and says why.
+  # Failing is deliberate. With `changes` and `ci` skipped, the run would
+  # otherwise end green without having built or tested anything, and a skipped
+  # required check satisfies branch protection. No checkout, no PR code, and a
+  # read-only token; hosted because nothing from a fork may reach shire.
+  # ------------------------------------------------------------------------
+  fork-pr:
+    name: Fork PR (CI not run)
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Explain
+        run: |
+          echo "::error::CI does not run for pull requests from forks: the runners are self-hosted. A maintainer has to review the change and push it to a branch in this repository to get a CI result."
+          exit 1
+
+  # ------------------------------------------------------------------------
   # Single required status check. Because the jobs above are conditional, a
   # branch protection rule that named them individually would hang on a
   # docs-only PR. This job always runs and fails if anything it depends on
@@ -466,7 +496,11 @@ jobs:
   ci:
     name: CI
     # always() is correct here: this job must still report on a cancelled run.
-    if: always()
+    # The second clause is the fork guard (see `changes`): without it always()
+    # would put a fork PR on shire.
+    if: >-
+      always()
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     needs:
       - changes
       - build-test
