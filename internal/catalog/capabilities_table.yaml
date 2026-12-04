@@ -18,7 +18,9 @@
 #     one number. Open-weights rows carry no limits: they depend on how the
 #     model is served, so they come from discovery or config;
 #   - `vision: false` appears only where the source lists text-only input;
-#   - max_input_tokens is never set here (the vendors publish one context window).
+#   - max_input_tokens is set only where the vendor's source publishes a maximum
+#     input separately from the context window (never derived, e.g. as context
+#     minus output, and never carried over from a sibling model).
 #
 # Precedence in catalog.resolveCaps (lowest -> highest):
 #   1. This offline embedded table (looked up by the upstream model ID only,
@@ -226,8 +228,9 @@ models:
   # These models take max_completion_tokens on Chat Completions (and
   # max_output_tokens on Responses); marv reads either as the requested output
   # and checks it against max_output_tokens, OpenAI's "max output tokens".
-  # Some pages also give a smaller maximum input (e.g. 922,000 for gpt-5.6-sol,
-  # 272,000 for gpt-5.4-mini); per the rule above it is not set here.
+  # max_input_tokens is set only on rows whose page states "Maximum input
+  # tokens" (gpt-5.6-sol/-terra/-luna, gpt-5.4-mini, gpt-5.4-nano, gpt-5.3-codex);
+  # the other GPT-5 pages give no separate figure.
   # Not listed:
   #   - gpt-5, gpt-5-mini, gpt-5-nano, gpt-5-pro and their snapshots: deprecated,
   #     shut down 2026-12-11 (days away when checked).
@@ -244,6 +247,7 @@ models:
       structured_outputs: true
       reasoning: true
       context_window: 1050000
+      max_input_tokens: 922000
       max_output_tokens: 128000
 
   - match: "gpt-5.6-terra"
@@ -255,6 +259,7 @@ models:
       structured_outputs: true
       reasoning: true
       context_window: 1050000
+      max_input_tokens: 922000
       max_output_tokens: 128000
 
   - match: "gpt-5.6-luna"
@@ -266,6 +271,7 @@ models:
       structured_outputs: true
       reasoning: true
       context_window: 1050000
+      max_input_tokens: 922000
       max_output_tokens: 128000
 
   # Responses API only.
@@ -311,6 +317,7 @@ models:
       structured_outputs: true
       reasoning: true
       context_window: 400000
+      max_input_tokens: 272000
       max_output_tokens: 128000
 
   # Deprecated 2026-10-01; gpt-5.4-nano and gpt-5.4-nano-2026-03-17 shut down 2027-04-01. Remove then.
@@ -323,6 +330,7 @@ models:
       structured_outputs: true
       reasoning: true
       context_window: 400000
+      max_input_tokens: 272000
       max_output_tokens: 128000
 
   - match: "{gpt-5.4,gpt-5.4-2026-03-05}"
@@ -346,6 +354,7 @@ models:
       structured_outputs: true
       reasoning: true
       context_window: 400000
+      max_input_tokens: 272000
       max_output_tokens: 128000
 
   # Responses API only. The page does not list structured outputs.

@@ -160,8 +160,10 @@ func TestEmbeddedCapabilitiesRuleExamplesSelectTheirRule(t *testing.T) {
 				t.Errorf("example %q of rule %d %q selected %s (index %d)", ex, i, rule.Match, name, got)
 			}
 		}
-		if rule.Capabilities.MaxInputTokens != nil {
-			t.Errorf("rule %q sets max_input_tokens; the table publishes context_window only", rule.Match)
+		// max_input_tokens appears only where the vendor publishes it next to a
+		// larger context window (see the table header).
+		if c := rule.Capabilities; c.MaxInputTokens != nil && (c.ContextWindow == nil || *c.MaxInputTokens >= *c.ContextWindow) {
+			t.Errorf("rule %q sets max_input_tokens without a larger context_window", rule.Match)
 		}
 	}
 }
@@ -405,19 +407,20 @@ func TestEmbeddedCapabilitiesGPT5Limits(t *testing.T) {
 		id         string
 		ctx        int
 		structured bool // the page lists structured outputs
+		maxIn      int  // the page's "Maximum input tokens", 0 when it states none
 	}{
-		{"gpt-5.6-sol", 1050000, true}, {"gpt-5.6", 1050000, true}, {"openai/gpt-5.6-sol", 1050000, true},
-		{"gpt-5.6-terra", 1050000, true}, {"gpt-5.6-luna", 1050000, true},
-		{"gpt-5.5", 1050000, true}, {"gpt-5.5-2026-04-23", 1050000, true},
-		{"gpt-5.5-pro", 1050000, true}, {"gpt-5.5-pro-2026-04-23", 1050000, true},
-		{"gpt-5.4", 1050000, true}, {"gpt-5.4-2026-03-05", 1050000, true},
-		{"gpt-5.4-pro", 1050000, false}, {"gpt-5.4-pro-2026-03-05", 1050000, false},
-		{"gpt-5.4-mini", 400000, true}, {"gpt-5.4-mini-2026-03-17", 400000, true},
-		{"gpt-5.4-nano", 400000, true}, {"gpt-5.4-nano-2026-03-17", 400000, true},
-		{"gpt-5.3-codex", 400000, true},
-		{"gpt-5.2", 400000, true}, {"gpt-5.2-2025-12-11", 400000, true},
-		{"gpt-5.2-pro", 400000, false}, {"gpt-5.2-pro-2025-12-11", 400000, false},
-		{"gpt-5.1", 400000, true}, {"gpt-5.1-2025-11-13", 400000, true},
+		{"gpt-5.6-sol", 1050000, true, 922000}, {"gpt-5.6", 1050000, true, 922000}, {"openai/gpt-5.6-sol", 1050000, true, 922000},
+		{"gpt-5.6-terra", 1050000, true, 922000}, {"gpt-5.6-luna", 1050000, true, 922000},
+		{"gpt-5.5", 1050000, true, 0}, {"gpt-5.5-2026-04-23", 1050000, true, 0},
+		{"gpt-5.5-pro", 1050000, true, 0}, {"gpt-5.5-pro-2026-04-23", 1050000, true, 0},
+		{"gpt-5.4", 1050000, true, 0}, {"gpt-5.4-2026-03-05", 1050000, true, 0},
+		{"gpt-5.4-pro", 1050000, false, 0}, {"gpt-5.4-pro-2026-03-05", 1050000, false, 0},
+		{"gpt-5.4-mini", 400000, true, 272000}, {"gpt-5.4-mini-2026-03-17", 400000, true, 272000},
+		{"gpt-5.4-nano", 400000, true, 272000}, {"gpt-5.4-nano-2026-03-17", 400000, true, 272000},
+		{"gpt-5.3-codex", 400000, true, 272000},
+		{"gpt-5.2", 400000, true, 0}, {"gpt-5.2-2025-12-11", 400000, true, 0},
+		{"gpt-5.2-pro", 400000, false, 0}, {"gpt-5.2-pro-2025-12-11", 400000, false, 0},
+		{"gpt-5.1", 400000, true, 0}, {"gpt-5.1-2025-11-13", 400000, true, 0},
 	} {
 		c := LookupEmbeddedCapabilities(tc.id)
 		if c == nil {
@@ -427,8 +430,11 @@ func TestEmbeddedCapabilitiesGPT5Limits(t *testing.T) {
 		if c.ContextWindow == nil || *c.ContextWindow != tc.ctx || c.MaxOutputTokens == nil || *c.MaxOutputTokens != 128000 {
 			t.Errorf("%s: want %d context / 128000 output, got %+v", tc.id, tc.ctx, c)
 		}
-		if c.MaxInputTokens != nil {
-			t.Errorf("%s: the table never sets max_input_tokens", tc.id)
+		if tc.maxIn == 0 && c.MaxInputTokens != nil {
+			t.Errorf("%s: the page states no maximum input, got max_input_tokens %d", tc.id, *c.MaxInputTokens)
+		}
+		if tc.maxIn != 0 && (c.MaxInputTokens == nil || *c.MaxInputTokens != tc.maxIn) {
+			t.Errorf("%s: want max_input_tokens %d from the page, got %v", tc.id, tc.maxIn, c.MaxInputTokens)
 		}
 		if c.Vision == nil || !*c.Vision || c.Tools == nil || !*c.Tools || c.Reasoning == nil || !*c.Reasoning {
 			t.Errorf("%s: want vision, tools and reasoning true, got %+v", tc.id, c)
@@ -441,7 +447,11 @@ func TestEmbeddedCapabilitiesGPT5Limits(t *testing.T) {
 		if err := CheckCapabilities(c, RequestCapabilities{RequestedMaxOutput: 128001}); err == nil {
 			t.Errorf("%s: 128001 output tokens should exceed the documented 128,000", tc.id)
 		}
-		if err := CheckCapabilities(c, RequestCapabilities{HasImages: true, HasTools: true, RequestedMaxOutput: 128000, EstimatedInputTokens: tc.ctx - 128000}); err != nil {
+		within := tc.ctx - 128000
+		if tc.maxIn != 0 {
+			within = tc.maxIn
+		}
+		if err := CheckCapabilities(c, RequestCapabilities{HasImages: true, HasTools: true, RequestedMaxOutput: 1000, EstimatedInputTokens: within}); err != nil {
 			t.Errorf("%s: a request within the documented limits was rejected: %v", tc.id, err)
 		}
 	}

@@ -142,3 +142,37 @@ func TestCheckCapabilitiesWithSourcesErrorText(t *testing.T) {
 		t.Errorf("nil provenance must keep the plain message, got %v", err)
 	}
 }
+
+// A table row that carries the vendor's separate maximum input rejects a larger
+// estimated input on max_input_tokens, attributed to the table; a row without
+// that figure is held only to its context window.
+func TestTableMaxInputTokensRejectionAndFallthrough(t *testing.T) {
+	check := func(id string, in int) error {
+		caps, prov := resolveCaps(&config.ProviderConfig{}, id, id, nil)
+		return CheckCapabilitiesWithSources(caps, prov, RequestCapabilities{EstimatedInputTokens: in, RequestedMaxOutput: 1000})
+	}
+
+	// gpt-5.4-mini: "Maximum input tokens: 272,000" on a 400,000 window.
+	if err := check("gpt-5.4-mini", 272000); err != nil {
+		t.Fatalf("gpt-5.4-mini at its maximum input: %v", err)
+	}
+	err := check("gpt-5.4-mini", 272001)
+	var ce *CapabilityError
+	if !errors.As(err, &ce) || ce.Field != "max_input_tokens" || ce.Source == nil ||
+		ce.Source.Kind != config.SourceEmbeddedTable || ce.Source.Rule != "{gpt-5.4-mini,gpt-5.4-mini-2026-03-17}" ||
+		ce.Source.URL != "https://developers.openai.com/api/docs/models/gpt-5.4-mini" {
+		t.Fatalf("gpt-5.4-mini over its maximum input: want max_input_tokens from the table, got %#v", err)
+	}
+	if !strings.Contains(err.Error(), "exceed max_input_tokens (272000)") || !strings.Contains(err.Error(), "built-in capability table") {
+		t.Fatalf("gpt-5.4-mini message: %q", err.Error())
+	}
+
+	// gpt-5.2: same 400,000 window, no separate maximum input on its page.
+	if err := check("gpt-5.2", 272001); err != nil {
+		t.Fatalf("gpt-5.2 has no maximum input, 272001 + 1000 fits its window: %v", err)
+	}
+	err = check("gpt-5.2", 399001)
+	if !errors.As(err, &ce) || ce.Field != "context_window" || ce.Source == nil || ce.Source.Kind != config.SourceEmbeddedTable {
+		t.Fatalf("gpt-5.2 over its window: want context_window from the table, got %#v", err)
+	}
+}
