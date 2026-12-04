@@ -59,7 +59,7 @@ type Request struct {
 	Auth             *AuthResult
 	VirtualKeySecret string
 	RequestedModel   string
-	// Dialect is the incoming API dialect ("openai" or "anthropic"), or empty to disable dialect checks.
+	// Dialect is the incoming API dialect ("openai", "anthropic" or "typesafe"), or empty to disable dialect checks.
 	Dialect string
 	// RequireNativeDialect restricts routing to providers that natively speak Dialect
 	// (no cross-dialect translation), used by endpoints such as /v1/messages/count_tokens.

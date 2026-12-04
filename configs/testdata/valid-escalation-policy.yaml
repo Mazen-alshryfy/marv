@@ -40,7 +40,7 @@ providers:
           max_output_tokens: 4096
 
   cloud:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     local: false
     keys:

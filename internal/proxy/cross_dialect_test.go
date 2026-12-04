@@ -97,7 +97,7 @@ server:
   response_model_mode: requested
 providers:
   anth:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     local: false
     base_url: ` + anthUpstream.URL + `
@@ -349,7 +349,7 @@ providers:
     base_url: ` + fastOAI.URL + `
     passthrough: ["fast"]
   fast_anth:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     local: false
     base_url: ` + fastAnth.URL + `

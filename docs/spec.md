@@ -15,6 +15,7 @@
 
 ### 2.1 Upstream Providers, Addressing & Real Models
 - **Providers**: Define upstream model providers (e.g., `anthropic`, `openrouter`, `typesafe`, `strata[yoshi]`, `vllm[yoshi]`, `llamacpp[iapetus]`, etc.).
+  - **Provider `type`** selects discovery behaviour and defaults. `anthropic-compatible` defaults `dialect: anthropic` and `base_url: https://api.anthropic.com`; `typesafe-compatible` defaults `dialect: typesafe` and `base_url: https://api.typesafe.ai`; `openai` and `openrouter` default their vendor's `base_url`; `llamacpp`, `strata` and `vllm` enable their capacity probes. Any other value (for example `openai-compatible`) is an OpenAI-dialect provider with no defaults. The former names `anthropic` and `typesafe` are refused at startup with a pointer to the new ones.
 - **Canonical `<provider>/<upstream_id>` Addressing (Mandatory)**:
   - Every exposed model — local, non-local passthrough, aliased, or virtual — uses a mandatory `<provider>/` prefix (e.g., `openrouter/qwen/qwen3.8-27b`, `anthropic/claude-opus-5-5`, `llamacpp[iapetus]/ternary-bonsai-2.5-27b`, `virtual/coder`).
   - Provider IDs are parsed on the **first `/`** only, preserving multi-slash upstream model IDs (such as OpenRouter's `qwen/qwen3.8-27b` or HuggingFace-style vLLM IDs).
@@ -77,6 +78,7 @@
   - Dialects are never probed. An upstream `404`/`405` to a declared non-primary dialect is relayed without fallback, logged once per provider and dialect (`declared_dialect_unsupported`) and counted in `marv_declared_dialect_unsupported_total`.
   - Circuit-breaker and drain state is per model and provider and is shared by all of a provider's dialects.
   - Decision records carry `client_dialect`, `upstream_dialect`, `translated`, and `upstream_host`.
+- **TypeSafe dialect (`typesafe`)**: A third upstream dialect for TypeSafe's question-answering API (`GET /v1/models` as `models[].name`, `POST /v1/systemone`). It is selected by `type: typesafe-compatible` or `dialect: typesafe`, cannot be combined with other dialects, and has no translation to or from OpenAI or Anthropic, so routing never sends a chat request to it (a direct request gets `400`). marv speaks it for discovery and for classification: a classifier target of this dialect is asked one `choice` question whose criteria are the candidate classes plus `bail_out`. `POST /v1/systemone` is served as same-dialect passthrough only (model rewrite and upstream key; no streaming, no translation, no classifier call), and routes only to providers of this dialect.
 - **Token Counting (`POST /v1/messages/count_tokens`)**: Authenticated, allow-listed and resolved exactly like `/v1/messages` (rules, `catch_all`, `:local-only` pruning and the pre-egress guard), with two differences: the LLM classifier is never invoked and no sticky-session pin is read or written.
   - A complex virtual model resolves to its `catch_all`, so its count comes from the `catch_all` target's tokenizer, which may differ from the class that later serves the real request. `X-Marv-Model` on an upstream answer names the model that answered.
   - The request, with only `model` rewritten, goes to the first plan candidate that speaks Anthropic natively and is not drained, saturated or circuit-broken, at `<anthropic base URL>/v1/messages/count_tokens`, bounded by `min(server.timeouts.ttft, 5s)` (`5s` if unset), since clients usually block on the count before sending the real request. There is no fallback to a second candidate.
@@ -94,7 +96,7 @@
 
 ### 2.5 Top-Level Routing Rules & Catch-All
 - **CEL Routing Rules**: Ordered list of top-level routing rules (first match wins) evaluated via CEL (`github.com/google/cel-go`), scoped globally (`all`) or to a subset of virtual keys.
-  - Example: `model.matches("\\bs(?:ystem)?-?(?:1|one)$")` -> `virtual/system-1`.
+  - Example: `model.matches("\\breview$")` -> `virtual/reviewer`.
 - **Top-Level `catch_all`**: Optional default target (e.g., `virtual/coder`) that applies **only** when no routing rule matched **and** the requested model is **not** an explicitly known model (discovered, passed-through, aliased, or virtual). This ensures direct requests to known models like `anthropic/claude-opus-5-5` or `virtual/large` are never hijacked by the default catch-all.
 
 ### 2.6 Virtual Models & Virtual Model Providers
@@ -115,14 +117,14 @@
          - If pruning reduces the eligible class list to **`0`** classes: skip the classifier entirely and route directly to `catch_all`.
          - If pruning reduces the eligible class list to **`1`** class: still invoke the classifier as a **2-way classification** (`sole_surviving_class` vs. `bail_out` -> `catch_all`), ensuring specialized classes (e.g., a sole vision model) remain reachable while allowing the classifier to bail out when the prompt doesn't actually fit that class.
 - **Nesting, YAML Reuse & Cycle Detection**:
-  - **YAML anchor/alias splatting**: Anchoring a simple virtual model's `route:` block (`&route_small`) lets complex classes, classifiers, and catch-alls reuse it cleanly (`route: *route_small`, `classifier: *route_system_1`, `catch_all: *route_medium`) without needing simple virtual models as direct references.
+  - **YAML anchor/alias splatting**: Anchoring a simple virtual model's `route:` block (`&route_small`) lets complex classes, classifiers, and catch-alls reuse it cleanly (`route: *route_small`, `catch_all: *route_medium`) without needing simple virtual models as direct references.
   - **Complex -> Complex nesting**: Supported up to a configurable `max_nesting_depth` (default `3`), using request-scoped bottom-up DAG reachability for eligibility.
   - **Mandatory Cycle Detection**: Enforced both statically on config load / every dynamic control-plane mutation (DFS over the routing graph) AND defensively via a per-request visited-set / hop counter at runtime.
 
 ### 2.7 Privacy & Data-Locality Enforcement
 - **Privacy as a core invariant**: Guarantee requests marked local-only never transmit data off-prem / outside the VPC (`local: true` providers only).
 - **Model-Name Modifier (`:local-only`)**:
-  - Downstream callers can append `:local-only` to a model name (e.g., `virtual/coder:local-only`, `virtual/system-1:local-only`).
+  - Downstream callers can append `:local-only` to a model name (e.g., `virtual/coder:local-only`, `virtual/small:local-only`).
   - Parsed strictly from the right against an explicit modifier allowlist (preventing collisions with model tags like `ollama/llama3:8b` and rejecting unrecognized `:` modifier typos rather than letting passthrough globs or `routing.catch_all` match them). Note: in-band modifier typo detection keys on the `:` delimiter (colon-less slips like `virtual/coder-local-only` are indistinguishable from unknown model names and reach `routing.catch_all`); for sensitive workloads, issue dedicated virtual keys with `force_local_only: true`.
   - **Tree Pruning & `local_fallback` Activation**: Before normal routing runs, prune all non-local providers/models from the entire routing tree (primaries, fallbacks, catch-alls, classifiers, nested virtual models). Where a pruned route/classifier defines a `local_fallback` (which must itself be `local: true`), promote it.
   - **Fail-Closed Guarantee**: If no eligible local target or local classifier remains after pruning (and `local_fallback` substitution), fail closed with an explicit HTTP error (`403`/`503`).
@@ -190,7 +192,7 @@
 See the living reference config at [configs/real-world.yaml](../configs/real-world.yaml). Key DSL conventions:
 - **YAML 1.2** parsed via `go.yaml.in/yaml/v3` (actively maintained successor to archived `gopkg.in/yaml.v3`).
 - **`${env.VAR}`** interpolation for upstream keys and virtual keys. Any scalar value is expanded, and an unset or empty variable fails startup; write `$${env.VAR}` for the literal text `${env.VAR}` (for example in a classifier example that mentions the syntax).
-- **Standard YAML anchors/aliases** (`route: &route_small` -> `route: *route_small`, `classifier: *route_system_1`, `catch_all: *route_medium`) for zero-duplication reuse across simple and complex virtual models.
+- **Standard YAML anchors/aliases** (`route: &route_small` -> `route: *route_small`, `catch_all: *route_medium`) for zero-duplication reuse across simple and complex virtual models.
 - **CEL expressions** (`github.com/google/cel-go`) for top-level `routing.rules`.
 - **Mandatory `<provider>/<upstream_id>`** model IDs + strict right-hand `:local-only` modifier.
 

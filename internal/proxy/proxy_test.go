@@ -1626,7 +1626,7 @@ providers:
     keys: ["k"]
     passthrough: ["m"]
   anth:
-    type: anthropic
+    type: anthropic-compatible
     dialects: [anthropic, openai]
     base_url: ` + main.URL + `
     keys: ["k"]

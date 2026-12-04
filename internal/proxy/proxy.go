@@ -188,6 +188,9 @@ func (s *Server) DataHandler() http.Handler {
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		s.handleInference(w, r, "anthropic", "/v1/messages")
 	})
+	mux.HandleFunc("POST "+systemOnePath, func(w http.ResponseWriter, r *http.Request) {
+		s.handleInference(w, r, config.DialectTypeSafe, systemOnePath)
+	})
 	mux.HandleFunc("POST "+countTokensPath, s.handleCountTokens)
 	return mux
 }
@@ -284,6 +287,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			return
 		}
 	}
+	if endpointPath == systemOnePath {
+		ins.Stream = false // the TypeSafe API has no streaming; the answer is one JSON body
+	}
 	headers := lowerHeaderMap(r.Header)
 
 	// Only honor the namespaced X-Marv-Session-ID header (avoid generic X-Session-ID
@@ -303,7 +309,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		PromptExcerpt:  ins.ClassifierExcerpt,
 		// The Responses API has no translation: route only to providers that natively
 		// speak OpenAI, so others are pruned up front (checkResponsesEgress is the backstop).
-		RequireNativeDialect: endpointPath == responsesPath,
+		// The same holds for the TypeSafe dialect, which also has no use for a classifier.
+		RequireNativeDialect: endpointPath == responsesPath || endpointPath == systemOnePath,
+		SkipClassifier:       endpointPath == systemOnePath,
 	}
 	dec, routeErr := s.router.Route(r.Context(), routeReq)
 

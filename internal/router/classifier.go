@@ -34,7 +34,8 @@ type Classifier interface {
 	Classify(ctx context.Context, target ResolvedTarget, localOnly bool, promptExcerpt string, classes []config.ClassConfig) (string, error)
 }
 
-// HTTPClassifier invokes an OpenAI- or Anthropic-compatible LLM endpoint to classify a prompt.
+// HTTPClassifier classifies a prompt by calling the target in its own dialect: an OpenAI- or
+// Anthropic-compatible chat endpoint, or TypeSafe's /v1/systemone choice question.
 type HTTPClassifier struct {
 	client  *http.Client
 	catalog *catalog.Catalog
@@ -71,7 +72,11 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 	var payload []byte
 	var err error
 
-	if target.ProviderCfg.Dialect == "anthropic" {
+	switch target.ProviderCfg.Dialect {
+	case config.DialectTypeSafe:
+		url = target.ProviderCfg.BaseURL + typeSafeSystemOnePath
+		payload, err = json.Marshal(buildTypeSafeClassifierRequest(target.UpstreamModel, promptExcerpt, classes))
+	case "anthropic":
 		url = target.ProviderCfg.BaseURL + "/v1/messages"
 		reqBody := map[string]any{
 			"model":      target.UpstreamModel,
@@ -82,7 +87,7 @@ func (c *HTTPClassifier) Classify(ctx context.Context, target ResolvedTarget, lo
 			},
 		}
 		payload, err = json.Marshal(reqBody)
-	} else {
+	default: // openai
 		url = target.ProviderCfg.BaseURL + "/v1/chat/completions"
 		enumValues := append(append([]string(nil), validNames...), BailOutClass)
 		reqBody := map[string]any{
@@ -211,6 +216,9 @@ func buildClassifierPrompt(classes []config.ClassConfig) (string, []string) {
 }
 
 func extractClassifierText(dialect string, body []byte) (string, error) {
+	if dialect == config.DialectTypeSafe {
+		return extractTypeSafeChoice(body)
+	}
 	if dialect == "anthropic" {
 		var resp struct {
 			Content []struct {

@@ -29,7 +29,7 @@ func TestCapabilityRejectionProvenance(t *testing.T) {
 version: 1
 providers:
   cloud:
-    type: anthropic
+    type: anthropic-compatible
     dialect: anthropic
     base_url: ` + srv.URL + `
     keys: [sk-test]

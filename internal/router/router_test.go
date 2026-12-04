@@ -72,12 +72,12 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 
 	key := cfg.VirtualKeys["mike"].Key
 
-	dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "system-1"})
+	dec, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "review"})
 	if err != nil {
-		t.Fatalf("route system-1: %v", err)
+		t.Fatalf("route review: %v", err)
 	}
-	if dec.MatchedRule != "route-system-1" || dec.Candidates[0].CanonicalID != "typesafe/jev-latest" {
-		t.Fatalf("unexpected system-1 decision: %+v %+v", dec, dec.Candidates)
+	if dec.MatchedRule != "route-reviewer" || dec.Candidates[0].CanonicalID != "anthropic/claude-opus-5-5" {
+		t.Fatalf("unexpected review decision: %+v %+v", dec, dec.Candidates)
 	}
 
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "anthropic/claude-sonnet-5-5"})
@@ -129,7 +129,7 @@ func TestTypoedLocalOnlyModifiersFailClosedBeforeCatchAll(t *testing.T) {
 		"virtual/coder:private",
 		"virtual/coder:local-only:extra",
 		"auto:local-onyl",
-		"system-1:local-onyl",
+		"review:local-onyl",
 	}
 	for _, bad := range typos {
 		t.Run(bad, func(t *testing.T) {
