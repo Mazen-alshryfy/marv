@@ -325,6 +325,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	var lastRespHeaders http.Header
 	var lastBreakerBlocked bool
 	var lastBreakerRetryAfter time.Duration
+	// candStatus is the upstream status of the candidate (or key try) that failed most
+	// recently, 0 when it failed without one; it labels the next marv_fallbacks_total.
+	var candStatus int
+	// A context-overflow 400 tells clients to shrink the prompt, so it is relayed only when
+	// no attempted candidate failed for a reason worth retrying (retryErr stays nil).
+	var overflowBody []byte
+	var overflowHeaders http.Header
+	var retryErr error
 	prevCandidateID := ""
 	attempts := 0
 
@@ -339,6 +347,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				// Record error and continue trying any remaining candidates in queue;
 				// pre-egress local-only checks guard every dial.
 				lastErr = expErr
+				candStatus = 0
 				continue
 			}
 			// Prepend resolved steps in order so they execute before later fallbacks.
@@ -352,8 +361,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		cand := *step.Target
 
 		if prevCandidateID != "" {
-			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fallbackReason(lastRespStatus, lastErr))
+			s.telemetry.RecordFallback(prevCandidateID, cand.CanonicalID, fallbackReason(candStatus, lastErr))
 		}
+		candStatus = 0
 		prevCandidateID = cand.CanonicalID
 
 		// HARD PRE-EGRESS PRIVACY INVARIANT (defense-in-depth, spec §2.7).
@@ -390,6 +400,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			brkTok, ok, reason, retryAfter = breaker.AcquireTokenWithRetryAfter(cand.CanonicalID, cand.ProviderID, cand.ProviderCfg)
 			if !ok {
 				lastErr = fmt.Errorf("circuit breaker blocked %s: %s", cand.CanonicalID, reason)
+				retryErr = lastErr
 				lastBreakerBlocked = true
 				if retryAfter > lastBreakerRetryAfter {
 					lastBreakerRetryAfter = retryAfter
@@ -419,6 +430,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		candFailReason := ""
 
 		for keyTry := 0; keyTry < maxKeyTries; keyTry++ {
+			candStatus = 0
 			attempts++
 			rec.Attempts = attempts
 
@@ -488,6 +500,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					candFailReason = "transport_error"
 					lastErr = err
 				}
+				retryErr = lastErr
 				break
 			}
 
@@ -508,6 +521,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				lastRespBody = errBody
 				lastRespHeaders = respHeaders
 				lastErr = fmt.Errorf("upstream HTTP %d", upResp.StatusCode)
+				retryErr = lastErr
+				candStatus = upResp.StatusCode
 
 				// 429/401/402 are owned by the catalog (Retry-After + key quarantine) and do NOT feed
 				// the circuit breaker. 5xx/529/408 feed ONLY the model scope (OutcomeModelError).
@@ -561,6 +576,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						candFailReason = "empty_stream"
 						lastErr = preErr
 					}
+					retryErr = lastErr
 					break
 				}
 
@@ -620,6 +636,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				candOutcome = router.OutcomeModelError
 				candFailReason = "ttft_timeout"
 				lastErr = errTTFTTimeout
+				retryErr = lastErr
 				break
 			}
 			// Non-SSE response: read with strict error + size-cap verification BEFORE writing status 200!
@@ -653,9 +670,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// Context-overflow 400s (spec §2.3 / §2.6) trigger pre-first-byte fallback to the
 			// next candidate without penalizing model health, API keys, or circuit breakers.
 			if upResp.StatusCode == http.StatusBadRequest && isContextOverflowError(respBody) {
-				lastRespStatus = upResp.StatusCode
-				lastRespBody = respBody
-				lastRespHeaders = upResp.Header.Clone()
+				overflowBody = respBody
+				overflowHeaders = upResp.Header.Clone()
+				candStatus = upResp.StatusCode
 				lastErr = errContextOverflow
 				candOutcome = router.OutcomeNeutral
 				candFailReason = ""
@@ -695,6 +712,23 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 	// All candidates exhausted.
 	setMarvRouteHeaders(w.Header(), reqID, dec)
+	if overflowHeaders != nil {
+		if retryErr == nil {
+			// Every attempted candidate overflowed: the prompt really is too big, so relay
+			// the (last) upstream overflow 400 verbatim.
+			rec.StatusCode = http.StatusBadRequest
+			rec.Error = errContextOverflow.Error()
+			rec.DurationMs = time.Since(start).Milliseconds()
+			s.telemetry.RecordDecision(rec)
+			copySafeResponseHeaders(w.Header(), overflowHeaders)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(overflowBody)
+			return
+		}
+		// Some candidate failed retryably (and might have fit the prompt): report that
+		// failure, not the overflow, so clients retry rather than truncate.
+		lastErr = retryErr
+	}
 	if lastRespStatus > 0 {
 		// Upstream 401/402 credential/billing failures are marv's upstream problem, not the
 		// caller's virtual key — map to 502 with a generic message instead of replaying 401/402.

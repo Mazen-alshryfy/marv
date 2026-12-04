@@ -198,3 +198,154 @@ virtual_providers:
 		t.Fatalf("expected final overflow 400 relayed when all candidates fail, got %d %s", resp4.StatusCode, body4)
 	}
 }
+
+// overflowMaskFixture wires three local upstreams: pA always answers with a context-overflow
+// 400, pB behaves per bMode, and pC answers 200. Each call gets fresh servers and state.
+func overflowMaskFixture(t *testing.T, bMode string) (*httptest.Server, *telemetry.Collector) {
+	t.Helper()
+	modelsOr := func(id string, h func(w http.ResponseWriter)) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				w.Write([]byte(`{"data":[{"id":"` + id + `"}]}`))
+				return
+			}
+			h(w)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	a := modelsOr("small", func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens."}}`))
+	})
+	b := modelsOr("big", func(w http.ResponseWriter) {
+		switch bMode {
+		case "die":
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+		case "503":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"error":{"message":"big is overloaded"}}`))
+		}
+	})
+	c := modelsOr("ok", func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"c","model":"ok","choices":[{"message":{"role":"assistant","content":"c ok"}}]}`))
+	})
+	prov := func(name, url, model string) string {
+		return "  " + name + ":\n    type: openai\n    dialect: openai\n    local: true\n    base_url: " + url + "\n    passthrough: [\"" + model + "\"]\n"
+	}
+	rawYAML := `
+version: 1
+server:
+  allow_anonymous: true
+providers:
+` + prov("pA", a.URL, "small") + prov("pB", b.URL, "big") + prov("pC", c.URL, "ok") + `
+virtual_providers:
+  virtual:
+    models:
+      a-then-b:
+        type: simple
+        route:
+          target: pA/small
+          fallbacks:
+            - target: pB/big
+              weight: 100
+      b-then-a:
+        type: simple
+        route:
+          target: pB/big
+          fallbacks:
+            - target: pA/small
+              weight: 100
+      chain:
+        type: simple
+        route:
+          target: pA/small
+          local_fallback: pB/big
+          fallbacks:
+            - target: pC/ok
+              weight: 100
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	tel := telemetry.New(cfg.Telemetry, nil)
+	srv := httptest.NewServer(New(rt, cat, tel).DataHandler())
+	t.Cleanup(srv.Close)
+	return srv, tel
+}
+
+func postModel(t *testing.T, srv *httptest.Server, model string) (int, string) {
+	t.Helper()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode, string(b)
+}
+
+// Regression: an overflow 400 is relayed only when every attempted candidate overflowed;
+// a retryable failure on any candidate wins, whatever the candidate order.
+func TestContextOverflowDoesNotMaskRetryableFailure(t *testing.T) {
+	t.Run("overflow_then_transport_error", func(t *testing.T) {
+		srv, _ := overflowMaskFixture(t, "die")
+		status, body := postModel(t, srv, "virtual/a-then-b")
+		if status != http.StatusBadGateway || strings.Contains(body, "context") {
+			t.Fatalf("expected 502 for the dead fallback, got %d %s", status, body)
+		}
+	})
+	t.Run("503_then_overflow", func(t *testing.T) {
+		srv, _ := overflowMaskFixture(t, "503")
+		status, body := postModel(t, srv, "virtual/b-then-a")
+		if status != http.StatusServiceUnavailable || !strings.Contains(body, "big is overloaded") {
+			t.Fatalf("expected the primary's 503 relayed, got %d %s", status, body)
+		}
+	})
+}
+
+// Regression: marv_fallbacks_total labels each hop with the failure of the candidate just
+// abandoned, not a status left over from an earlier candidate.
+func TestFallbackReasonIsPerCandidate(t *testing.T) {
+	srv, tel := overflowMaskFixture(t, "die")
+	// :local-only puts local_fallback strictly first, so the order is pA, pB, pC.
+	if status, body := postModel(t, srv, "virtual/chain:local-only"); status != http.StatusOK {
+		t.Fatalf("expected 200 from pC/ok, got %d %s", status, body)
+	}
+	fams, err := tel.Registry().Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	got := map[string]float64{}
+	for _, f := range fams {
+		if f.GetName() != "marv_fallbacks_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "reason" {
+					got[l.GetValue()] += m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if got["context_overflow"] != 1 || got["transport_error"] != 1 || len(got) != 2 {
+		t.Fatalf("expected one context_overflow and one transport_error fallback, got %v", got)
+	}
+}
