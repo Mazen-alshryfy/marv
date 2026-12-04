@@ -81,6 +81,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	rt.SetLogger(logger)
 
 	tel := telemetry.New(cfg.Telemetry, logger)
+	tel.Registry().MustRegister(router.NewStateCollector(rt))
 	mgr, err := control.NewManager(cfg, rt, cat, tel)
 	if err != nil {
 		return fmt.Errorf("initialize control plane: %w", err)
@@ -141,12 +142,30 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		serveErr = err
 	}
 
-	shutCtx, cancelShut := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancelShut()
-	_ = dataHTTP.Shutdown(shutCtx)
-	_ = adminHTTP.Shutdown(shutCtx)
+	shutdown(logger, tel, shutdownDrainTimeout, telemetryFlushTimeout, dataHTTP, adminHTTP)
 
 	return serveErr
+}
+
+const (
+	shutdownDrainTimeout  = 15 * time.Second
+	telemetryFlushTimeout = 5 * time.Second
+)
+
+// shutdown drains the listeners, then flushes queued trace spans. The flush gets its own
+// deadline: draining long SSE streams can use all of the drain budget, and a shared,
+// already-expired context would skip the flush entirely.
+func shutdown(logger *slog.Logger, tel *telemetry.Collector, drain, flush time.Duration, servers ...*http.Server) {
+	shutCtx, cancelShut := context.WithTimeout(context.Background(), drain)
+	defer cancelShut()
+	for _, srv := range servers {
+		_ = srv.Shutdown(shutCtx)
+	}
+	telCtx, cancelTel := context.WithTimeout(context.Background(), flush)
+	defer cancelTel()
+	if err := tel.Shutdown(telCtx); err != nil {
+		logger.Warn("otlp trace flush incomplete at shutdown", "error", err)
+	}
 }
 
 func newLogger(level string, w io.Writer) *slog.Logger {

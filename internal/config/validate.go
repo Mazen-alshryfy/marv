@@ -41,8 +41,23 @@ func Validate(cfg *Config) error {
 	if err := validateDashboard(cfg.Dashboard, cfg.HasPlaceholderEnv); err != nil {
 		errs = append(errs, err)
 	}
+	if cfg.Telemetry.OTLP.Enabled {
+		ep := strings.TrimSpace(cfg.Telemetry.OTLP.Endpoint)
+		if ep == "" {
+			errs = append(errs, fmt.Errorf("telemetry.otlp.endpoint is required when telemetry.otlp.enabled is true"))
+		} else if parsed, err := url.Parse(ep); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			// The value is not echoed: it may carry a token.
+			errs = append(errs, errors.New("telemetry.otlp.endpoint must be a valid http:// or https:// URL"))
+		} else if parsed.User != nil {
+			errs = append(errs, errors.New("telemetry.otlp.endpoint must not contain userinfo credentials; put them in telemetry.otlp.headers"))
+		}
+	}
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
+	}
+	errs = append(errs, validateQueueDepth("circuit_breakers.default", cfg.CircuitBreakers.Default, nil)...)
+	for poolName, pol := range cfg.CircuitBreakers.Pools {
+		errs = append(errs, validateQueueDepth(fmt.Sprintf("circuit_breakers.pools.%s", poolName), cfg.CircuitBreakers.Default, &pol)...)
 	}
 	if len(cfg.VirtualKeys) == 0 && !cfg.Server.AllowAnonymous {
 		errs = append(errs, fmt.Errorf("no virtual_keys configured; define at least one virtual_key or set server.allow_anonymous: true to explicitly allow unauthenticated access"))
@@ -563,4 +578,29 @@ func validateDAG(vmIndex map[string]*VirtualModel, maxDepth int) error {
 		}
 	}
 	return nil
+}
+
+// validateQueueDepth checks the raw queue-depth fields at path, then the thresholds that
+// are actually in force once defaults and gpu_pool inheritance are applied, so a close
+// inherited from (or defaulted against) another level cannot end up >= open.
+func validateQueueDepth(path string, def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) []error {
+	var errs []error
+	raw := def
+	if pool != nil {
+		raw = *pool
+	}
+	if raw.QueueDepthOpen != nil && *raw.QueueDepthOpen < 0 {
+		errs = append(errs, fmt.Errorf("%s.queue_depth_open must be >= 0 (0 disables), got %d", path, *raw.QueueDepthOpen))
+	}
+	if raw.QueueDepthClose != nil && *raw.QueueDepthClose < 0 {
+		errs = append(errs, fmt.Errorf("%s.queue_depth_close must be >= 0, got %d", path, *raw.QueueDepthClose))
+	}
+	if len(errs) > 0 {
+		return errs
+	}
+	open, closeAt := EffectiveQueueDepth(def, pool)
+	if open > 0 && closeAt >= open {
+		errs = append(errs, fmt.Errorf("%s: effective queue_depth_close (%d) must be < queue_depth_open (%d); unset values default to queue_depth_open %d and queue_depth_close = open/2", path, closeAt, open, DefaultQueueDepthOpen))
+	}
+	return errs
 }

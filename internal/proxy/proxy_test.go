@@ -1461,6 +1461,11 @@ func TestNativeMultiDialectProviderPassesThroughWithoutTranslation(t *testing.T)
 			got = append(got, seen{prefix + r.URL.Path, r.Header.Get("x-api-key"), r.Header.Get("Authorization"), r.Header.Get("anthropic-version"), string(b)})
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1/chat/completions" {
+				// A real completion: translated responses are validated, not just relayed.
+				w.Write([]byte(`{"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+				return
+			}
 			w.Write([]byte(`{"model":"m","ok":true}`))
 		}
 	}
@@ -1562,18 +1567,13 @@ providers:
 		t.Fatalf("expected openai dialect to keep base_url, got %+v", s)
 	}
 
-	// A provider that does not list the dialect is still refused, and nothing is sent upstream.
-	mu.Lock()
-	before := len(got)
-	mu.Unlock()
-	if code := post("/v1/messages", `{"model":"single/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`); code < 400 {
-		t.Fatalf("expected an error for a dialect the provider does not speak, got %d", code)
+	// A provider that does not list the client's dialect is served via cross-dialect translation
+	// to its primary dialect endpoint (never sent raw to an undeclared /v1/messages endpoint).
+	if code := post("/v1/messages", `{"model":"single/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200 via cross-dialect translation on single-dialect provider, got %d", code)
 	}
-	mu.Lock()
-	after := len(got)
-	mu.Unlock()
-	if after != before {
-		t.Fatalf("request in an unsupported dialect must not reach the upstream")
+	if s = last(); s.path != "main/v1/chat/completions" || s.authz != "Bearer k" || s.xAPIKey != "" {
+		t.Fatalf("expected Anthropic request to single-dialect OpenAI provider to translate to /v1/chat/completions with bearer auth, got %+v", s)
 	}
 }
 

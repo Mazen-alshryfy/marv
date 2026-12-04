@@ -44,6 +44,12 @@ func newResponsesMock(t *testing.T, name string, serveResponses bool) *responses
 			_, _ = w.Write([]byte(`{"data":[{"id":"m"}]}`))
 			return
 		}
+		if r.URL.Path == "/metrics" {
+			// The catalog's vLLM queue probe (type: vllm), not an inference request:
+			// answer like a server without the endpoint and do not count it as a hit.
+			http.NotFound(w, r)
+			return
+		}
 		m.hits.Add(1)
 		if r.URL.Path != responsesPath || !serveResponses {
 			http.NotFound(w, r)

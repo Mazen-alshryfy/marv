@@ -1,0 +1,152 @@
+package dialect
+
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrUntranslatable marks a request that cannot be expressed faithfully in the target
+// dialect (unsupported content, a tool_choice naming a dropped tool, ...). The proxy
+// treats it as a per-candidate failure and moves on to the next candidate, so a later
+// target that speaks the client's dialect natively can still serve the request.
+var ErrUntranslatable = errors.New("request cannot be translated")
+
+// ErrMalformedResponse marks an upstream 2xx body that is not a completion in the
+// upstream dialect (an error envelope, no choices, wrong object type). Callers must not
+// treat it as a successful empty completion.
+var ErrMalformedResponse = errors.New("upstream returned a malformed response")
+
+// ErrStreamTruncated is returned by StreamTranslator.Finish when the upstream stream
+// ended without the dialect's terminal event ([DONE] or a finish_reason for OpenAI;
+// message_delta with a stop_reason or message_stop for Anthropic).
+var ErrStreamTruncated = errors.New("upstream stream ended before a terminal event")
+
+// UpstreamError is an error the upstream reported in-band inside an SSE stream (an
+// Anthropic `error` event or an OpenAI-style `{"error":{...}}` chunk).
+type UpstreamError struct {
+	Type    string
+	Message string
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("upstream stream error (%s): %s", e.Type, e.Message)
+}
+
+// untranslatable builds an ErrUntranslatable. Its text reaches the client, so callers
+// name only the unsupported feature (a block or part type via featureName), never
+// request content such as text, tool names or data.
+func untranslatable(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrUntranslatable, fmt.Sprintf(format, args...))
+}
+
+// featureName quotes a client-supplied type name for an error message, bounded so an
+// arbitrary string in a type field is not echoed back at length.
+func featureName(s string) string {
+	const max = 40
+	if len(s) > max {
+		s = s[:max] + "..."
+	}
+	return fmt.Sprintf("%q", s)
+}
+
+const (
+	OpenAI    = "openai"
+	Anthropic = "anthropic"
+)
+
+// CanTranslate reports whether marv can translate inference requests and responses
+// between fromDialect and toDialect. Same-dialect pairs return true (though callers
+// should always prefer lossless passthrough when the upstream speaks the client dialect).
+func CanTranslate(fromDialect, toDialect string) bool {
+	if fromDialect == toDialect && isSupported(fromDialect) {
+		return true
+	}
+	return (fromDialect == OpenAI && toDialect == Anthropic) ||
+		(fromDialect == Anthropic && toDialect == OpenAI)
+}
+
+func isSupported(d string) bool {
+	return d == OpenAI || d == Anthropic
+}
+
+// EndpointPath returns the canonical upstream inference path for the given dialect.
+func EndpointPath(d string) string {
+	switch d {
+	case Anthropic:
+		return "/v1/messages"
+	case OpenAI:
+		return "/v1/chat/completions"
+	default:
+		return ""
+	}
+}
+
+// TranslateRequest translates an inference request JSON body from fromDialect into
+// toDialect, setting the upstream model name.
+func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel string) ([]byte, error) {
+	switch {
+	case fromDialect == OpenAI && toDialect == Anthropic:
+		return openAIToAnthropicRequest(body, upstreamModel)
+	case fromDialect == Anthropic && toDialect == OpenAI:
+		return anthropicToOpenAIRequest(body, upstreamModel)
+	default:
+		return nil, fmt.Errorf("unsupported request translation %q -> %q", fromDialect, toDialect)
+	}
+}
+
+// TranslateResponse translates a successful non-streaming inference response body
+// from upstreamDialect into clientDialect. If responseModel is non-empty, it overrides
+// the response's `model` field (e.g. for response_model_mode: requested).
+func TranslateResponse(upstreamDialect, clientDialect string, body []byte, responseModel string) ([]byte, error) {
+	switch {
+	case upstreamDialect == Anthropic && clientDialect == OpenAI:
+		return anthropicToOpenAIResponse(body, responseModel)
+	case upstreamDialect == OpenAI && clientDialect == Anthropic:
+		return openAIToAnthropicResponse(body, responseModel)
+	default:
+		return nil, fmt.Errorf("unsupported response translation %q -> %q", upstreamDialect, clientDialect)
+	}
+}
+
+// StreamTranslator incrementally translates upstream SSE events into downstream SSE frames.
+type StreamTranslator interface {
+	// Feed consumes one complete upstream SSE event (eventName may be empty for OpenAI).
+	// It returns zero or more complete SSE frames (each ending with "\n\n") ready to flush
+	// downstream, and reports whether the event carried generated content (text, thinking,
+	// or tool-call delta) for content-bearing TTFT measurement.
+	//
+	// When the upstream reports an error in-band, Feed returns a *UpstreamError together
+	// with the client-dialect error frames: before the response is committed the caller
+	// should discard the frames and fall back; after, it should write them and record a
+	// failure.
+	Feed(eventName string, data []byte) (frames [][]byte, hasContent bool, err error)
+
+	// Finish flushes any open blocks and terminal framing when the upstream stream ends.
+	// If no terminal event was seen it returns a client-dialect error frame together with
+	// ErrStreamTruncated instead of fabricating a clean completion. Calling Finish
+	// multiple times or after a terminal event is a no-op.
+	Finish() (frames [][]byte, err error)
+}
+
+// KeepaliveFrame returns a frame that keeps a clientDialect SSE stream (and any
+// intermediary) alive without carrying content.
+func KeepaliveFrame(clientDialect string) []byte {
+	if clientDialect == Anthropic {
+		return []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")
+	}
+	return []byte(": keepalive\n\n")
+}
+
+// NewStreamTranslator constructs a stateful SSE translator from upstreamDialect to clientDialect.
+// includeUsage mirrors an OpenAI client's stream_options.include_usage: when true, usage
+// is sent in a separate chunk with empty choices after the finish chunk.
+func NewStreamTranslator(upstreamDialect, clientDialect, responseModel string, includeUsage bool) (StreamTranslator, error) {
+	switch {
+	case upstreamDialect == OpenAI && clientDialect == Anthropic:
+		return newOpenAIToAnthropicStream(responseModel), nil
+	case upstreamDialect == Anthropic && clientDialect == OpenAI:
+		return newAnthropicToOpenAIStream(responseModel, includeUsage), nil
+	default:
+		return nil, fmt.Errorf("unsupported stream translation %q -> %q", upstreamDialect, clientDialect)
+	}
+}

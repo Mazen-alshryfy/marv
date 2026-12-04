@@ -108,8 +108,12 @@ jobs:
               - 'scripts/**'
               # scripts/lint.sh also enforces that the Dockerfile's golang
               # digest matches the job containers', so a Dockerfile-only
-              # bump must run it too.
+              # bump must run it too -- and that go.mod's `go` directive and
+              # mise.toml's `go` and `shellcheck` match CI's, so a change to
+              # either file alone must not merge green-by-skip.
               - 'Dockerfile'
+              - 'go.mod'
+              - 'mise.toml'
 
   # ------------------------------------------------------------------------
   # Post-merge cancels pre-merge.

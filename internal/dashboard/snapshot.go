@@ -201,6 +201,8 @@ type providerIndex struct {
 	discovered   []string
 	hasSlots     bool
 	slots        catalog.SlotStats
+	hasQueue     bool
+	queue        catalog.QueueStats
 	aliases      []compiledAlias
 	aliasNames   map[string]struct{}
 	passthrough  []*glob.Pattern
@@ -229,6 +231,9 @@ func buildProviderIndex(cfg *config.Config, cat *catalog.Catalog) map[string]*pr
 		}
 		if slots, ok := cat.ProviderSlots(id); ok {
 			pi.hasSlots, pi.slots = true, slots
+		}
+		if q, ok := cat.ProviderQueue(id); ok {
+			pi.hasQueue, pi.queue = true, q
 		}
 		for _, a := range p.Aliases {
 			pi.aliasNames[a.As] = struct{}{}
@@ -285,6 +290,9 @@ func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []Provid
 			}
 			if pi.hasSlots {
 				view.Slots = &SlotView{Total: pi.slots.Total, Busy: pi.slots.Busy, UpdatedAt: pi.slots.UpdatedAt}
+			}
+			if pi.hasQueue {
+				view.Queue = &QueueView{Waiting: pi.queue.Waiting, Running: pi.queue.Running, UpdatedAt: pi.queue.UpdatedAt}
 			}
 		}
 		out = append(out, view)

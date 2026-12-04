@@ -389,6 +389,13 @@ func TestDashboardStateSnapshot(t *testing.T) {
 	if llama.Slots == nil || llama.Slots.Total != 2 || llama.Slots.Busy != 1 {
 		t.Fatalf("expected slot stats 1/2, got %+v", llama.Slots)
 	}
+	if v := findProvider(t, s, "vllm[iapetus]"); v.Queue != nil {
+		t.Fatalf("expected no queue view before a /metrics poll, got %+v", v.Queue)
+	}
+	fx.cat.SetProviderQueueForTest("vllm[iapetus]", catalog.QueueStats{Waiting: 9, Running: 4, UpdatedAt: time.Now()})
+	if q := findProvider(t, fx.dash.buildState(), "vllm[iapetus]").Queue; q == nil || q.Waiting != 9 || q.Running != 4 {
+		t.Fatalf("expected queue view 9 waiting / 4 running, got %+v", q)
+	}
 
 	// Aliased local model: visible, exposed, aliased.
 	vl := findModel(t, s, "llamacpp[yoshi]/qwen3.8-vl")

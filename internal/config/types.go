@@ -77,8 +77,10 @@ func (p PrometheusConfig) IsEnabled() bool {
 }
 
 type OTLPConfig struct {
-	Enabled  bool   `yaml:"enabled"`
-	Endpoint string `yaml:"endpoint"`
+	Enabled     bool              `yaml:"enabled"`
+	Endpoint    string            `yaml:"endpoint"`
+	ServiceName string            `yaml:"service_name"`
+	Headers     map[string]string `yaml:"headers"`
 }
 
 type ControlPlaneConfig struct {
@@ -122,10 +124,16 @@ func (c ControlPlaneConfig) IsAnyEnabled() bool {
 }
 
 type SessionsConfig struct {
-	Enabled          bool     `yaml:"enabled"`
-	TTL              Duration `yaml:"ttl"`
-	MaxEntries       int      `yaml:"max_entries"`
-	EscalationPolicy string   `yaml:"escalation_policy"` // "high_water_mark" | "reclassify_on_trigger"
+	Enabled    bool     `yaml:"enabled"`
+	TTL        Duration `yaml:"ttl"`
+	MaxEntries int      `yaml:"max_entries"`
+	// EscalationPolicy decides which classes a complex virtual model may reclassify to when an
+	// escalation trigger breaks a session's pin. "high_water_mark" (default) never classifies a
+	// session below the class it last reached in that model, even across turns served by the
+	// catch_all (classes must be declared smallest to largest);
+	// "reclassify_on_trigger" offers every eligible class, so a session can move to a smaller
+	// model after a trigger and oscillate across triggers. Between triggers both stay pinned.
+	EscalationPolicy string `yaml:"escalation_policy"`
 }
 
 type CircuitBreakersConfig struct {
@@ -138,8 +146,43 @@ type CircuitBreakerPolicy struct {
 	TTFTPer1kTokens      Duration `yaml:"ttft_per_1k_tokens"`
 	SlotUtilizationOpen  float64  `yaml:"slot_utilization_open"`
 	SlotUtilizationClose float64  `yaml:"slot_utilization_close"`
-	ConsecutiveErrors    int      `yaml:"consecutive_errors"`
-	Cooldown             Duration `yaml:"cooldown"`
+	// QueueDepthOpen / QueueDepthClose bound vLLM `num_requests_waiting` hysteresis. Unset
+	// open means DefaultQueueDepthOpen; an explicit 0 disables the queue signal. Unset close
+	// means open/2. See EffectiveQueueDepth for how a gpu_pool policy layers over the default.
+	QueueDepthOpen    *int     `yaml:"queue_depth_open"`
+	QueueDepthClose   *int     `yaml:"queue_depth_close"`
+	ConsecutiveErrors int      `yaml:"consecutive_errors"`
+	Cooldown          Duration `yaml:"cooldown"`
+}
+
+// DefaultQueueDepthOpen is the vLLM waiting-queue depth at which a provider is demoted
+// behind other candidates when circuit_breakers does not set queue_depth_open.
+const DefaultQueueDepthOpen = 8
+
+// EffectiveQueueDepth resolves the queue-depth thresholds in force for a provider: the
+// default policy, overlaid by its gpu_pool policy (nil when the provider has none). A pool
+// that sets queue_depth_open without queue_depth_close gets half its own open, not the
+// default's close. open == 0 means the queue signal is disabled.
+func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (open, closeAt int) {
+	open = DefaultQueueDepthOpen
+	if def.QueueDepthOpen != nil {
+		open = *def.QueueDepthOpen
+	}
+	closeP := def.QueueDepthClose
+	if pool != nil {
+		if pool.QueueDepthOpen != nil {
+			open = *pool.QueueDepthOpen
+			closeP = nil
+		}
+		if pool.QueueDepthClose != nil {
+			closeP = pool.QueueDepthClose
+		}
+	}
+	closeAt = open / 2
+	if closeP != nil {
+		closeAt = *closeP
+	}
+	return open, closeAt
 }
 
 type ProviderConfig struct {
@@ -170,6 +213,17 @@ type ProviderConfig struct {
 	Aliases             []AliasRule                  `yaml:"aliases"`
 	DefaultCapabilities *Capabilities                `yaml:"default_capabilities"`
 	Models              map[string]*ModelOverrideCfg `yaml:"models"`
+	// EmbeddedCapabilities controls whether marv's offline capability table for
+	// well-known models (internal/catalog/capabilities_table.yaml) seeds this
+	// provider's models. Defaults to true; false leaves only declared and
+	// discovered capabilities.
+	EmbeddedCapabilities *bool `yaml:"embedded_capabilities"`
+}
+
+// UseEmbeddedCapabilities reports whether the offline capability table applies to
+// this provider (default true).
+func (p *ProviderConfig) UseEmbeddedCapabilities() bool {
+	return p.EmbeddedCapabilities == nil || *p.EmbeddedCapabilities
 }
 
 type AliasRule struct {

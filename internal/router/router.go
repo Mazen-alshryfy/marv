@@ -15,6 +15,7 @@ import (
 	"github.com/gobwas/glob"
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/dialect"
 )
 
 var (
@@ -57,12 +58,15 @@ type Request struct {
 	Auth             *AuthResult
 	VirtualKeySecret string
 	RequestedModel   string
-	// Dialect is the incoming API dialect ("openai" or "anthropic"), or empty to disable dialect pruning.
-	Dialect       string
-	SessionID     string
-	Headers       map[string]string
-	Capabilities  catalog.RequestCapabilities
-	PromptExcerpt string
+	// Dialect is the incoming API dialect ("openai" or "anthropic"), or empty to disable dialect checks.
+	Dialect string
+	// RequireNativeDialect restricts routing to providers that natively speak Dialect
+	// (no cross-dialect translation), used by endpoints such as /v1/messages/count_tokens.
+	RequireNativeDialect bool
+	SessionID            string
+	Headers              map[string]string
+	Capabilities         catalog.RequestCapabilities
+	PromptExcerpt        string
 	// SkipClassifier resolves every complex virtual model straight to its catch_all
 	// instead of invoking the LLM classifier (used for token counting, which must not
 	// spend a classifier call). It does not affect sticky sessions: a caller that must
@@ -110,6 +114,7 @@ type RouteHop struct {
 	ClassifierChoice  string        `json:"classifier_choice,omitempty"`
 	ClassifierError   string        `json:"classifier_error,omitempty"`
 	ClassifierLatency time.Duration `json:"classifier_latency,omitempty"`
+	ClassifierStart   time.Time     `json:"-"` // when this hop's classifier loop began (trace span start)
 	UsedCatchAll      bool          `json:"used_catch_all,omitempty"`
 	ResponseModelMode string        `json:"response_model_mode,omitempty"`
 }
@@ -142,6 +147,7 @@ type Decision struct {
 	// internal tracking for post-dispatch sticky pin updates
 	chosenVM         string
 	chosenClassIndex int
+	sessionFloors    map[string]string // see SessionPin.Floors; replaced, never mutated in place
 	sessionKey       SessionKey
 	sessionsActive   bool
 }
@@ -394,6 +400,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		dec.sessionKey = sessKey
 		dec.sessionsActive = true
 		if pin, ok := r.sessions.Get(sessKey); ok {
+			dec.sessionFloors = pin.Floors
 			if pinOK, reason := r.validateStickyPin(s, pin, req, localOnly); pinOK {
 				pCopy := pin
 				preferredPin = &pCopy
@@ -479,6 +486,10 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		}
 	}
 
+	// Queue-saturated candidates go last (after any sticky promotion: a saturated pin was
+	// already escalated by validateStickyPin, so this only reorders, never drops).
+	plan = r.demoteQueueSaturated(plan)
+
 	// Final defense-in-depth invariant: NEVER return a non-local concrete target when LocalOnly is set!
 	if err := enforceLocalOnlyPlan(dec.LocalOnly, plan); err != nil {
 		return dec, err
@@ -505,6 +516,7 @@ func (r *Router) CommitSessionPin(dec *Decision, actualTargetID string) {
 		ClassName:      dec.ClassifierChoice,
 		ClassIndex:     dec.chosenClassIndex,
 		UpdatedAt:      time.Now(),
+		Floors:         dec.sessionFloors,
 	})
 }
 
@@ -545,7 +557,32 @@ func (r *Router) ResolveDeferred(ctx context.Context, req Request, dec *Decision
 	if err := enforceLocalOnlyPlan(dec.LocalOnly, steps); err != nil {
 		return nil, err
 	}
-	return steps, nil
+	return r.demoteQueueSaturated(steps), nil
+}
+
+// demoteQueueSaturated stably moves concrete candidates whose provider's request queue is
+// latched saturated (vLLM /metrics, see CircuitBreaker.QueueSaturated) behind every other
+// step, deferred fallbacks included. They stay in the plan, so a saturated server is still
+// used when nothing ahead of it can serve the request: queue saturation spills traffic over
+// to alternatives but never sheds it.
+func (r *Router) demoteQueueSaturated(plan []PlanStep) []PlanStep {
+	if r.breaker == nil || len(plan) < 2 {
+		return plan
+	}
+	var head, tail []PlanStep
+	for _, st := range plan {
+		if st.Target != nil {
+			if sat, _ := r.breaker.QueueSaturated(st.Target.ProviderID, st.Target.ProviderCfg); sat {
+				tail = append(tail, st)
+				continue
+			}
+		}
+		head = append(head, st)
+	}
+	if len(tail) == 0 || len(head) == 0 {
+		return plan
+	}
+	return append(head, tail...)
 }
 
 func enforceLocalOnlyPlan(localOnly bool, plan []PlanStep) error {
@@ -587,11 +624,14 @@ func (r *Router) validateStickyPin(s *Snapshot, pin SessionPin, req Request, loc
 	if localOnly && !r.isTargetLocal(s, pin.TargetID) {
 		return false, "local_only_privacy"
 	}
-	if !r.isTargetDialectCompatible(s, pin.TargetID, req.Dialect) {
+	if !r.isTargetDialectCompatible(s, pin.TargetID, req.Dialect, req.RequireNativeDialect) {
 		return false, "dialect_mismatch"
 	}
 	if !r.isTargetAvailable(s, pin.TargetID) {
 		return false, "target_unavailable_or_saturated"
+	}
+	if r.isTargetQueueSaturated(s, pin.TargetID) {
+		return false, "target_queue_saturated"
 	}
 	if err := r.checkTargetCapabilities(pin.TargetID, req.Capabilities); err != nil {
 		return false, "capability_escalation:" + err.Error()
@@ -645,7 +685,7 @@ func (r *Router) resolveTarget(
 	if err != nil {
 		return nil, err
 	}
-	if req.Dialect != "" && rt.ProviderCfg != nil && !rt.ProviderCfg.Speaks(req.Dialect) {
+	if !providerCompatibleWithDialect(rt.ProviderCfg, req.Dialect, req.RequireNativeDialect) {
 		return nil, fmt.Errorf("%w: model %q speaks %v, endpoint expects %q", ErrDialectMismatch, rt.CanonicalID, rt.ProviderCfg.Dialects, req.Dialect)
 	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
@@ -700,6 +740,7 @@ func (r *Router) resolveComplex(
 						dec.ClassifierChoice = cls.Name
 						dec.chosenVM = vmID
 						dec.chosenClassIndex = i
+						dec.recordClassFloor(vmID, cls.Name)
 						dec.SessionHit = true
 						dec.Hops = append(dec.Hops, hop)
 						return promoted, nil
@@ -714,18 +755,19 @@ func (r *Router) resolveComplex(
 	// Classifiers skip request capability checks and dialect filtering, but MUST honor drains
 	// and circuit breakers (forClassifier=true prevents sending drained targets as a fallback).
 	clfPlan, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, false, true, "", nil, nil)
-	clfCandidates := concreteCandidates(clfPlan)
+	clfCandidates := concreteCandidates(r.demoteQueueSaturated(clfPlan))
 	clfAvailable := err == nil && len(clfCandidates) > 0
 	if dec.LocalOnly && !clfAvailable {
 		return nil, fmt.Errorf("%w: complex model %q has no healthy local classifier", ErrLocalOnlyViolation, vmID)
 	}
 
-	// High-water-mark floor: if escalating within the same complex virtual model under
-	// high_water_mark policy, never downgrade to a lower-index class than previously reached.
+	// High-water-mark floor: under high_water_mark (the default, so unset counts too), never
+	// classify a session below the class it last reached in this complex virtual model, whether
+	// or not this turn was triggered. reclassify_on_trigger offers every eligible class instead.
 	// Note: classes are ordered from smallest/cheapest to largest/most capable per spec §2.8.
 	minClassIdx := -1
-	if escalatedPin != nil && escalatedPin.VirtualModelID == vmID && s.Cfg.Sessions.EscalationPolicy == "high_water_mark" {
-		minClassIdx = escalatedPin.ClassIndex
+	if s.Cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
+		minClassIdx = classFloorIndex(vm, dec.sessionFloors[vmID])
 	}
 
 	// 2. Pre-classification candidate pruning (spec v0.3):
@@ -832,6 +874,7 @@ func (r *Router) resolveComplex(
 	}
 	totalLatency := time.Since(clfStart)
 	cancel()
+	hop.ClassifierStart = clfStart
 	hop.ClassifierLatency = totalLatency
 	dec.ClassifierLatency = totalLatency
 
@@ -860,6 +903,7 @@ func (r *Router) resolveComplex(
 		if ic.cfg.Name == choice {
 			dec.chosenVM = vmID
 			dec.chosenClassIndex = ic.idx
+			dec.recordClassFloor(vmID, ic.cfg.Name)
 			steps, err := r.resolveRouteSpec(ctx, s, ic.cfg.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin)
 			if err != nil || len(steps) == 0 {
 				dec.UsedCatchAll = true
@@ -908,13 +952,13 @@ func (r *Router) classEligibleForClassification(
 
 	// Rule B: Dialect & Availability (health + circuit breaker + drains) checked on PRIMARY
 	// OR at least one healthy+capable+compatible fallback.
-	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) && r.isTargetAvailable(s, pruned.Target) {
+	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect, req.RequireNativeDialect) && r.isTargetAvailable(s, pruned.Target) {
 		return true, ""
 	}
 	if r.hasHealthyCapableFallback(s, pruned, req, localOnly) {
 		return true, ""
 	}
-	if !r.isTargetDialectCompatible(s, pruned.Target, req.Dialect) {
+	if !r.isTargetDialectCompatible(s, pruned.Target, req.Dialect, req.RequireNativeDialect) {
 		return false, "dialect_mismatch"
 	}
 	return false, "unhealthy_or_circuit_open"
@@ -938,7 +982,7 @@ func (r *Router) virtualModelReachable(
 	if vm.Type == "complex" {
 		if localOnly {
 			clf := pruneRouteForLocalOnly(s, vm.Classifier, true)
-			if clf == nil || clf.Target == "" || !r.hasAnyAvailableTarget(s, clf, "") {
+			if clf == nil || clf.Target == "" || !r.hasAnyAvailableTarget(s, clf, "", false) {
 				return false
 			}
 		}
@@ -949,13 +993,13 @@ func (r *Router) virtualModelReachable(
 		}
 		// Catch-all is never capability-checked, only local-only & availability checked.
 		ca := pruneRouteForLocalOnly(s, vm.CatchAll, localOnly)
-		return ca != nil && ca.Target != "" && r.hasAnyAvailableTarget(s, ca, req.Dialect)
+		return ca != nil && ca.Target != "" && r.hasAnyAvailableTarget(s, ca, req.Dialect, req.RequireNativeDialect)
 	}
 	pruned := pruneRouteForLocalOnly(s, vm.Route, localOnly)
-	return pruned != nil && pruned.Target != "" && r.hasAnyAvailableTarget(s, pruned, req.Dialect)
+	return pruned != nil && pruned.Target != "" && r.hasAnyAvailableTarget(s, pruned, req.Dialect, req.RequireNativeDialect)
 }
 
-func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, dialect string) bool {
+func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, reqDialect string, requireNative bool) bool {
 	if pruned == nil {
 		return false
 	}
@@ -966,7 +1010,7 @@ func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, dialect
 		if _, isVM := s.VirtualModels[t]; isVM {
 			return true
 		}
-		return r.isTargetDialectCompatible(s, t, dialect) && r.isTargetAvailable(s, t)
+		return r.isTargetDialectCompatible(s, t, reqDialect, requireNative) && r.isTargetAvailable(s, t)
 	}
 	if check(pruned.Target) || check(pruned.PriorityFallback) {
 		return true
@@ -990,7 +1034,7 @@ func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req 
 		if localOnly && !r.isTargetLocal(s, target) {
 			return false
 		}
-		if !r.isTargetDialectCompatible(s, target, req.Dialect) {
+		if !r.isTargetDialectCompatible(s, target, req.Dialect, req.RequireNativeDialect) {
 			return false
 		}
 		if !r.isTargetAvailable(s, target) {
@@ -1026,7 +1070,7 @@ func (r *Router) resolveRouteSpec(
 	depth int,
 	isCatchAll bool,
 	forClassifier bool,
-	dialect string,
+	reqDialect string,
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
 ) ([]PlanStep, error) {
@@ -1050,7 +1094,7 @@ func (r *Router) resolveRouteSpec(
 		if err != nil {
 			return
 		}
-		if dialect != "" && rt.ProviderCfg != nil && !rt.ProviderCfg.Speaks(dialect) {
+		if !providerCompatibleWithDialect(rt.ProviderCfg, reqDialect, req.RequireNativeDialect) {
 			return
 		}
 		capOK := skipCaps || r.checkTargetCapabilities(rt.CanonicalID, req.Capabilities) == nil
@@ -1103,7 +1147,7 @@ func (r *Router) resolveRouteSpec(
 			eligibleFB = append(eligibleFB, fb)
 			continue
 		}
-		if dialect != "" && !r.isTargetDialectCompatible(s, fb.Target, dialect) {
+		if reqDialect != "" && !r.isTargetDialectCompatible(s, fb.Target, reqDialect, req.RequireNativeDialect) {
 			continue
 		}
 		if !r.isTargetAvailable(s, fb.Target) {
@@ -1152,7 +1196,7 @@ func (r *Router) resolveRouteSpec(
 					d, _ := r.breaker.IsDrained(rt.CanonicalID, rt.ProviderID)
 					return d
 				}()
-				if !drained && (dialect == "" || rt.ProviderCfg.Speaks(dialect)) {
+				if !drained && providerCompatibleWithDialect(rt.ProviderCfg, reqDialect, req.RequireNativeDialect) {
 					out = append(out, PlanStep{Target: &rt})
 				}
 			}
@@ -1361,8 +1405,8 @@ func (r *Router) isTargetLocal(s *Snapshot, target string) bool {
 	return ok && p.Local
 }
 
-func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, dialect string) bool {
-	if dialect == "" {
+func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, reqDialect string, requireNative bool) bool {
+	if reqDialect == "" {
 		return true
 	}
 	ref, err := config.ParseModelRef(target)
@@ -1370,7 +1414,23 @@ func (r *Router) isTargetDialectCompatible(s *Snapshot, target string, dialect s
 		return false
 	}
 	p, ok := s.Cfg.Providers[ref.Provider]
-	return ok && p.Speaks(dialect)
+	return ok && providerCompatibleWithDialect(p, reqDialect, requireNative)
+}
+
+func providerCompatibleWithDialect(p *config.ProviderConfig, reqDialect string, requireNative bool) bool {
+	if reqDialect == "" {
+		return true
+	}
+	if p == nil {
+		return false
+	}
+	if p.Speaks(reqDialect) {
+		return true
+	}
+	if requireNative {
+		return false
+	}
+	return dialect.CanTranslate(reqDialect, p.Dialect)
 }
 
 func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {
@@ -1386,6 +1446,21 @@ func (r *Router) isTargetAvailable(s *Snapshot, canonicalID string) bool {
 		}
 	}
 	return true
+}
+
+// isTargetQueueSaturated reports whether a concrete target's provider queue is latched
+// saturated. Sticky pins escalate on it ("sticky until saturated", spec §2.9); planning
+// only demotes such targets (demoteQueueSaturated).
+func (r *Router) isTargetQueueSaturated(s *Snapshot, canonicalID string) bool {
+	if r.breaker == nil {
+		return false
+	}
+	ref, err := config.ParseModelRef(canonicalID)
+	if err != nil {
+		return false
+	}
+	sat, _ := r.breaker.QueueSaturated(ref.Provider, s.Cfg.Providers[ref.Provider])
+	return sat
 }
 
 func (r *Router) isTargetHealthy(canonicalID string) bool {

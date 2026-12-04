@@ -38,19 +38,22 @@ sessions:
   enabled: true
   ttl: 45m
   max_entries: 10000
-  escalation_policy: high_water_mark # high_water_mark | reclassify_on_trigger
+  escalation_policy: high_water_mark # default; on a trigger, never step down to an earlier-declared class. reclassify_on_trigger: any eligible class, so sessions can move down (and oscillate)
 
 circuit_breakers:
   default:
     ttft_threshold: 5s
     slot_utilization_open: 0.90
     slot_utilization_close: 0.70
+    queue_depth_open: 8
+    queue_depth_close: 4
     consecutive_errors: 3
     cooldown: 30s
   pools:
     yoshi-gpu-0:
       slot_utilization_open: 0.95
       slot_utilization_close: 0.75
+      queue_depth_open: 0
 
 providers:
   anthropic:
@@ -111,6 +114,7 @@ providers:
     local: true
     base_url: http://iapetus.lab.home.arpa:8000
     discover: true
+    embedded_capabilities: false # fine-tunes served under their base model's name: don't apply the built-in table
     # Keyless provider + manual fallback defaults if /props unavailable
     default_capabilities:
       vision: false
