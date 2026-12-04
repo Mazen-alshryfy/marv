@@ -376,6 +376,7 @@ type VirtualModel struct {
 	Classifier        *RouteSpec    `yaml:"classifier"`
 	CatchAll          *RouteSpec    `yaml:"catch_all"`
 	Classes           []ClassConfig `yaml:"classes"`
+	Capabilities      *Capabilities `yaml:"capabilities"`
 }
 
 type RouteSpec struct {

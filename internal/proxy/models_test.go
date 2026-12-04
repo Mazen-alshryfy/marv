@@ -482,3 +482,145 @@ func TestGetModel(t *testing.T) {
 		assertAnthropicNullables(t, tc.wantID, body)
 	}
 }
+
+func TestVirtualModelCapabilities(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer up.Close()
+
+	rawYAML := `
+version: 1
+providers:
+  up:
+    type: openai-compatible
+    dialect: openai
+    local: false
+    base_url: ` + up.URL + `
+    keys: ["secret"]
+    passthrough: ["m1"]
+virtual_keys:
+  open:
+    name: Open
+    key: vk-open
+virtual_providers:
+  virtual:
+    models:
+      coder:
+        type: simple
+        route:
+          target: up/m1
+        capabilities:
+          vision: true
+          tools: true
+          context_window: 131072
+          max_output_tokens: 8192
+      uncapped:
+        type: simple
+        route:
+          target: up/m1
+      emptycaps:
+        type: simple
+        route:
+          target: up/m1
+        capabilities: {}
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cloned := cfg.Clone()
+	*cloned.VirtualProviders["virtual"].Models["coder"].Capabilities.ContextWindow = 999
+	if got := *cfg.VirtualProviders["virtual"].Models["coder"].Capabilities.ContextWindow; got != 131072 {
+		t.Fatalf("Clone aliased VirtualModel.Capabilities: original mutated to %d", got)
+	}
+
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	srv := New(rt, cat, telemetry.New(cfg.Telemetry, nil))
+	dataSrv := httptest.NewServer(srv.DataHandler())
+	defer dataSrv.Close()
+
+	checkCoder := func(t *testing.T, raw []byte) {
+		t.Helper()
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if got := string(m["max_input_tokens"]); got != "131072" {
+			t.Errorf("virtual/coder max_input_tokens = %s, want 131072", got)
+		}
+		if got := string(m["max_tokens"]); got != "8192" {
+			t.Errorf("virtual/coder max_tokens = %s, want 8192", got)
+		}
+		mcRaw, ok := m["marv_capabilities"]
+		if !ok {
+			t.Fatalf("virtual/coder missing marv_capabilities in %s", raw)
+		}
+		var mc config.Capabilities
+		if err := json.Unmarshal(mcRaw, &mc); err != nil {
+			t.Fatalf("decode marv_capabilities: %v", err)
+		}
+		if mc.ContextWindow == nil || *mc.ContextWindow != 131072 ||
+			mc.MaxOutputTokens == nil || *mc.MaxOutputTokens != 8192 ||
+			mc.Vision == nil || !*mc.Vision ||
+			mc.Tools == nil || !*mc.Tools {
+			t.Errorf("unexpected marv_capabilities: %+v", mc)
+		}
+	}
+
+	checkNull := func(t *testing.T, name string, raw []byte) {
+		t.Helper()
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("%s decode: %v", name, err)
+		}
+		if got := string(m["max_input_tokens"]); got != "null" {
+			t.Errorf("%s max_input_tokens = %s, want null", name, got)
+		}
+		if got := string(m["max_tokens"]); got != "null" {
+			t.Errorf("%s max_tokens = %s, want null", name, got)
+		}
+		if mc, ok := m["marv_capabilities"]; ok {
+			t.Errorf("%s unexpectedly present marv_capabilities = %s", name, mc)
+		}
+	}
+
+	page := listModels(t, dataSrv.URL, "vk-open", "")
+	byID := map[string]json.RawMessage{}
+	for _, d := range page.Data {
+		var hdr struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(d, &hdr); err != nil {
+			t.Fatalf("decode id: %v", err)
+		}
+		byID[hdr.ID] = d
+	}
+	checkCoder(t, byID["virtual/coder"])
+	checkNull(t, "virtual/uncapped", byID["virtual/uncapped"])
+	checkNull(t, "virtual/emptycaps", byID["virtual/emptycaps"])
+
+	code, singleBody := getJSON(t, dataSrv.URL+"/v1/models/virtual/coder", bearer("vk-open"))
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/models/virtual/coder status %d: %s", code, singleBody)
+	}
+	checkCoder(t, singleBody)
+
+	code, uncappedBody := getJSON(t, dataSrv.URL+"/v1/models/virtual/uncapped", bearer("vk-open"))
+	if code != http.StatusOK {
+		t.Fatalf("GET /v1/models/virtual/uncapped status %d: %s", code, uncappedBody)
+	}
+	checkNull(t, "virtual/uncapped single", uncappedBody)
+}

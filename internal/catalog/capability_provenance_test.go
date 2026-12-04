@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -174,5 +175,72 @@ func TestTableMaxInputTokensRejectionAndFallthrough(t *testing.T) {
 	err = check("gpt-5.2", 399001)
 	if !errors.As(err, &ce) || ce.Field != "context_window" || ce.Source == nil || ce.Source.Kind != config.SourceEmbeddedTable {
 		t.Fatalf("gpt-5.2 over its window: want context_window from the table, got %#v", err)
+	}
+}
+
+func TestVirtualModelCapabilitiesProvenance(t *testing.T) {
+	cfg := &config.Config{
+		Providers: map[string]*config.ProviderConfig{
+			"cloud": {
+				Type:    "openai",
+				Dialect: "openai",
+				BaseURL: "https://api.example.com",
+				Keys:    []string{"k"},
+			},
+		},
+		VirtualProviders: map[string]*config.VirtualProvider{
+			"virtual": {
+				Models: map[string]*config.VirtualModel{
+					"coder": {
+						Type:  "simple",
+						Route: &config.RouteSpec{Target: "cloud/gpt-5.4-mini"},
+						Capabilities: &config.Capabilities{
+							Vision:          boolPtr(true),
+							ContextWindow:   intp(128000),
+							MaxInputTokens:  intp(100000),
+							MaxOutputTokens: intp(8192),
+						},
+					},
+					"plain": {
+						Type:  "simple",
+						Route: &config.RouteSpec{Target: "cloud/gpt-5.4-mini"},
+					},
+					"empty": {
+						Type:         "simple",
+						Route:        &config.RouteSpec{Target: "cloud/gpt-5.4-mini"},
+						Capabilities: &config.Capabilities{},
+					},
+				},
+			},
+		},
+	}
+
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("New catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	coder, ok := cat.Get("virtual/coder")
+	if !ok || coder.Capabilities == nil {
+		t.Fatalf("virtual/coder missing capabilities: %+v (ok=%v)", coder, ok)
+	}
+	for _, f := range []string{"vision", "context_window", "max_input_tokens", "max_output_tokens"} {
+		if src, ok := coder.CapSources[f]; !ok || src.Kind != config.SourceModelConfig {
+			t.Errorf("virtual/coder CapSources[%q] = %+v (ok=%v), want %q", f, src, ok, config.SourceModelConfig)
+		}
+	}
+	if len(coder.CapSources) != 4 {
+		t.Errorf("virtual/coder CapSources len = %d (%+v), want 4", len(coder.CapSources), coder.CapSources)
+	}
+
+	for _, id := range []string{"virtual/plain", "virtual/empty"} {
+		m, ok := cat.Get(id)
+		if !ok {
+			t.Fatalf("%s missing from catalog", id)
+		}
+		if m.Capabilities != nil || len(m.CapSources) != 0 {
+			t.Errorf("%s should keep nil capabilities and empty sources, got caps=%+v sources=%+v", id, m.Capabilities, m.CapSources)
+		}
 	}
 }

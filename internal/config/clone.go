@@ -195,6 +195,7 @@ func cloneVirtualModel(vm *VirtualModel) *VirtualModel {
 	vc.Route = cloneRouteSpec(vm.Route)
 	vc.Classifier = cloneRouteSpec(vm.Classifier)
 	vc.CatchAll = cloneRouteSpec(vm.CatchAll)
+	vc.Capabilities = cloneCapabilities(vm.Capabilities)
 	if vm.Classes != nil {
 		vc.Classes = make([]ClassConfig, len(vm.Classes))
 		for i, cls := range vm.Classes {

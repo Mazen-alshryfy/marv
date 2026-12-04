@@ -1450,14 +1450,21 @@ func (c *Catalog) rebuildEntries() {
 			if vp == nil {
 				continue
 			}
-			for mName := range vp.Models {
+			for mName, vm := range vp.Models {
 				canon := vpName + "/" + mName
+				var caps *config.Capabilities
+				var capSrc config.CapabilityProvenance
+				if vm != nil && vm.Capabilities != nil && len(vm.Capabilities.SetFields()) > 0 {
+					caps, capSrc = (*config.Capabilities)(nil).MergeTraced(nil, vm.Capabilities, config.CapabilitySource{Kind: config.SourceModelConfig})
+				}
 				next[canon] = &ModelEntry{
-					ID:       canon,
-					Provider: vpName,
-					Virtual:  true,
-					Exposed:  true,
-					Status:   StatusHealthy,
+					ID:           canon,
+					Provider:     vpName,
+					Virtual:      true,
+					Exposed:      true,
+					Status:       StatusHealthy,
+					Capabilities: caps,
+					CapSources:   capSrc,
 				}
 			}
 		}
