@@ -1,3 +1,8 @@
 [tools]
-go = "latest"
+# Exact, matching go.mod's `go` directive and the digest-pinned golang image CI
+# builds with (Dockerfile + the three workflow `image:` lines). `latest` here
+# would let a workstation compile with a toolchain no CI job runs; the four
+# references and both version strings move together in one Renovate PR
+# (renovate.json's `golang toolchain` group).
+go = "1.27.4"
 shellcheck = "0.11.0"  # CI installs the same pin (ci.yaml lint job); `scripts/lint.sh` requires it

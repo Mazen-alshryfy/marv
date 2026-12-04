@@ -128,8 +128,7 @@ affordances guarded by the `preflight` job:
 ## Pins
 
 Actions are pinned to full commit SHAs with `# vX.Y.Z` comments. Container images (`golang:1.27-bookworm`, distroless
-`nonroot`) are digest-pinned in both the workflows and the Dockerfile —
-Renovate's `docker` manager bumps them. `helm` (4.2.4) is version+sha256 pinned with a matching-version guard; the
+`nonroot`) are digest-pinned in both the workflows and the Dockerfile. `helm` (4.2.4) is version+sha256 pinned with a matching-version guard; the
 refresh command is in the step comment. `shellcheck` (0.11.0) is sha256-pinned in the `lint` job
 and version-pinned in `mise.toml`; `scripts/lint.sh` refuses to run
 without it (actionlint otherwise skips `run:` scripts silently) and also
@@ -139,7 +138,44 @@ version-pinned in the scripts CI calls; govulncheck additionally
 pins an x/tools bump because x/vuln v1.1.4's bundled one panics on go1.27
 stdlib — rationale in the script, verification via the Go module checksum
 database. No arm64 pins exist — adding them is a deliberate change, not an
-accident.
+accident. `go` is exact in both places it is a version rather than an image:
+go.mod's directive and `mise.toml`'s tool pin, so a workstation cannot build
+with a toolchain no CI job runs.
+
+## Dependency updates (Renovate)
+
+`renovate.json` in the repo root is the whole configuration, and the Renovate
+that reads it is the self-hosted one in mwpastore/homelab — so the repo still
+needs a `RenovateJob` there (`k8s/gitops/renovate/job/renovatejob.yaml`,
+`discoveryFilters: [mwpastore/marv]`, the same `requireConfig: "required"` the
+other jobs use) before anything scans marv. Managers are allow-listed: `gomod`,
+`github-actions`, `dockerfile`, `mise`, plus three `custom.regex` pins for the
+versions the scripts carry. `helm-values` is off on purpose —
+`charts/marv/values.yaml`'s `image.tag` is empty by design and filled from
+`.Chart.AppVersion`, which CI stamps per build.
+
+Measured on renovate:45.14.1 with a local `--dry-run` (full lookups): the
+`dockerfile` manager takes the Dockerfile `FROM`s, while the three workflow
+`container:` `image:` lines belong to the `github-actions` manager as depType
+`container`. Hence the Actions group matches depTypes (`action`, `uses-with`)
+rather than the manager — otherwise a toolchain bump would be split across two
+PRs and `scripts/lint.sh`'s lockstep check would fail the one that lands second.
+Tested by pinning all four references to an older `golang:1.26-bookworm` in a
+scratch copy: one branch (`renovate/golang-toolchain`), four updates.
+
+| Pin | Moved by | Notes |
+|---|---|---|
+| go.mod requires + `go` directive | Renovate, group `go modules` | minor/patch weekly; a major is its own PR (import path moves) |
+| action SHAs + `# vX.Y.Z` | Renovate, group `GitHub Actions` | `helpers:pinGitHubActionDigests` adds a SHA to any that lack one |
+| `golang` tag+digest (4 sites), `go` (go.mod + mise.toml) | Renovate, group `golang toolchain` | one PR, because lint.sh refuses a split |
+| distroless `nonroot`, BuildKit `# syntax` | Renovate, group `base images` | distroless moves by digest only — `nonroot` is not a version |
+| `actionlint`, `govulncheck`, `x/tools` in `scripts/` | Renovate, group `CI tool pins` | fetched through the module proxy, so the checksum DB verifies them |
+| `helm` 4.2.4 + sha256, `shellcheck` 0.11.0 + sha256 | **hand** | Renovate cannot recompute a tarball digest; shellcheck is pinned twice (mise.toml + the `lint` job) and a one-sided bump breaks the local-equals-CI rule set silently |
+
+Nothing is automerged, and every group is scheduled `on monday` (UTC) — so the
+job must run on Mondays (a schedule outside its run window never fires), and it
+wants `dockerMaxPages: 10` like homelab's: hub.docker.com answers 403 on page 11
+of `library/golang`'s tag list, and digest lookups succeed under that cap.
 
 ## Deliberately left out
 
@@ -154,8 +190,8 @@ accident.
 
 - Ruleset on `main`: require the `CI` check; admin-update-only to match
   homelab.
-- Renovate config (`docker`, `go`, `github-actions` managers) — the suite's
-  comments already assume it reads `runs-on` and the digest pins.
+- The marv `RenovateJob` in mwpastore/homelab, so `renovate.json` actually gets
+  read (see Dependency updates).
 - A `version` var in `cmd/marv` + Dockerfile `ARG APP_VERSION` ldflags stamp
   so the binary can self-report its build — until then `_container.yaml`
   passes no build-args.
