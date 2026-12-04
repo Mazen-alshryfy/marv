@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // envVarPattern matches `${env.NAME}`, and `$${env.NAME}`: the doubled dollar is the

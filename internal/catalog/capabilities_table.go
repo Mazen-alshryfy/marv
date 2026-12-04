@@ -12,7 +12,7 @@ import (
 
 	"github.com/gobwas/glob"
 	"github.com/mwpastore/marv/internal/config"
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 )
 
 //go:embed capabilities_table.yaml
