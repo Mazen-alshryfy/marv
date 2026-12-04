@@ -388,12 +388,71 @@ type VirtualProvider struct {
 }
 
 type VirtualModel struct {
-	Type              string        `yaml:"type"` // "simple" | "complex"
-	ResponseModelMode string        `yaml:"response_model_mode"`
-	Route             *RouteSpec    `yaml:"route"`
-	Classifier        *RouteSpec    `yaml:"classifier"`
-	CatchAll          *RouteSpec    `yaml:"catch_all"`
-	Classes           []ClassConfig `yaml:"classes"`
+	Type              string `yaml:"type"` // "simple" | "complex"
+	ResponseModelMode string `yaml:"response_model_mode"`
+	// CapabilitiesFrom designates the target whose capabilities this virtual
+	// model inherits for /v1/models and dashboard reporting (advisory metadata
+	// only — routing always capability-checks each concrete target fail-open,
+	// never the virtual model).
+	//
+	// For simple models, unset defaults to route.target, and an explicit value
+	// accepts a canonical "<provider>/<model>" reference (real or virtual).
+	// For complex models, inheritance is opt-in (unset inherits nothing, so YAML
+	// class order never silently changes advertised limits); an explicit value
+	// accepts a class name, "catch_all", or a canonical "<provider>/<model>"
+	// reference (real or virtual).
+	CapabilitiesFrom string `yaml:"capabilities_from"`
+	// Capabilities optionally defines or overrides individual capability fields
+	// on top of the inherited target's capabilities (non-nil fields win,
+	// attributed to model_config provenance).
+	Capabilities *Capabilities `yaml:"capabilities"`
+	Route        *RouteSpec    `yaml:"route"`
+	Classifier   *RouteSpec    `yaml:"classifier"`
+	CatchAll     *RouteSpec    `yaml:"catch_all"`
+	Classes      []ClassConfig `yaml:"classes"`
+}
+
+// ResolveCapabilitiesTarget returns the immediate canonical `<provider>/<model>`
+// target from which vm inherits capabilities, or "" when vm does not inherit
+// from a target.
+//
+// Resolution rules:
+//   - Simple model with CapabilitiesFrom empty: route.target.
+//   - Complex model with CapabilitiesFrom empty: "" (explicit opt-in required;
+//     classes[0] is never implicitly selected).
+//   - Complex model with CapabilitiesFrom set: "catch_all" resolves to
+//     catch_all.target, and a matching class name resolves to that class's
+//     route.target.
+//   - Otherwise CapabilitiesFrom is a canonical `<provider>/<model>` reference
+//     (real or virtual). Because class names cannot contain '/' and "catch_all"
+//     is reserved, selectors and canonical refs are unambiguous.
+func (vm *VirtualModel) ResolveCapabilitiesTarget() string {
+	if vm == nil {
+		return ""
+	}
+	if vm.CapabilitiesFrom == "" {
+		if vm.Type == "simple" && vm.Route != nil {
+			return vm.Route.Target
+		}
+		return ""
+	}
+	if vm.Type == "complex" {
+		if vm.CapabilitiesFrom == "catch_all" {
+			if vm.CatchAll != nil {
+				return vm.CatchAll.Target
+			}
+			return ""
+		}
+		for _, cls := range vm.Classes {
+			if cls.Name == vm.CapabilitiesFrom {
+				if cls.Route != nil {
+					return cls.Route.Target
+				}
+				return ""
+			}
+		}
+	}
+	return vm.CapabilitiesFrom
 }
 
 type RouteSpec struct {
@@ -543,7 +602,13 @@ func (c *Config) ReferencedRealModels() []ModelRef {
 	add(c.Routing.CatchAll)
 
 	for _, vp := range c.VirtualProviders {
+		if vp == nil {
+			continue
+		}
 		for _, vm := range vp.Models {
+			if vm == nil {
+				continue
+			}
 			addRoute(vm.Route)
 			addRoute(vm.Classifier)
 			addRoute(vm.CatchAll)

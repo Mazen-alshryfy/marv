@@ -60,6 +60,11 @@ type ModelEntry struct {
 	// CapSources records which layer set each known capability field (see
 	// resolveCaps). Operator-facing only: never serialize it to clients.
 	CapSources config.CapabilityProvenance `json:"capability_sources,omitempty"`
+
+	// CapabilitiesFrom is the canonical `<provider>/<model>` target from which a
+	// virtual model inherits capabilities (empty for real models). Operator-facing
+	// only: never serialize it to /v1/models clients.
+	CapabilitiesFrom string `json:"capabilities_from,omitempty"`
 }
 
 // SlotStats captures live slot utilization for local servers (e.g. llama.cpp /slots).
@@ -138,6 +143,7 @@ type Catalog struct {
 	mu        sync.RWMutex
 	models    map[string]*ModelEntry // canonical `<provider>/<model>` -> entry
 	ready     bool
+	capWarned sync.Map // deduplicates warnings when a VM capabilities override exceeds an inherited token limit
 }
 
 // New initializes a Catalog from a validated Config.
@@ -787,6 +793,9 @@ func (c *Catalog) SetModelHealthForTest(canonicalID string, status HealthStatus,
 	if caps != nil {
 		e.Capabilities = caps
 		e.CapSources = nil
+		if !e.Virtual && cfg != nil {
+			c.resolveVirtualEntries(cfg, c.models)
+		}
 	}
 	c.ready = true
 }
@@ -1530,28 +1539,235 @@ func (c *Catalog) rebuildEntries() {
 		}
 	}
 
-	// Register virtual models as exposed entries.
+	// Register virtual models as exposed entries, inheriting capabilities and
+	// provenance from their resolved capabilities target (with any explicit
+	// virtual-model capabilities block layered on top).
 	if cfg := c.cfg.Load(); cfg != nil {
-		for vpName, vp := range cfg.VirtualProviders {
-			if vp == nil {
-				continue
-			}
-			for mName := range vp.Models {
-				canon := vpName + "/" + mName
-				next[canon] = &ModelEntry{
-					ID:       canon,
-					Provider: vpName,
-					Virtual:  true,
-					Exposed:  true,
-					Status:   StatusHealthy,
-				}
-			}
-		}
+		c.resolveVirtualEntries(cfg, next)
 	}
 
 	c.mu.Lock()
 	c.models = next
 	c.mu.Unlock()
+}
+
+// resolveVirtualEntries populates (or refreshes) virtual model entries in
+// models after all real model entries are present. Virtual models form a DAG
+// (enforced by config.Validate); a visiting guard prevents infinite recursion
+// even on unvalidated configs.
+func (c *Catalog) resolveVirtualEntries(cfg *config.Config, models map[string]*ModelEntry) {
+	type vmSpec struct {
+		provider string
+		vm       *config.VirtualModel
+	}
+	vmByID := make(map[string]vmSpec)
+	vmIDs := make([]string, 0)
+	for vpName, vp := range cfg.VirtualProviders {
+		if vp == nil {
+			continue
+		}
+		for mName, vm := range vp.Models {
+			canon := vpName + "/" + mName
+			vmByID[canon] = vmSpec{provider: vpName, vm: vm}
+			vmIDs = append(vmIDs, canon)
+		}
+	}
+	sort.Strings(vmIDs)
+
+	// Clear existing virtual entries so re-resolution (e.g. after test overrides)
+	// recomputes chained virtual models cleanly rather than reading stale entries.
+	for _, canon := range vmIDs {
+		delete(models, canon)
+	}
+
+	visiting := make(map[string]bool, len(vmIDs))
+	var resolve func(canon string) *ModelEntry
+	resolve = func(canon string) *ModelEntry {
+		if existing, ok := models[canon]; ok {
+			return existing
+		}
+		spec, ok := vmByID[canon]
+		if !ok {
+			return nil
+		}
+		entry := &ModelEntry{
+			ID:       canon,
+			Provider: spec.provider,
+			Virtual:  true,
+			Exposed:  true,
+			Status:   StatusHealthy,
+		}
+		if visiting[canon] {
+			return entry
+		}
+		visiting[canon] = true
+		defer delete(visiting, canon)
+
+		var targetEntry *ModelEntry
+		targetID := spec.vm.ResolveCapabilitiesTarget()
+		if targetID != "" && targetID != canon {
+			if te, ok := models[targetID]; ok {
+				targetEntry = te
+			} else if _, isVM := vmByID[targetID]; isVM {
+				targetEntry = resolve(targetID)
+			} else {
+				// Caps-only real target (not routed, exposed, or aliased): resolve its
+				// capabilities from already-discovered metadata + static config/table
+				// without auto-enrolling it into health checks or catalog listings.
+				targetEntry = c.resolveCapsOnlyRealTarget(targetID)
+			}
+		}
+		if targetEntry != nil {
+			entry.CapabilitiesFrom = targetID
+		}
+		// Warn against the *effective* inherited values (what remains after the
+		// embedded-table drop rules), not the raw target capabilities, so a stale
+		// table limit that is about to be dropped never triggers a spurious
+		// exceed warning.
+		var vmCaps *config.Capabilities
+		if spec.vm != nil {
+			vmCaps = spec.vm.Capabilities
+		}
+		var inherited *config.Capabilities
+		entry.Capabilities, entry.CapSources, inherited = resolveVirtualCaps(targetEntry, spec.vm)
+		c.warnVirtualCapOverrides(canon, targetID, inherited, vmCaps)
+		models[canon] = entry
+		return entry
+	}
+
+	for _, canon := range vmIDs {
+		resolve(canon)
+	}
+}
+
+// resolveCapsOnlyRealTarget synthesizes capability metadata for a real
+// `<provider>/<model>` referenced only by VirtualModel.CapabilitiesFrom (not
+// routed, exposed, or aliased). It reads any already-discovered capabilities on
+// the provider plus static config and the embedded table without creating a
+// tracked catalog entry, triggering HTTP refreshes, or marking the model
+// health-checked.
+func (c *Catalog) resolveCapsOnlyRealTarget(canonicalID string) *ModelEntry {
+	ref, err := config.ParseModelRef(canonicalID)
+	if err != nil {
+		return nil
+	}
+	pr, ok := c.providers[ref.Provider]
+	if !ok || pr == nil || pr.cfg == nil {
+		return nil
+	}
+	var discovered *config.Capabilities
+	pr.mu.RLock()
+	if dm, exists := pr.discovered[ref.Model]; exists && dm != nil {
+		discovered = dm.capabilities
+	}
+	pr.mu.RUnlock()
+	caps, prov := resolveCaps(pr.cfg, ref.Model, ref.Model, discovered)
+	return &ModelEntry{
+		ID:           canonicalID,
+		Provider:     ref.Provider,
+		UpstreamID:   ref.Model,
+		Capabilities: caps,
+		CapSources:   prov,
+	}
+}
+
+// warnVirtualCapOverrides logs at most once per (virtual model, target,
+// field) when a virtual model's explicit capabilities override advertises a
+// token limit higher than its effective inherited limit. The first observed
+// values are logged; later changes to the same field stay quiet, bounding the
+// dedupe set even under control-plane churn. Virtual capabilities are advisory
+// metadata only, so advertising a wider window than the target supports can
+// cause discovery clients to oversize prompts and fail at dispatch.
+func (c *Catalog) warnVirtualCapOverrides(vmID, targetID string, inherited, override *config.Capabilities) {
+	if c.logger == nil || inherited == nil || override == nil {
+		return
+	}
+	checkLimit := func(field string, over, inh *int) {
+		if over == nil || inh == nil || *over <= *inh {
+			return
+		}
+		key := vmID + "|" + targetID + "|" + field
+		if _, loaded := c.capWarned.LoadOrStore(key, struct{}{}); !loaded {
+			c.logger.Warn("virtual model capabilities override exceeds inherited target limit (advisory only; routing checks concrete targets fail-open)",
+				"virtual_model", vmID,
+				"inherited_from", targetID,
+				"field", field,
+				"override", *over,
+				"inherited", *inh,
+			)
+		}
+	}
+	checkLimit("context_window", override.ContextWindow, inherited.ContextWindow)
+	checkLimit("max_input_tokens", override.MaxInputTokens, inherited.MaxInputTokens)
+	checkLimit("max_output_tokens", override.MaxOutputTokens, inherited.MaxOutputTokens)
+}
+
+// resolveVirtualCaps merges a virtual model's inherited target capabilities with
+// its own optional capabilities override. Inherited fields keep their original
+// per-field provenance (discovery, embedded_table, provider_default,
+// model_config); fields set directly on the virtual model win and are attributed
+// to SourceModelConfig. If the override sets any token limit, inherited
+// embedded-table token limits are dropped as a set so table limits never mix
+// with operator limits. Returns (nil, nil) when no capability field is known.
+// The third return value is a deep copy of the effective inherited capabilities
+// (after the drop rules, before the override merge) for callers comparing
+// override versus inherited values; nil when there was nothing to inherit.
+func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Capabilities, config.CapabilityProvenance, *config.Capabilities) {
+	var base *config.Capabilities
+	var prov config.CapabilityProvenance
+	if target != nil && target.Capabilities != nil {
+		base = target.Capabilities.Merge(nil)
+		if len(target.CapSources) > 0 {
+			prov = make(config.CapabilityProvenance, len(target.CapSources))
+			for k, v := range target.CapSources {
+				prov[k] = v
+			}
+		}
+	}
+
+	var override *config.Capabilities
+	if vm != nil {
+		override = vm.Capabilities
+	}
+
+	if base != nil && hasTokenLimit(override) {
+		if prov["context_window"].Kind == config.SourceEmbeddedTable {
+			base.ContextWindow = nil
+			delete(prov, "context_window")
+		}
+		if prov["max_input_tokens"].Kind == config.SourceEmbeddedTable {
+			base.MaxInputTokens = nil
+			delete(prov, "max_input_tokens")
+		}
+		if prov["max_output_tokens"].Kind == config.SourceEmbeddedTable {
+			base.MaxOutputTokens = nil
+			delete(prov, "max_output_tokens")
+		}
+		// If the virtual model narrows context_window below an inherited
+		// max_input_tokens without also setting max_input_tokens, drop the now-
+		// impossible inherited max_input_tokens so /v1/models reflects the
+		// narrowed window instead of advertising input > context_window.
+		if override.ContextWindow != nil && override.MaxInputTokens == nil && base.MaxInputTokens != nil && *base.MaxInputTokens > *override.ContextWindow {
+			base.MaxInputTokens = nil
+			delete(prov, "max_input_tokens")
+		}
+	}
+
+	var inherited *config.Capabilities
+	if base != nil {
+		inherited = base.Merge(nil)
+	}
+
+	if override != nil {
+		base, prov = base.MergeTraced(prov, override, config.CapabilitySource{Kind: config.SourceModelConfig})
+	}
+	if base == nil || len(base.SetFields()) == 0 {
+		return nil, nil, nil
+	}
+	if len(prov) == 0 {
+		prov = nil
+	}
+	return base, prov, inherited
 }
 
 // splitVariantSuffix splits uid at the last ':' inside its final path segment,
