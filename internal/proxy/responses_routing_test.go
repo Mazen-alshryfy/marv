@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
@@ -426,7 +427,7 @@ func TestRewriteNestedResponseModelGatedOnEventType(t *testing.T) {
 }
 
 // A stateful request's history lives upstream, so its estimate is only a lower bound: the
-// first-token deadline is scaled to the target's input window instead, when that is known.
+// first-token deadline is scaled to the target's input window instead (up to a cap), when known.
 func TestStatefulTTFTTokensUseInputWindow(t *testing.T) {
 	cfg, err := config.Load([]byte(`
 version: 1
@@ -446,7 +447,7 @@ providers:
 	if err != nil {
 		t.Fatalf("catalog: %v", err)
 	}
-	window := 200_000
+	window := 100_000
 	cat.SetModelHealthForTest("p/m", catalog.StatusHealthy, &config.Capabilities{MaxInputTokens: &window})
 	s := &Server{catalog: cat}
 
@@ -461,5 +462,52 @@ providers:
 	}
 	if got := s.statefulTTFTTokens(ins, "p/unknown"); got != 6 {
 		t.Fatalf("stateful request, unknown window: got %d, want the estimate 6", got)
+	}
+}
+
+// The assumed history is capped, so a huge input window cannot switch slow-first-token
+// fallback off; a visible estimate above the cap still wins.
+func TestStatefulTTFTTokensCapped(t *testing.T) {
+	cfg, err := config.Load([]byte(`
+version: 1
+server:
+  allow_anonymous: true
+providers:
+  p:
+    type: openai
+    base_url: http://127.0.0.1:1
+    keys: ["k"]
+    passthrough: ["huge"]
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	window := 1_000_000
+	cat.SetModelHealthForTest("p/huge", catalog.StatusHealthy, &config.Capabilities{ContextWindow: &window})
+	s := &Server{catalog: cat}
+
+	ins := tokenest.Inspection{}
+	ins.Responses.Stateful = true
+	ins.Capabilities.EstimatedInputTokens = 6
+	if got := s.statefulTTFTTokens(ins, "p/huge"); got != statefulTTFTAssumedTokensCap {
+		t.Fatalf("stateful request on a 1M window: got %d tokens, want the cap %d", got, statefulTTFTAssumedTokensCap)
+	}
+	// Worst case at default settings: base + 64s, not base + ~500s.
+	budget := router.EffectiveTTFTBudget(30*time.Second, 500*time.Millisecond, s.statefulTTFTTokens(ins, "p/huge"))
+	if budget != 94*time.Second {
+		t.Fatalf("worst-case stateful budget = %v, want 1m34s", budget)
+	}
+
+	ins.Capabilities.EstimatedInputTokens = 300_000
+	if got := s.statefulTTFTTokens(ins, "p/huge"); got != 300_000 {
+		t.Fatalf("visible estimate above the cap: got %d, want the estimate 300000", got)
+	}
+	ins.Responses.Stateful = false
+	if got := s.statefulTTFTTokens(ins, "p/huge"); got != 300_000 {
+		t.Fatalf("stateless request: got %d, want its own estimate", got)
 	}
 }

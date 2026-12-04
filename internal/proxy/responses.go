@@ -134,9 +134,21 @@ func isFailedResponseBody(body []byte) bool {
 	return json.Unmarshal(trimmed[start:end], &status) == nil && status == "failed"
 }
 
+// statefulTTFTAssumedTokensCap bounds the history size assumed for a stateful request when
+// scaling its first-token deadline. The history is held upstream and never seen here, so the
+// visible estimate understates it; but assuming the target's whole input window (1M tokens on
+// some models, i.e. base + ~500s at the default 500ms per 1k) would switch slow-first-token
+// fallback off for every such request. 128k tokens is a large agentic history and adds 64s
+// at the default rate: enough headroom for a long prefill, while a stalled model still falls
+// back within about a minute of the base budget.
+const statefulTTFTAssumedTokensCap = 128_000
+
 // statefulTTFTTokens returns the token count to scale the first-token deadline by. For a
 // stateful request the history lives upstream and its size is unknown, so the estimate is
-// a lower bound only: assume up to the target's input window when the catalog knows it.
+// a lower bound only: assume up to the target's input window when the catalog knows it,
+// capped at statefulTTFTAssumedTokensCap. The visible estimate always wins when larger, so a
+// stateful request never gets less than a stateless one of the same size. Stateless requests
+// and the breaker's TTFT threshold use the estimate unchanged.
 func (s *Server) statefulTTFTTokens(ins tokenest.Inspection, canonicalID string) int {
 	est := ins.Capabilities.EstimatedInputTokens
 	if !ins.Responses.Stateful || s.catalog == nil {
@@ -151,6 +163,9 @@ func (s *Server) statefulTTFTTokens(ins tokenest.Inspection, canonicalID string)
 		window = *c.MaxInputTokens
 	} else if c.ContextWindow != nil {
 		window = *c.ContextWindow
+	}
+	if window > statefulTTFTAssumedTokensCap {
+		window = statefulTTFTAssumedTokensCap
 	}
 	if window > est {
 		return window
