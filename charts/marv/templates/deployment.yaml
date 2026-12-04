@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-marv
+  name: {{ include "marv.fullname" . }}
   labels:
     app.kubernetes.io/name: marv
     app.kubernetes.io/instance: {{ .Release.Name }}
@@ -44,6 +44,10 @@ spec:
             - name: admin
               containerPort: 9090
               protocol: TCP
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- if .Values.envFromSecrets }}
           envFrom:
             {{- range .Values.envFromSecrets }}
@@ -72,4 +76,4 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ .Release.Name }}-marv-config
+            name: {{ include "marv.configName" . }}

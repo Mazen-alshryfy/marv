@@ -189,7 +189,7 @@
 
 See the living reference config at [configs/real-world.yaml](../configs/real-world.yaml). Key DSL conventions:
 - **YAML 1.2** parsed via `go.yaml.in/yaml/v3` (actively maintained successor to archived `gopkg.in/yaml.v3`).
-- **`${env.VAR}`** interpolation for upstream keys and virtual keys.
+- **`${env.VAR}`** interpolation for upstream keys and virtual keys. Any scalar value is expanded, and an unset or empty variable fails startup; write `$${env.VAR}` for the literal text `${env.VAR}` (for example in a classifier example that mentions the syntax).
 - **Standard YAML anchors/aliases** (`route: &route_small` -> `route: *route_small`, `classifier: *route_system_1`, `catch_all: *route_medium`) for zero-duplication reuse across simple and complex virtual models.
 - **CEL expressions** (`github.com/google/cel-go`) for top-level `routing.rules`.
 - **Mandatory `<provider>/<upstream_id>`** model IDs + strict right-hand `:local-only` modifier.

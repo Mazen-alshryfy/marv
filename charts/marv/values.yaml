@@ -1,6 +1,13 @@
 # Default values for marv (single-replica stateless Deployment in v1).
 replicaCount: 1
 
+# Names of the Deployment, Service and ConfigMap (the ConfigMap is "<name>-config").
+# By default: the release name alone when it already contains the chart name (a release
+# called "marv" renders "marv"), otherwise "<release>-marv". nameOverride replaces the
+# chart-name part; fullnameOverride replaces the whole name.
+nameOverride: ""
+fullnameOverride: ""
+
 image:
   repository: ghcr.io/mwpastore/marv
   pullPolicy: IfNotPresent
@@ -52,6 +59,14 @@ dashboard:
 
 # Secret name containing provider and virtual API key env vars (e.g. ANTHROPIC_API_KEY).
 envFromSecrets: []
+
+# Plain env entries for the container, rendered as given (name/value, or valueFrom).
+# For values that are not secret; keys and tokens belong in a Secret listed above.
+# A variable set here wins over the same name from envFromSecrets.
+#   extraEnv:
+#     - name: MARV_REGION
+#       value: homelab
+extraEnv: []
 
 # Inline YAML configuration mounted at /etc/marv/marv.yaml.
 # Ships with a minimal local stub and a Secret-sourced virtual key so the chart

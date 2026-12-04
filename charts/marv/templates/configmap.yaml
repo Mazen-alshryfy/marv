@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-marv-config
+  name: {{ include "marv.configName" . }}
   labels:
     app.kubernetes.io/name: marv
     app.kubernetes.io/instance: {{ .Release.Name }}

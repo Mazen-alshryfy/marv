@@ -219,7 +219,7 @@ virtual_providers:
               - "Add a Prometheus histogram tracking upstream TTFT by provider and model, with unit tests."
               - "This Go HTTP middleware is buffering SSE responses; find why and fix it."
               - "Write table-driven tests covering wildcard glob matching and alias collisions."
-              - "Refactor the YAML loader to expand `${env.VAR}` references and return line numbers on missing vars."
+              - "Refactor the YAML loader to expand `$${env.VAR}` references and return line numbers on missing vars."
             route: *route_medium
 
           - name: large
