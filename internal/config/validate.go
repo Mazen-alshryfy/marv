@@ -46,7 +46,10 @@ func Validate(cfg *Config) error {
 		if ep == "" {
 			errs = append(errs, fmt.Errorf("telemetry.otlp.endpoint is required when telemetry.otlp.enabled is true"))
 		} else if parsed, err := url.Parse(ep); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			errs = append(errs, fmt.Errorf("telemetry.otlp.endpoint %q must be a valid http:// or https:// URL", ep))
+			// The value is not echoed: it may carry a token.
+			errs = append(errs, errors.New("telemetry.otlp.endpoint must be a valid http:// or https:// URL"))
+		} else if parsed.User != nil {
+			errs = append(errs, errors.New("telemetry.otlp.endpoint must not contain userinfo credentials; put them in telemetry.otlp.headers"))
 		}
 	}
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
