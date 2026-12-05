@@ -40,84 +40,25 @@ providers:
       - qwen/qwen4-max
     # Note: `openrouter/moonshotai/kimi-k3.1-pro` is NOT passed through,
     # but IS referenced by `virtual/reviewer` -> auto-enrolled in health checks (§2.2).
-    # As OpenRouter's model list publishes them; limits are its top provider's.
-    # No max_input_tokens: it publishes none apart from the window.
-    models:
-      prism-ml/ternary-bonsai-2-27b:
-        capabilities:
-          vision: true
-          tools: true
-          structured_outputs: true
-          reasoning: true
-          context_window: 262144
-          max_output_tokens: 32768
-      qwen/qwen3.8-27b:
-        capabilities:
-          vision: true
-          tools: true
-          structured_outputs: true
-          reasoning: true
-          context_window: 262144
-          max_output_tokens: 235929
-      qwen/qwen4-35b-a3b:
-        capabilities:
-          vision: true
-          tools: true
-          structured_outputs: true
-          reasoning: true
-          context_window: 1048576
-          max_output_tokens: 65536
-      qwen/qwen4-max:
-        capabilities:
-          vision: true
-          tools: true
-          structured_outputs: true
-          reasoning: true
-          context_window: 1000000
-          max_output_tokens: 131072
-      moonshotai/kimi-k3.1-pro:
-        capabilities:
-          vision: true
-          tools: true
-          structured_outputs: true
-          reasoning: true
-          context_window: 1048576
-          max_output_tokens: 943718
+    # Capabilities for OpenRouter models are discovered from its /v1/models list.
 
   anthropic:
     keys:
       - "${env.ANTHROPIC_API_KEY}"
     passthrough:
       - claude-*-5-5
-    # max_input_tokens, as the Models API reports it. A limit set here
-    # drops the built-in table's limits as a set, so all three are stated.
-    models:
-      claude-opus-5-5:
-        capabilities: &claude_5_5_limits
-          context_window: 1000000
-          max_input_tokens: 1000000
-          max_output_tokens: 128000
-      claude-sonnet-5-5:
-        capabilities: *claude_5_5_limits
-      claude-haiku-5-5:
-        capabilities: *claude_5_5_limits
 
   # TypeSafe is not a chat API: it uses its own `typesafe` dialect (GET /v1/models listing
   # `models[].name`, and POST /v1/systemone answering questions about a piece of content).
   # `endpoint.dialects` ([typesafe]) and `endpoint.base_url` (https://api.typesafe.ai) both
-  # default from the provider name `typesafe`. marv uses it two ways:
-  #   - as a classifier fallback (see virtual/coder), called in this dialect whatever the client speaks;
-  #   - as passthrough: clients may POST /v1/systemone to marv with a passed-through model
-  #     (`typesafe/jev-latest`, or `system-1` through the route-system-one rule) and get
-  #     virtual keys, key rotation, metrics and logs.
-  # An OpenAI or Anthropic request is never routed to it. A /v1/systemone request can also
-  # be served by a chat model (marv translates it one way), named directly or as a
-  # fallback of a virtual model.
+  # default from the provider name `typesafe`. Nothing is passed through: it is reached
+  # only as the remote fallback of virtual/system-one, which is also virtual/coder's
+  # classifier. An OpenAI or Anthropic request is never routed to it. A /v1/systemone
+  # request can also be served by a chat model (marv translates it one way), named directly
+  # or as a fallback of a virtual model.
   typesafe:
     keys:
       - "${env.TYPESAFE_API_KEY}"
-    passthrough:
-      - jev-latest
 
   # Ollaya is a self-hosted TypeSafe-compatible server; `engine: ollaya` defaults
   # `endpoint.dialects` to `[typesafe]` and enables `/metrics` queue-depth polling.
@@ -128,8 +69,6 @@ providers:
       base_url: "http://yoshi.lab.home.arpa:11435"
     keys:
       - "${env.OLLAYA_API_KEY}"
-    passthrough:
-      - "jevk5:latest"
 
   "strata[yoshi]":
     local: true
@@ -143,18 +82,18 @@ providers:
       - "${env.STRATA_API_KEY}"
     aliases:
       # Ordered first-match-wins glob aliases:
-      # qwen3.8-flash-next-unsloth-ud-iq4_xs-v31 -> strata[yoshi]/qwen3.8-flash-next
-      - match: "qwen3.8-flash-next*"
-        as: "qwen3.8-flash-next"
-    # Keyed by the alias. What a request of each kind got back; the
-    # window and vision are discovered. No max_output_tokens: the
-    # server accepts any max_tokens.
+      # qwen4-35b-a3b-unsloth-ud-iq4_xs -> strata[yoshi]/qwen4
+      - match: "qwen4*"
+        as: "qwen4"
+    # Keyed by the alias. What a request of each kind got back; the window
+    # and vision are discovered. No max_output_tokens: any max_tokens is accepted.
     models:
-      qwen3.8-flash-next:
+      qwen4:
         capabilities:
           tools: true
           structured_outputs: true
           reasoning: true
+          thinking_levels: [minimal, low, medium, high, xhigh, max]
 
   "vllm[yoshi]":
     local: true
@@ -172,8 +111,9 @@ providers:
     # circuit_breakers.default.queue_depth_open (default 8) it is demoted behind every other
     # candidate until a poll reads <= queue_depth_close (default open/2); with no other
     # candidate it is still used, never refused. queue_depth_open: 0 turns this off.
-    # What a request of each kind got back: an image is refused outright,
-    # and so is a max_tokens above the window, which is discovered.
+    # What a request of each kind got back: an image is refused outright, and
+    # so are a max_tokens above the window (which is discovered) and a level
+    # outside these three.
     models:
       qwen3.8-27b:
         capabilities:
@@ -181,6 +121,7 @@ providers:
           tools: true
           structured_outputs: true
           reasoning: true
+          thinking_levels: [low, medium, xhigh]
           max_output_tokens: 147456
 
   "llamacpp[iapetus]":
@@ -193,9 +134,9 @@ providers:
       base_url: "http://iapetus.lab.home.arpa:8095"
     # Keyless provider (no keys block)
     # Expected discovered model: llamacpp[iapetus]/ternary-bonsai-2.5-27b
-    # What a request of each kind got back; the window and vision are
-    # discovered. Reasoning is off as served: none comes back even at
-    # high effort. No max_output_tokens: the server accepts any max_tokens.
+    # What a request of each kind got back; the window and vision are discovered.
+    # Reasoning is off as served: none comes back even at high effort. No
+    # max_output_tokens: any max_tokens is accepted.
     models:
       ternary-bonsai-2.5-27b:
         capabilities:
@@ -229,7 +170,7 @@ routing:
     - name: route-system-one
       scope: all
       when: 'model.matches(r"\bs(?:ystem)?-?(?:1|one)$")'
-      target: "ollaya[yoshi]/jevk5:latest"
+      target: virtual/system-one
 
     - name: route-reviewer
       scope: all
@@ -246,6 +187,14 @@ routing:
 virtual_providers:
   virtual:
     models:
+      system-one:
+        type: simple
+        route: &route_system_one
+          target: "ollaya[yoshi]/jevk5:latest"
+          fallbacks:
+            - target: typesafe/jev-latest
+              weight: 100
+
       reviewer:
         type: simple
         route: &route_reviewer
@@ -267,40 +216,31 @@ virtual_providers:
         route: &route_medium
           target: "vllm[yoshi]/qwen3.8-27b"
           fallbacks:
-            # Fallbacks are tried in weighted-random order, not as listed, so the
-            # lopsided split is what makes the second one a last resort. It is here
-            # for max_tokens beyond the first's output cap.
-            - target: openrouter/qwen/qwen4-35b-a3b
-              weight: 99
             - target: openrouter/qwen/qwen3.8-27b
-              weight: 1
+              weight: 100
 
       large:
         type: simple
         route: &route_large
-          target: "strata[yoshi]/qwen3.8-flash-next"
+          target: "strata[yoshi]/qwen4"
           fallbacks:
-            - target: openrouter/qwen/qwen4-max
+            - target: openrouter/qwen/qwen4-35b-a3b
               weight: 100
 
       coder:
         type: complex
         # Publish capabilities on /v1/models + the dashboard from the "large"
-        # class target (qwen3.8-flash-next, where the long-context coding work
-        # this endpoint mostly serves lands). Complex models deliberately do
-        # NOT inherit by default — classes[0] would make YAML class order
-        # load-bearing — so opt in explicitly here. Advisory only: routing
-        # still capability-checks each concrete target fail-open.
+        # class target (qwen4, where the long-context coding work this endpoint
+        # mostly serves lands). Complex models deliberately do NOT inherit by
+        # default — classes[0] would make YAML class order load-bearing — so opt
+        # in explicitly here. Advisory only: routing still capability-checks each
+        # concrete target fail-open.
         capabilities_from: large
         # Both classifier targets speak the TypeSafe dialect, whatever the client speaks.
         # Because the primary (`ollaya[yoshi]`) is `local: true`, `virtual/coder:local-only`
         # stays local without needing a separate `local_fallback` (the remote `typesafe`
         # fallback is pruned under `:local-only`).
-        classifier:
-          target: "ollaya[yoshi]/jevk5:latest"
-          fallbacks:
-            - target: typesafe/jev-latest
-              weight: 100
+        classifier: *route_system_one
         catch_all: *route_medium
         classes:
           - name: small

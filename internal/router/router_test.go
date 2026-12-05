@@ -139,7 +139,7 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("route auto: %v", err)
 	}
-	if !dec.UsedTopCatchAll || dec.ClassifierModel != "ollaya[yoshi]/jevk5:latest" || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
+	if !dec.UsedTopCatchAll || dec.ClassifierModel != "ollaya[yoshi]/jevk5:latest" || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen4" {
 		t.Fatalf("unexpected auto decision: %+v %+v", dec, dec.Candidates)
 	}
 
@@ -156,7 +156,7 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 	if clf.called != 1 || dec.ClassifierModel != "ollaya[yoshi]/jevk5:latest" || !clf.lastLocal {
 		t.Fatalf("expected local classifier with localOnly=true, got called=%d model=%q local=%v", clf.called, dec.ClassifierModel, clf.lastLocal)
 	}
-	if len(dec.Candidates) != 1 || !dec.Candidates[0].Local || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
+	if len(dec.Candidates) != 1 || !dec.Candidates[0].Local || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen4" {
 		t.Fatalf("expected only local candidate under :local-only, got %+v", dec.Candidates)
 	}
 }
