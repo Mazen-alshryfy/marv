@@ -215,6 +215,7 @@ type Collector struct {
 	pruneTotal *prometheus.CounterVec
 	dialectNS  *prometheus.CounterVec
 	countTok   *prometheus.CounterVec
+	statePin   *prometheus.CounterVec
 	tokens     *tokenMetrics
 	otlp       *otlpExporter
 }
@@ -278,12 +279,18 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		Help: "POST /v1/messages/count_tokens requests by where the answer came from (upstream or marv's estimate) and why.",
 	}, []string{"source", "reason"})
 
+	// state_pin takes only the few values statePinLabel produces (key, target, target+key).
+	statePin := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "marv_response_state_pinned_requests_total",
+		Help: "Responses API requests steered by upstream-held state marv knew about, by state_pin: key (sent with the provider key holding it), target (sent to the target holding it instead of through the requested virtual model) or target+key.",
+	}, []string{"state_pin"})
+
 	otlpSpans := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "marv_otlp_spans_total",
 		Help: "Trace spans handled by the OTLP exporter, by outcome: exported, rejected (collector partial success), failed (export failed after retries or was abandoned at shutdown) or dropped (queue full, or recorded after shutdown began).",
 	}, []string{"outcome"})
 
-	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok, otlpSpans)
+	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok, statePin, otlpSpans)
 	tokens := newTokenMetrics()
 	reg.MustRegister(tokens.collectors()...)
 
@@ -300,6 +307,7 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		pruneTotal: pruneTotal,
 		dialectNS:  dialectNS,
 		countTok:   countTok,
+		statePin:   statePin,
 		tokens:     tokens,
 		otlp:       newOTLPExporter(cfg.OTLP, logger, otlpSpans),
 	}
@@ -419,6 +427,9 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		}
 	}
 	c.tokens.record(&rec)
+	if rec.StatePin != "" {
+		c.statePin.WithLabelValues(rec.StatePin).Inc()
+	}
 	if rec.ClassifierModel != "" {
 		outcome := rec.ClassifierChoice
 		if strings.HasPrefix(outcome, "error") {

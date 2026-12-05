@@ -78,6 +78,11 @@ var (
 		"Waiting requests at which the provider's queue is marked saturated (threshold=open) and released again (threshold=close), after gpu_pool policy overrides. Absent while the queue signal is disabled (queue_depth_open 0).",
 		[]string{"provider", "threshold"}, nil,
 	)
+	responseStatesDesc = prometheus.NewDesc(
+		"marv_response_states",
+		"Entries in the map from Responses API state (stored responses and conversations, per virtual key) to the target and provider key holding it, including expired entries not yet evicted.",
+		nil, nil,
+	)
 )
 
 var breakerStates = [...]BreakerState{BreakerClosed, BreakerOpen, BreakerHalfOpen}
@@ -129,10 +134,14 @@ func (c *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- providerQueuePollDesc
 	ch <- providerQueueSaturatedDesc
 	ch <- providerQueueThresholdDesc
+	ch <- responseStatesDesc
 }
 
 // Collect implements prometheus.Collector.
 func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
+	if states := c.r.ResponseStates(); states != nil {
+		ch <- prometheus.MustNewConstMetric(responseStatesDesc, prometheus.GaugeValue, float64(states.Len()))
+	}
 	cfg := c.r.Snapshot().Cfg
 	cb := c.r.Breaker()
 	if cfg == nil || cb == nil {

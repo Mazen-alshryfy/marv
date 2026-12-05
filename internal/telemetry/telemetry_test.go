@@ -120,3 +120,37 @@ func TestSanitizeDebugBodyBase64UTF8AndLocalOnly(t *testing.T) {
 		t.Fatalf("SanitizeDebugBody produced invalid UTF-8: %q", trunc)
 	}
 }
+
+func TestCollectorCountsStatePinnedRequests(t *testing.T) {
+	col := New(config.TelemetryConfig{RingBufferMaxBytes: 4096}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	for _, pin := range []string{"", "key", "target", "target+key", "key", ""} {
+		col.RecordDecision(DecisionRecord{VirtualKeyID: "k1", RouteModel: "cloud/m", StatusCode: 200, StatePin: pin})
+	}
+
+	mfs, err := col.Registry().Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() != "marv_response_state_pinned_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "state_pin" {
+					got[lp.GetValue()] = m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	want := map[string]float64{"key": 2, "target": 1, "target+key": 1}
+	if len(got) != len(want) {
+		t.Fatalf("series = %v, want %v (an unpinned request adds no series)", got, want)
+	}
+	for pin, n := range want {
+		if got[pin] != n {
+			t.Errorf("state_pin=%q: %v, want %v", pin, got[pin], n)
+		}
+	}
+}
