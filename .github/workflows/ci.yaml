@@ -303,7 +303,7 @@ jobs:
       #     container and by the 3-day Renovate minimumReleaseAge on this
       #     pin, giving upstream time to notice before CI executes it.
       #
-      # amd64 only, matching the repo's platform policy.
+      # Runners and tool installers are amd64-only (see docs/CI.md).
       - name: Install shellcheck
         shell: bash
         env:
@@ -326,7 +326,7 @@ jobs:
             x86_64)
               arch=x86_64 ;;
             *)
-              echo "::error::No verified shellcheck tarball for architecture $(uname -m) (this repo is amd64-only)"
+              echo "::error::No verified shellcheck tarball for architecture $(uname -m) (runners and tool installers are amd64-only)"
               exit 1 ;;
           esac
           tarball="shellcheck-v${SHELLCHECK_VERSION}.linux.${arch}.tar.gz"
