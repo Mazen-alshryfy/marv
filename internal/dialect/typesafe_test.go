@@ -39,7 +39,9 @@ func TestTypeSafeTranslationIsOneWay(t *testing.T) {
 }
 
 func TestTypeSafeRequestToChat(t *testing.T) {
-	out, err := TranslateRequest(TypeSafe, OpenAI, []byte(typeSafeTestRequest), "gpt-x", nil)
+	yes, no := true, false
+	enforced := &RequestOptions{StructuredOutputs: &yes}
+	out, err := TranslateRequest(TypeSafe, OpenAI, []byte(typeSafeTestRequest), "gpt-x", enforced)
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
@@ -73,20 +75,22 @@ func TestTypeSafeRequestToChat(t *testing.T) {
 		t.Fatalf("schema: %v", schema)
 	}
 	// The same request is the same bytes every time (prompt caches, tests).
-	again, _ := TranslateRequest(TypeSafe, OpenAI, []byte(typeSafeTestRequest), "gpt-x", nil)
+	again, _ := TranslateRequest(TypeSafe, OpenAI, []byte(typeSafeTestRequest), "gpt-x", enforced)
 	if string(again) != string(out) {
 		t.Fatalf("translation is not deterministic")
 	}
 
-	// A model known not to enforce a schema gets the prompt alone.
-	no := false
-	out, _ = TranslateRequest(TypeSafe, OpenAI, []byte(typeSafeTestRequest), "m", &RequestOptions{StructuredOutputs: &no})
-	if strings.Contains(string(out), "response_format") {
-		t.Fatalf("structured_outputs: false must leave the schema out")
+	// Only a model known to enforce a schema is sent one: a server that does not would
+	// answer 400. Unknown and false get the prompt alone.
+	for name, opts := range map[string]*RequestOptions{"unknown": nil, "unset": {}, "false": {StructuredOutputs: &no}} {
+		out, _ = TranslateRequest(TypeSafe, OpenAI, []byte(typeSafeTestRequest), "m", opts)
+		if strings.Contains(string(out), "response_format") || !strings.Contains(string(out), "Reply with only a JSON object") {
+			t.Fatalf("structured_outputs %s: want the prompt alone, got %s", name, out)
+		}
 	}
 
 	// Toward Anthropic the same prompt goes out as a Messages request.
-	out, err = TranslateRequest(TypeSafe, Anthropic, []byte(typeSafeTestRequest), "claude-opus-5-5", nil)
+	out, err = TranslateRequest(TypeSafe, Anthropic, []byte(typeSafeTestRequest), "claude-opus-5-5", enforced)
 	if err != nil {
 		t.Fatalf("anthropic: %v", err)
 	}
@@ -103,6 +107,19 @@ func TestTypeSafeRequestToChat(t *testing.T) {
 	out, _ = TranslateRequest(TypeSafe, OpenAI, []byte(`{"state":{"a":1},"questions":{"q":{"type":"choice","criteria":{"x":"","y":""}}}}`), "m", nil)
 	if !strings.Contains(string(out), `{\"a\":1}`) {
 		t.Fatalf("object state: %s", out)
+	}
+
+	// Empty or absent content is still asked, the same way of every upstream: a chat
+	// request needs a non-empty user message, so a placeholder stands in for it.
+	const oneQuestion = `"questions":{"q":{"type":"choice","criteria":{"x":"","y":""}}}}`
+	for _, body := range []string{`{"state":"",` + oneQuestion, `{"state":"  ",` + oneQuestion, `{"state":null,` + oneQuestion, `{` + oneQuestion} {
+		for _, to := range []string{OpenAI, Anthropic} {
+			out, err := TranslateRequest(TypeSafe, to, []byte(body), "m", nil)
+			// The user message, as a string (OpenAI) or a text block (Anthropic).
+			if err != nil || !(strings.Contains(string(out), `"content":"(empty)"`) || strings.Contains(string(out), `"text":"(empty)"`)) {
+				t.Errorf("%s -> %s: want the placeholder as the user message, got %s (err %v)", body, to, out, err)
+			}
+		}
 	}
 
 	for body, want := range map[string]string{
@@ -179,6 +196,12 @@ func TestChatAnswerToTypeSafeResponse(t *testing.T) {
 		if r = decode(out); r.Answers["intent"].Choice != "other" || r.Answers["tone"].Choice != "angry" {
 			t.Fatalf("tie: %+v", r.Answers)
 		}
+	}
+
+	// The higher rating wins even when both round to the same probability.
+	out, _ = TranslateTypeSafeResponse(OpenAI, []byte(typeSafeTestRequest), chatAnswer(`{"intent":{"other":50.0001,"refund":50.0002,"replace":0},"tone":{"angry":50.0001,"calm":50.0002}}`), "")
+	if r = decode(out); r.Answers["intent"].Choice != "refund" || r.Answers["tone"].Choice != "calm" || r.Answers["intent"].Probabilities["other"] != r.Answers["intent"].Probabilities["refund"] {
+		t.Fatalf("near tie: %+v", r.Answers)
 	}
 
 	// An Anthropic answer goes through the same reading.

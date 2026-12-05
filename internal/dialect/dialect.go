@@ -115,8 +115,8 @@ type RequestOptions struct {
 	// OpenAI upstream.
 	OutputLimitField string
 	// StructuredOutputs says whether the upstream model enforces a JSON schema on
-	// its answer. Only a translated TypeSafe request reads it: false leaves the
-	// schema out and relies on the prompt; nil and true send it.
+	// its answer. Only a translated TypeSafe request reads it: true sends the
+	// schema; false and nil (unknown) leave it out and rely on the prompt.
 	StructuredOutputs *bool
 }
 

@@ -183,7 +183,7 @@ function modelBadges(m) {
   // A virtual model that does not serve both chat dialects says which it serves.
   const served = (m.virtual && m.dialects && m.dialects.length) ? m.dialects.map(esc) : [];
   if (served.length && !(served.includes("openai") && served.includes("anthropic"))) {
-    const title = served.includes("typesafe") ? "serves POST /v1/systemone only; not listed for chat clients" : "serves only the " + served.join(", ") + " dialect";
+    const title = (served.length === 1 && served[0] === "typesafe") ? "serves POST /v1/systemone only; not listed for chat clients" : "serves only the " + served.join(", ") + " dialect";
     b += '<span class="badge meta" title="' + title + '">' + served.join("+").toUpperCase() + ' ONLY</span>';
   }
   b += statusBadge(m.status);

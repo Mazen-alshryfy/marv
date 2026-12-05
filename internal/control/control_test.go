@@ -25,9 +25,21 @@ func boolPtr(v bool) *bool { return &v }
 
 func setupTestControl(t *testing.T) (*Manager, *router.Router, *config.Config, *telemetry.Collector) {
 	t.Helper()
+	return setupTestControlWith(t, nil)
+}
+
+// setupTestControlWith is setupTestControl with a change made to the loaded config first.
+func setupTestControlWith(t *testing.T, mutate func(*config.Config)) (*Manager, *router.Router, *config.Config, *telemetry.Collector) {
+	t.Helper()
 	cfg, err := config.LoadFile(filepath.Join("..", "..", "configs", "testdata", "valid-full-dsl.yaml"), config.LoadOptions{AllowMissingEnv: true})
 	if err != nil {
 		t.Fatalf("load config: %v", err)
+	}
+	if mutate != nil {
+		mutate(cfg)
+		if err := config.Validate(cfg); err != nil {
+			t.Fatalf("mutated config: %v", err)
+		}
 	}
 	cfg.Server.AdminKey = "test-admin-secret"
 	cfg.ControlPlane.RestEnabled = boolPtr(true)

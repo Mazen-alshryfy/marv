@@ -197,6 +197,11 @@ func (c *Config) VirtualModelDeclaresDialect(fullID, dialect string) bool {
 func validateVirtualDialects(cfg *Config) []error {
 	var errs []error
 	checkDeclared := func(ctx string, raw []string) {
+		// Written but empty says nothing: on a model it would quietly fall back to the
+		// provider's list. Leave the key out to inherit.
+		if raw != nil && len(normalizeDialects(raw)) == 0 {
+			errs = append(errs, fmt.Errorf("%s: must not be empty (omit it to use the default)", ctx))
+		}
 		for _, v := range normalizeDialects(raw) {
 			if !knownDialect(v) {
 				errs = append(errs, fmt.Errorf("%s: unknown dialect %q (expected openai, anthropic or typesafe)", ctx, v))

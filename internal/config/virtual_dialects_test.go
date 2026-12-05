@@ -190,7 +190,17 @@ virtual_providers:
 		"TypeSafe primary with a chat fallback": {simple("", tsThenChat), ""},
 		"typesafe declared over chat targets":   {simple("\n        dialects: [typesafe]", "\n          target: oai/m"), ""},
 		"every dialect over a chat target":      {simple("\n        dialects: [openai, anthropic, typesafe]", "\n          target: oai/m"), ""},
-		"empty list means undeclared":           {simple("\n        dialects: []", "\n          target: ts/jev-latest"), ""},
+		"empty list":                            {simple("\n        dialects: []", "\n          target: ts/jev-latest"), `virtual model "virtual/vm": dialects: must not be empty`},
+		"blank entry":                           {simple("\n        dialects: [\" \"]", "\n          target: oai/m"), `virtual model "virtual/vm": dialects: must not be empty`},
+		"empty list on a provider": {`
+virtual_providers:
+  virtual:
+    dialects: []
+    models:
+      vm:
+        type: simple
+        route:
+          target: oai/m`, `virtual provider "virtual": dialects: must not be empty`},
 		"chat declared over a TypeSafe target": {simple("\n        dialects: [openai, anthropic]", tsThenChat),
 			`"virtual/vm" declares the openai dialect, but these targets cannot serve it: ts/jev-latest`},
 		"typesafe and a chat dialect over a TypeSafe target": {simple("\n        dialects: [typesafe, anthropic]", "\n          target: ts/jev-latest"),
