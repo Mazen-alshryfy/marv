@@ -151,7 +151,7 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 2. **Default-deny allowlist** for the sections reload may change, rather than a denylist of known restart-required sections.
 3. **Sequencing:** WI-02 depends on WI-08b, since reload is a client of its commit function. The alternative, shipping WI-02 first under the current lock structure and folding it into the commit function later, delivers reload sooner at the price of reworking it.
 
-### H. Versions, history and audit (proposed; resolves review finding R4)
+### H. Versions, history and audit (decided; resolves review finding R4)
 
 **The problem.** `m.version` starts from the router's snapshot version at every boot, and the history and audit ring start empty. Persisting overrides without persisting these means version numbers repeat across restarts, so a client's pre-restart `expected_version` could match a different state; `rollback to_version` cannot reach pre-restart versions; and an audit log in the database could record two different changes under the same version. The code also keeps two counters in step (`m.version` and the router snapshot's `Version`, reconciled by `bumpVersionFromRouterLocked`).
 
@@ -165,7 +165,7 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 6. **Memory-only deployments** use a memory `ControlBackend` whose `Commit` is a no-op, so versions behave exactly as today within a process.
 7. **Privacy (P1).** History rows hold override sets and audit rows hold target names, reasons and the caller-asserted actor: routing metadata only, no prompts, so the store-locality rule allows a non-local database.
 
-**Choices for R4**
+**Choices for R4 (all decided)**
 1. **One `ControlBackend` with an atomic `Commit`**, replacing the separate drain and override backends (and keeping `DrainStore` and `OverrideStore` as unchanged in-memory read models).
 2. **The Manager's version is the single authority**, persisted and restored at boot, with `CommitConfig(prepared, version)`.
 3. **Compare-and-set on the persisted version** in every commit, so a second instance on the same database fails loudly.
@@ -256,10 +256,10 @@ No new dependency, so WI-09 is where the Postgres driver and migrations first ap
 
 ## 11. Review findings
 
-An independent review of this PR found these design problems. Each was confirmed against the source. R1, R2 and R3 are resolved (struck through below, with the resolution in sections 4 and 5); R4 and R5 are open. Suggested fixes for the open ones are the reviewer's, lightly edited.
+An independent review of this PR found these design problems. Each was confirmed against the source. R1 to R4 are resolved (struck through below, with the resolution in sections 4 and 5); R5 is open. The suggested fix for R5 is the reviewer's, lightly edited.
 
 - ~~**R1. Reload must go through the Manager**~~ **Resolved** in section 4G: reload is a client of the commit function; rollback restores overrides only, never an old base config or keys; reload may change only allowlisted sections (default-deny); WI-02 follows WI-08b.
 - ~~**R2. The drain writer can race a removal.**~~ **Resolved:** drains are persisted synchronously through the Manager, before the breaker is touched (see "Drain persistence" in section 5). The per-target map and periodic full write were dropped.
 - ~~**R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.**~~ **Resolved** in section 4: prepare/commit split of `SwapConfig` so the in-memory commit cannot fail; persistence under `persistMu` with `m.mu` never held across I/O; expiry applied in memory first with best-effort persistence; `State()` read-only; stale overrides dropped at boot.
-- **R4. Versions and audit are not durable together.** **Proposed resolution in section 4H**, awaiting confirmation of four choices: a single `ControlBackend` with an atomic `Commit`; the Manager's version as the single persisted authority; compare-and-set on the persisted version; and audit atomic with state changes, with best-effort entries for dry runs and rejections.
+- ~~**R4. Versions and audit are not durable together.**~~ **Resolved** in section 4H: one `ControlBackend` with an atomic `Commit` (version, history row, audit entry, state change); the Manager's version is the single persisted authority; compare-and-set on the persisted version; audit atomic with state changes and best-effort for dry runs and rejections.
 - **R5. Backends do not see LRU evictions or expiry.** Sessions (10,000) and response states (50,000) are capped by LRU and TTL in memory, but no backend operation deletes expired rows, so Postgres grows without bound and holds entries nothing can read. *Suggested:* a TTL purge in the backend contract, and boot loads only the most recent N entries.
