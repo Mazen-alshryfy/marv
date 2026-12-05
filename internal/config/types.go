@@ -489,12 +489,23 @@ func (s Scope) Matches(virtualKeyID string) bool {
 }
 
 type VirtualProvider struct {
-	Models map[string]*VirtualModel `yaml:"models"`
+	// Dialects is the default `dialects` for this provider's models (see
+	// VirtualModel.Dialects).
+	Dialects []string                 `yaml:"dialects"`
+	Models   map[string]*VirtualModel `yaml:"models"`
 }
 
 type VirtualModel struct {
-	Type              string `yaml:"type"` // "simple" | "complex"
-	ResponseModelMode string `yaml:"response_model_mode"`
+	Type string `yaml:"type"` // "simple" | "complex"
+	// Dialects narrows the client dialects this virtual model serves to the ones it is
+	// meant for: any of `openai`, `anthropic` and `typesafe` (POST /v1/systemone). A
+	// request in another dialect is refused with a dialect mismatch. Left out, the
+	// virtual provider's `dialects` applies, and failing that the model serves every
+	// dialect all its targets can serve (a chat target serves all three, a TypeSafe
+	// target typesafe only). Declaring a dialect a target cannot serve is an error. Use
+	// Config.VirtualModelDialects for the effective list.
+	Dialects          []string `yaml:"dialects"`
+	ResponseModelMode string   `yaml:"response_model_mode"`
 	// CapabilitiesFrom designates the target whose capabilities this virtual
 	// model inherits for /v1/models and dashboard reporting (advisory metadata
 	// only — routing always capability-checks each concrete target fail-open,
@@ -753,9 +764,10 @@ func (p *ProviderConfig) Speaks(dialect string) bool {
 
 // DialectTypeSafe is TypeSafe's wire format: GET /v1/models listing {models:[{name}]} and
 // POST /v1/systemone, which answers named questions about a piece of content. It is not a
-// chat API and marv has no translation to or from it, so the router never sends an OpenAI
-// or Anthropic request to a provider of this dialect. marv uses it for classification and
-// serves POST /v1/systemone as passthrough to providers of this dialect only.
+// chat API, so the router never sends an OpenAI or Anthropic request to a provider of this
+// dialect. marv uses it for classification, serves POST /v1/systemone as passthrough to
+// providers of this dialect, and translates such a request for a chat model (one way:
+// see internal/dialect).
 const DialectTypeSafe = "typesafe"
 
 // Supported inference server engines for engine-specific metadata/capacity probes.

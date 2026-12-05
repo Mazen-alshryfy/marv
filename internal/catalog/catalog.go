@@ -67,6 +67,11 @@ type ModelEntry struct {
 	// virtual model inherits capabilities (empty for real models). Operator-facing
 	// only: never serialize it to /v1/models clients.
 	CapabilitiesFrom string `json:"capabilities_from,omitempty"`
+
+	// Description and ReleaseDate are what the provider's own model list says about
+	// the model, when it says anything (TypeSafe's does). They are relayed as given.
+	Description string `json:"description,omitempty"`
+	ReleaseDate string `json:"release_date,omitempty"`
 }
 
 // SlotStats captures live slot utilization for local servers (e.g. llama.cpp /slots).
@@ -132,6 +137,9 @@ type compiledAlias struct {
 type discoveredModel struct {
 	upstreamID   string
 	capabilities *config.Capabilities
+	// description and releaseDate are what a TypeSafe model list says about the model.
+	description string
+	releaseDate string
 }
 
 // Catalog manages model discovery, aliasing, zero-cost health checks, and capability state.
@@ -1591,6 +1599,17 @@ func (c *Catalog) rebuildEntries() {
 		}
 		for refModel := range refModels {
 			ensureTracked(refModel, false)
+		}
+
+		// Carry over what the provider's list says about each model. Entries behind
+		// an alias are left out: their upstream identity is not shown downstream.
+		for canon, e := range next {
+			if e.Provider != id || canon != id+"/"+e.UpstreamID {
+				continue
+			}
+			if dm := discovered[e.UpstreamID]; dm != nil {
+				e.Description, e.ReleaseDate = dm.description, dm.releaseDate
+			}
 		}
 	}
 

@@ -110,8 +110,9 @@ providers:
   #   - as passthrough: clients may POST /v1/systemone to marv with a passed-through model
   #     (`typesafe/jev-latest`, or `system-1` through the route-system-one rule) and get
   #     virtual keys, key rotation, metrics and logs.
-  # An OpenAI or Anthropic request is never routed to it, and a /v1/systemone request is
-  # never routed anywhere else.
+  # An OpenAI or Anthropic request is never routed to it. A /v1/systemone request can also
+  # be served by a chat model (marv translates it one way), named directly or as a
+  # fallback of a virtual model.
   typesafe:
     keys:
       - "${env.TYPESAFE_API_KEY}"

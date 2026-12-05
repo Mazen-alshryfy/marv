@@ -330,9 +330,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		PromptExcerpt:  ins.ClassifierExcerpt,
 		// A Responses API request that cannot be translated goes only to providers that
 		// natively speak OpenAI, so others are pruned up front (checkResponsesEgress is the
-		// backstop). The TypeSafe dialect has no translation at all, and no use for a
-		// classifier.
-		RequireNativeDialect: responsesNativeOnly || endpointPath == systemOnePath,
+		// backstop). A /v1/systemone request can be translated for a chat model, and has
+		// no prompt to classify.
+		RequireNativeDialect: responsesNativeOnly,
 		SkipClassifier:       endpointPath == systemOnePath,
 	}
 	if statePin != nil {
@@ -1092,6 +1092,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					var tErr error
 					if respTr != nil {
 						translatedBody, tErr = respTr.Response(respBody, responseModel)
+					} else if clientDialect == dialect.TypeSafe {
+						// The answer is built against the questions the client asked.
+						translatedBody, tErr = dialect.TranslateTypeSafeResponse(upstreamDialect, body, respBody, responseModel)
 					} else {
 						translatedBody, tErr = dialect.TranslateResponse(upstreamDialect, clientDialect, respBody, responseModel)
 					}
@@ -1346,6 +1349,7 @@ func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
 		opts.ThinkingForm = c.ThinkingForm
 		opts.SamplingParams = c.SamplingParams
 		opts.OutputLimitField = c.OutputLimitField
+		opts.StructuredOutputs = c.StructuredOutputs
 	}
 	return opts
 }

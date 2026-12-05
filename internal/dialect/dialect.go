@@ -66,7 +66,9 @@ func CanTranslate(fromDialect, toDialect string) bool {
 		return true
 	}
 	return (fromDialect == OpenAI && toDialect == Anthropic) ||
-		(fromDialect == Anthropic && toDialect == OpenAI)
+		(fromDialect == Anthropic && toDialect == OpenAI) ||
+		// One way only: a chat model can answer TypeSafe questions, not the reverse.
+		(fromDialect == TypeSafe && (toDialect == OpenAI || toDialect == Anthropic))
 }
 
 func isSupported(d string) bool {
@@ -112,6 +114,10 @@ type RequestOptions struct {
 	// OutputLimitField is "max_tokens" or "max_completion_tokens" for an
 	// OpenAI upstream.
 	OutputLimitField string
+	// StructuredOutputs says whether the upstream model enforces a JSON schema on
+	// its answer. Only a translated TypeSafe request reads it: true sends the
+	// schema; false and nil (unknown) leave it out and rely on the prompt.
+	StructuredOutputs *bool
 }
 
 // Declared request forms, spelled as config.Capabilities spells them.
@@ -174,6 +180,14 @@ func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel 
 		return openAIToAnthropicRequest(body, upstreamModel, opts.orEmpty())
 	case fromDialect == Anthropic && toDialect == OpenAI:
 		return anthropicToOpenAIRequest(body, upstreamModel, opts.orEmpty())
+	case fromDialect == TypeSafe && toDialect == OpenAI:
+		return typeSafeToOpenAIRequest(body, upstreamModel, opts.orEmpty())
+	case fromDialect == TypeSafe && toDialect == Anthropic:
+		chat, err := typeSafeToOpenAIRequest(body, upstreamModel, opts.orEmpty())
+		if err != nil {
+			return nil, err
+		}
+		return openAIToAnthropicRequest(chat, upstreamModel, opts.orEmpty())
 	default:
 		return nil, fmt.Errorf("unsupported request translation %q -> %q", fromDialect, toDialect)
 	}

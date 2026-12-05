@@ -20,6 +20,10 @@ func TranslateError(upstreamDialect, clientDialect string, statusCode int, body 
 	}
 
 	switch clientDialect {
+	case TypeSafe:
+		// The TypeSafe API reports an error as {"detail": "..."}.
+		b, _ := json.Marshal(map[string]any{"detail": msg})
+		return b
 	case Anthropic:
 		out := map[string]any{
 			"type": "error",

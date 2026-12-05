@@ -376,6 +376,7 @@ func Validate(cfg *Config) error {
 		errs = append(errs, err)
 	}
 	errs = append(errs, validateCapabilitiesCycles(vmIndex)...)
+	errs = append(errs, validateVirtualDialects(cfg)...)
 
 	return errors.Join(errs...)
 }
@@ -610,6 +611,9 @@ func NewRoutingCELEnv() (*cel.Env, error) {
 		cel.Variable("virtual_key", cel.StringType),
 		cel.Variable("headers", cel.MapType(cel.StringType, cel.StringType)),
 		cel.Variable("local_only", cel.BoolType),
+		// The request's dialect: "openai" (/v1/chat/completions, /v1/responses),
+		// "anthropic" (/v1/messages) or "typesafe" (/v1/systemone).
+		cel.Variable("dialect", cel.StringType),
 	)
 }
 

@@ -79,7 +79,11 @@ func (d *Dashboard) buildState() *StateView {
 	pidx := buildProviderIndex(cfg, d.catalog)
 	providers := buildProviders(cfg, pidx)
 	virtualModels, vmLocalCapable := buildVirtualModels(snap, overridden)
-	models := buildModels(cfg, d.catalog, referenced, metricsIdx, pidx, vmLocalCapable)
+	vmDialects := make(map[string][]string, len(virtualModels))
+	for _, vm := range virtualModels {
+		vmDialects[vm.ID] = vm.Dialects
+	}
+	models := buildModels(cfg, d.catalog, referenced, metricsIdx, pidx, vmLocalCapable, vmDialects)
 
 	// Capability gaps: real models with unknown (nil) capability attributes.
 	gaps := make([]ModelCapabilityGap, 0)
@@ -335,6 +339,7 @@ func buildModels(
 	metricsIdx *metricsIndex,
 	pidx map[string]*providerIndex,
 	vmLocalCapable map[string]bool,
+	vmDialects map[string][]string,
 ) []ModelView {
 	entries := cat.ListAll()
 	byID := make(map[string]*ModelView, len(entries))
@@ -378,6 +383,7 @@ func buildModels(
 		mv := modelViewFromEntry(e, nil, nil)
 		mv.Aliased = false
 		mv.LocalCapable = vmLocalCapable[e.ID]
+		mv.Dialects = vmDialects[e.ID]
 		byID[e.ID] = &mv
 	}
 
@@ -559,6 +565,7 @@ func buildVirtualModels(snap *router.Snapshot, overridden map[string]bool) ([]Vi
 			Type:              k.vm.Type,
 			ResponseModelMode: k.vm.ResponseModelMode,
 			LocalCapable:      lc,
+			Dialects:          append([]string{}, snap.VirtualModelDialects(k.id)...),
 			CapabilitiesFrom:  k.vm.ResolveCapabilitiesTarget(),
 			Summary:           make([]string, 0),
 		}
