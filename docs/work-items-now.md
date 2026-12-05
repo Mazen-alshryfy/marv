@@ -24,14 +24,14 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | WI-05 | Attempt and fallback response headers | 5 | S | WI-01 |
 | WI-06 | GenAI-convention metrics | 5 | M | none |
 | WI-07 | Body fields in CEL rules | 6 | S | a rule that needs one (unscheduled) |
-| WI-08 | Store interface hardening | 15(a) | S | none |
+| WI-08 | Store interface hardening | 15(a) | M (was S) | none |
 | WI-09 | Postgres backend | 15(b) | L | WI-08 |
 | WI-10 | Usage accounting and RPM/TPM limits | 3 | M | WI-08 helps; WI-09 not required |
 | WI-11 | Price schema and cost | 3, 5, 10 | S | none |
 | WI-12 | `group` label on keys | 3 | S | none |
 | WI-13 | Budgets and durable ledger | 3 | L | WI-09, WI-10, WI-11 |
 
-Totals: 5 S, 5 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly **35 to 75 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
+Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly **37 to 80 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
 
 ---
 
@@ -157,16 +157,19 @@ Totals: 5 S, 5 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 
 ---
 
-## WI-08. Store interface hardening (roadmap 15(a)). Size S
+## WI-08. Store interface hardening (roadmap 15(a)). Size M (revised from S)
 
-**Scope.** Give `DrainStore`, `OverrideStore`, `ResponseStateStore` and `SessionStore` (in `internal/store`) a `context.Context` and error returns, so a network backend becomes possible. No behaviour change.
+**Scope (revised after reading the call sites; full reasoning in [design/store-interfaces.md](design/store-interfaces.md)).** Prepare `internal/store` for durable and shared backends without changing behaviour. The original plan, a context and error return on all four interfaces, would put I/O under the circuit breaker's mutex (`DrainStore` is called inside the admission check) and push error handling into about 20 call sites. Instead: hot-path interfaces stay error-free and gain a context, a separate `Backend` interface (context and errors) is what Postgres and Valkey implement, and one adapter per store owns timeouts, error-to-miss conversion and metrics. `DrainStore` is unchanged, with persistence added asynchronously around it.
 
-**Why S.** The four interfaces have only about nine call sites outside `internal/store` (3, 2, 1 and 3).
+**Why M.** The call-site changes are small (about ten, and the breaker needs none), but the adapters, a shared conformance suite and a reorder of the control plane's commit sequence are new work.
 
 **Acceptance criteria**
-- All four interfaces take a context and return errors; the memory implementations remain and behave identically.
-- A written failure policy per use, in `docs/spec.md` or the store package doc: limits and budgets fail open or closed by config; sticky sessions fall back to memory; response-state lookups degrade to "no pin"; anything privacy-related fails closed (P1).
-- The existing store and proxy tests pass unchanged apart from signature updates, and a test double that returns errors proves each caller handles them.
+- `SessionStore` and `ResponseStateStore` gain a context and `Approx()` (replacing `Len()`); `OverrideStore.Replace` takes a context and returns an error; `DrainStore` is unchanged. `Backend` interfaces and per-store adapters exist; the memory implementations remain and behave identically, and `NewMemory` still builds a pure-memory store.
+- `internal/store/storetest` is a conformance suite (expiry, overwrite, delete, bounds, `-race` concurrency, cancellation) run against the memory implementations now and against Postgres in WI-09.
+- The failure-policy table from the design doc is implemented in the adapters only: session and response-state backend errors become misses and dropped writes, drain persistence is asynchronous and retried, and an override write failure returns an error with nothing applied. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
+- The control plane commits overrides durably **before** applying them to the router and catalog, and restores the previous set if the swap then fails (design section 4).
+- Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
+- The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.
 - No new dependency.
 
 **Why first.** It gates WI-09, WI-10 (durably), and WI-13.
@@ -259,7 +262,7 @@ Four lanes can run in parallel; the order inside a lane matters.
 
 WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unscheduled until a rule needs it.
 
-**A reasonable first slice (about 2 weeks):** WI-08, WI-11, WI-12 and WI-03, all S, each independent and low-risk, followed by WI-01 and WI-02. That clears the interface gate and ships two visible features without touching Postgres.
+**A reasonable first slice (about 2 to 3 weeks):** WI-11, WI-12 and WI-03 (S each) alongside WI-08 (M), each independent and low-risk, followed by WI-01 and WI-02. That clears the interface gate and ships two visible features without touching Postgres.
 
 ## Open items that affect these
 
