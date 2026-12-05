@@ -13,6 +13,7 @@ import (
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 )
@@ -422,5 +423,24 @@ func TestStateCollectorQueueFromFakeVLLM(t *testing.T) {
 	if got[providerKey("marv_provider_queue_requests", "vq", "state", "waiting")] != 1 || got[providerKey("marv_provider_queue_saturated", "vq")] != 0 {
 		t.Errorf("after release: waiting=%v saturated=%v, want 1 and 0",
 			got[providerKey("marv_provider_queue_requests", "vq", "state", "waiting")], got[providerKey("marv_provider_queue_saturated", "vq")])
+	}
+}
+
+func TestStateCollectorResponseStates(t *testing.T) {
+	rt, _, _ := newMetricsTestRouter(t, metricsTestYAML)
+	key := seriesKey("marv_response_states", nil)
+
+	if v, ok := gather(t, rt)[key]; !ok || v != 0 {
+		t.Fatalf("empty map: %s = %v (present %v), want 0", key, v, ok)
+	}
+
+	states := rt.ResponseStates()
+	st := store.ResponseState{TargetID: "cloud/m3", ProviderID: "cloud"}
+	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st)
+	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateConversation, ID: "conv_1"}, st)
+	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st) // update, not a new entry
+
+	if got := gather(t, rt); got[key] != 2 {
+		t.Errorf("%s = %v, want 2", key, got[key])
 	}
 }
