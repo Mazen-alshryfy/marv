@@ -17,7 +17,7 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | ID | Work item | Roadmap | Size | Needs |
 |---|---|---|---|---|
 | WI-01 | Same-target retries | 1 | M | none |
-| WI-02 | Config reload, phase 1 (everything but the provider set) | 2 | M | none |
+| WI-02 | Config reload, phase 1 (allowlisted sections only) | 2 | M | WI-08b (proposed) |
 | WI-02b | Live provider reconciliation | 2 | L (unscheduled) | WI-02, WI-04 |
 | WI-03 | TLS on the listeners | 4 | S | none (reload by file modification time) |
 | WI-04 | Upstream TLS settings | 4 | M | none |
@@ -57,7 +57,7 @@ Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b exc
 
 ---
 
-## WI-02. Config reload (roadmap 2). Size M
+## WI-02. Config reload (roadmap 2). Size M (top of the range)
 
 **Scope.** Reload the config file on SIGHUP and through an admin endpoint: load, validate, then swap. A failed reload leaves the running config untouched.
 
@@ -68,16 +68,18 @@ Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b exc
 **Decision: reload in two phases.** Phase 1 (this item) reloads everything except the provider set. Phase 2 (WI-02b) reconciles providers live.
 
 **Acceptance criteria**
-- `SIGHUP` and `POST /admin/v1/reload` run the same path as `-validate` (with the real environment, not `-allow-missing-env`), then call `SwapConfig` and `Catalog.ApplyConfig`.
+- `SIGHUP` and `POST /admin/v1/reload` both call `Manager.Reload`, which loads the file with the real environment (not `-allow-missing-env`), validates it, and commits through the control plane's commit function (WI-08b), never by calling `SwapConfig` directly. Supports `expected_version` and `dry_run`.
 - On any error, the old config stays active, the HTTP call returns the validation error, and the audit log records a rejected reload.
-- A successful reload becomes a new version in the control plane's history, visible in `GET /admin/v1/state`. *Rolling it back through the existing rollback endpoint is not possible today*, because version records store only override sets (review finding R1, awaiting decision, below).
+- A successful reload becomes a new version in the control plane's history, visible in `GET /admin/v1/state`, with a digest of the loaded file. **The rollback endpoint restores overrides only, never an old base config or key set** (proposed), so a reload is undone by editing the file and reloading; `reset_to_startup` means "clear overrides, keep the loaded file".
+- Existing overrides are re-applied to the new base; any that no longer apply are dropped with an audit entry and `marv_overrides_dropped_total{reason}`. The response and audit entry list changed sections, dropped overrides, and routes where an override **masks** a changed file value.
+- `baseCfg` in the Manager becomes an atomic pointer; a `-race` test reloads while `UpdateRoute`, `Drain`, rollback and expiry run.
 - Sticky sessions, response-state pins, drains and route overrides survive a reload; a test reloads while a request is streaming and the stream completes.
-- **Phase 1 reloads** `virtual_keys`, `routing`, `virtual_providers` (simple and complex models, classifiers, classes) and other sections the router snapshot compiles from. Before swapping, reload compares the `providers` section with the running one. **If it differs in any way, the reload is rejected** with a message naming the changed providers and saying a restart is required; nothing is partly applied.
-- Settings that cannot change live (listen addresses, TLS certificate paths, proxy transport settings, the provider set) are listed in the response as "requires restart", never silently ignored. `SwapConfig` documents that transports, mux and catalog are not rebuilt, so this list is explicit and tested section by section (`telemetry`, `circuit_breakers` and `server` are not yet classified; the first task is a test that reloads a change in each and records which take effect).
+- **Default-deny allowlist (proposed).** Phase 1 reloads only `virtual_keys`, `routing` and `virtual_providers`, plus any further section a test proves is read live. A difference in **any other section, including `providers`, rejects the whole reload**, names the sections, and says a restart is required; nothing is partly applied. New config sections are restart-required until added to the allowlist.
+- Settings that cannot change live (listen addresses, TLS certificate paths, proxy transport settings, the provider set) are listed in the response as "requires restart", never silently ignored. `SwapConfig` documents that transports, mux and catalog are not rebuilt, so the allowlist is tested section by section. Known so far: the circuit breaker is built once from `cfg.CircuitBreakers` at startup and the session store is sized at startup, so those are restart-required. The first task is a test that reloads a change in each remaining section and records which take effect, which decides whether any more belong on the allowlist.
 - Mixed-state key checks (roadmap 12) hook in here later, so the reload path validates through a single function.
 - Documented in `docs/admin.md`.
 
-**Known issue from review (R1, awaiting decision).** The control plane builds every effective config from its own startup copy (`baseCfg`) plus the live overrides (`internal/control/manager.go`). A reload that calls `SwapConfig` directly would drop the overrides from the router while `OverrideStore` still holds them, and the next override, rollback or expiry would rebuild from the old base and undo the reload. Suggested fix: run reload through the Manager (replace `baseCfg` under its lock, re-apply overrides, store the base config in each version record) and define what happens to an override that names a virtual model the new file removed. This puts WI-02 at the top of M.
+**Design for the base-config problem (review finding R1; [design/store-interfaces.md](design/store-interfaces.md) section 4G).** The control plane rebuilds every effective config from its own startup copy (`baseCfg`) plus the live overrides, so a direct `SwapConfig` would be undone by the next override, rollback or expiry. Reload therefore goes through the Manager as a fifth client of the commit function. Proposed choices awaiting confirmation: rollback never restores an old base or keys (restoring one would re-enable a revoked key); a default-deny allowlist; and WI-02 sequenced after WI-08b.
 
 **Risks.** The section-by-section classification above is the main unknown; `circuit_breakers` in particular may be read from the live snapshot or captured at startup. Rejecting any provider change is deliberately conservative: adding a new local box then needs a restart until WI-02b.
 
@@ -296,17 +298,17 @@ Four lanes can run in parallel; the order inside a lane matters.
 | Lane | Order | Notes |
 |---|---|---|
 | Reliability | WI-01, then WI-05 | WI-05 is only meaningful once retries exist. |
-| Operations | WI-02, then WI-03, then WI-04 | WI-03's certificate reload uses WI-02's reload path. WI-04 can start earlier. |
+| Operations | WI-03 and WI-04 first; WI-02 after WI-08b (proposed) | WI-03 reloads certificates by file modification time and does not need WI-02. WI-02 needs WI-08b's commit function (proposed; see design section 4G). |
 | State | WI-08, then WI-08b, then WI-09, then WI-13 | WI-08 is the gate for everything durable; WI-08b changes how the control plane commits and must land before the Postgres backend is used. |
 | Accounting | WI-11 and WI-12 first (S each), then WI-10, then WI-13 | WI-10 only needs memory, so it can start before WI-09 lands. |
 
 WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unscheduled until a rule needs it.
 
-**A reasonable first slice (about 2 to 3 weeks):** WI-11, WI-12 and WI-03 (S each) alongside WI-08 (M) and then WI-08b, each independent and low-risk, followed by WI-01 and WI-02. That clears the interface gate and ships two visible features without touching Postgres.
+**A reasonable first slice (about 2 to 3 weeks):** WI-11, WI-12 and WI-03 (S each) alongside WI-08 (M) and then WI-08b, each independent and low-risk, followed by WI-01 and then WI-02 (which waits for WI-08b). That clears the interface gate and ships visible features without touching Postgres.
 
 ## Open items that affect these
 
-- WI-02: *resolved by reading the code:* `ApplyConfig` does not handle added, removed or changed providers (see WI-02). Still open: which of `telemetry`, `circuit_breakers` and `server` reload live.
+- WI-02: *resolved by reading the code:* `ApplyConfig` does not handle added, removed or changed providers (see WI-02). The reload allowlist is default-deny (proposed), so unclassified sections are restart-required until a test proves otherwise.
 - WI-04: whether upstream TLS settings can be rebuilt live, or stay restart-required.
 - WI-09: migration tool and Postgres driver choice, (`/readyz` during an outage is decided: it stays ready).
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
