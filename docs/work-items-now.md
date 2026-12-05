@@ -189,7 +189,7 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 - Session and response-state backend errors become misses and dropped writes; both use a bounded drop-oldest writer. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
 - Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
 - The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.
-- `CommitSessionPin` (`internal/router/router.go:694`, three callers in `proxy/proxy.go`) takes a context, a signature change rather than a mechanical edit. The response-state back-fill for the previous response uses a new `SetIfAbsent` (proposed, design 4I).
+- `CommitSessionPin` (`internal/router/router.go:694`, three callers in `proxy/proxy.go`) takes a context, a signature change rather than a mechanical edit. The response-state back-fill for the previous response uses a new `SetIfAbsent` (decided, design 4I).
 - Asynchronous writes use a context detached from the request, with their own timeout, so a client disconnect cannot cancel a persistence write (`rememberResponsesState` runs after the response is relayed and does a get-then-set).
 - A benchmark shows the adapters add no meaningful overhead on the memory-only path (no hard threshold until measured).
 - No new dependency.
@@ -216,7 +216,7 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 - **Rollback with `clear_drains`:** the override set and the drain removals travel in one `Commit`, so they succeed or fail together and memory and backend agree at every point.
 - `-race` tests run concurrent `UpdateRoute`, `Drain`, `Rollback` and expiry against a `FaultyBackend`.
 - **A `ControlBackend` conformance suite and a transactional fake.** The memory `ControlBackend` makes `Commit` a no-op, which cannot test compare-and-set, atomicity or version continuity, so this item adds a `ControlBackend` suite in `internal/store/storetest` and a compare-and-set-enforcing in-memory fake that models one transaction and a persisted version. The same suite runs against Postgres in WI-09. Tests: two instances on one fake produce a conflict for one; version numbers continue across a simulated restart; a state change without its audit row, or the reverse, is never observable after a simulated crash.
-- **Proposed in design section 4I (awaiting your decision):** a version exists only once committed, so expiry applies in memory without bumping the version and then commits with retry, and every reload commits; ambiguous commits are resolved with `ControlBackend.ReadVersion`; a conflict returns a distinct `ErrBackendConflict` as HTTP 503 and re-loads and reconciles; the response-state back-fill uses `SetIfAbsent`; a failed boot commit refuses to start. Reload calls out any `force_local_only` change.
+- **Decided in design section 4I:** a version exists only once committed, so expiry applies in memory without bumping the version and then commits with retry, and every reload commits; ambiguous commits are resolved with `ControlBackend.ReadVersion`; a conflict returns a distinct `ErrBackendConflict` as HTTP 503 and re-loads and reconciles; the response-state back-fill uses `SetIfAbsent`; a failed boot commit refuses to start. Reload calls out any `force_local_only` change.
 
 **Decided in design section 4:** expiry applies in memory first and persists best-effort; `State()` is read-only; stale overrides are dropped at boot with an audit entry. Reload (review finding R1) is designed in section 4G as a client of the same commit function and is implemented in WI-02, which depends on this item.
 
@@ -235,7 +235,7 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 - Operational requirements: retention settings for ledger and audit rows, backup and restore notes, a migration-rollback policy (what happens when an older binary meets a newer schema), and a hot-path benchmark showing the adapters add no meaningful overhead on the request path.
 - Counters and other hot data are never written on the request path; writes are batched and asynchronous.
 - A Postgres service container in CI (the current workflows in `.github/workflows` have none) running the store tests against a real database, in addition to the memory tests.
-- Helm chart: optional external DSN secret; no bundled database; `strategy: Recreate` for the single-replica deployment so two pods never overlap on one database (design 4I, proposed).
+- Helm chart: optional external DSN secret; no bundled database; `strategy: Recreate` for the single-replica deployment so two pods never overlap on one database (design 4I, decided).
 - New dependency (a pgx-class driver) reviewed against the repository's dependency and licence rules (`renovate.json`, audit workflows).
 
 **Risks.** Migration tooling choice, connection failure behaviour and the CI service are the main unknowns. The ledger tables arrive with WI-13, and key tables with roadmap item 12, not here.
@@ -319,4 +319,4 @@ WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unschedule
 - WI-04: whether upstream TLS settings can be rebuilt live, or stay restart-required.
 - WI-09: migration tool and Postgres driver choice, (`/readyz` during an outage is decided: it stays ready).
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
-- All five design findings from the independent review (R1 to R5) are resolved; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings). A second review's findings are proposed in design section 4I.
+- All five design findings from the independent review (R1 to R5) are resolved; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings). A second review's findings are resolved in design section 4I.

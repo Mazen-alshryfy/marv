@@ -146,7 +146,7 @@ Every override mutation follows one shape: compute the next set from `m.override
 
 Because every durable mutation holds `persistMu` from step 1 to step 4, the version cannot change between steps 2 and 4, so there is nothing to re-check and no compensating write.
 
-**C. Expiry: apply in memory first, persist best-effort.** *(Revised by section 4I, proposed: the in-memory apply does not change the version, and the persist step is a normal retried `Commit`.)* An override carries its own `ExpiresAt`, so an expired row in the database is harmless: boot ignores expired entries. The expiry commit therefore applies in memory first (steps 1, 2 and 4, infallible) and then writes the backend with a timeout; if that fails it is logged, counted, and retried later by a latest-wins timer that rewrites the *current* set. There is no admin caller to fail, no stale override staying live past its TTL because a database is slow, and no resurrection risk. Other mutations also persist the pruned set as part of their own write.
+**C. Expiry: apply in memory first, persist best-effort.** *(Revised by section 4I, decided: the in-memory apply does not change the version, and the persist step is a normal retried `Commit`.)* An override carries its own `ExpiresAt`, so an expired row in the database is harmless: boot ignores expired entries. The expiry commit therefore applies in memory first (steps 1, 2 and 4, infallible) and then writes the backend with a timeout; if that fails it is logged, counted, and retried later by a latest-wins timer that rewrites the *current* set. There is no admin caller to fail, no stale override staying live past its TTL because a database is slow, and no resurrection risk. Other mutations also persist the pruned set as part of their own write.
 
 **D. `State()` stops mutating.** It returns overrides with expired entries filtered out of the view and never calls the purge; the timer and the next mutation do the real purge. A client can see a router that still carries an expired override for the few milliseconds before the timer fires, which is already true today between the deadline and the next call.
 
@@ -182,7 +182,7 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 **Design.**
 
 1. **The Manager's version is the single authority.** `Router.CommitConfig(prepared, version)` takes it from the Manager instead of computing `prev.Version + 1`, and `bumpVersionFromRouterLocked` goes away. Drains and overrides both bump it, as today.
-2. **One atomic `Commit`.** The new version, the history row, the audit entry and the state change (override set, drain save or removals) are written in one transaction through `ControlBackend` (section 3). This replaces the separate drain and override backends, since both are written only by the Manager. `Commit` also carries `ExpectedPersistedVersion`, a compare-and-set: the transaction updates the stored version only if it still equals the Manager's previous version, and otherwise fails with `ErrVersionConflict`. That catches a second marv process writing to the same database, for example the overlap during a Kubernetes rolling update, instead of letting two instances interleave versions. The losing instance returns an error naming the cause; it does not retry silently. *(Recovery and the error type are revised by section 4I, proposed.)*
+2. **One atomic `Commit`.** The new version, the history row, the audit entry and the state change (override set, drain save or removals) are written in one transaction through `ControlBackend` (section 3). This replaces the separate drain and override backends, since both are written only by the Manager. `Commit` also carries `ExpectedPersistedVersion`, a compare-and-set: the transaction updates the stored version only if it still equals the Manager's previous version, and otherwise fails with `ErrVersionConflict`. That catches a second marv process writing to the same database, for example the overlap during a Kubernetes rolling update, instead of letting two instances interleave versions. The losing instance returns an error naming the cause; it does not retry silently. *(Recovery and the error type are revised by section 4I, decided.)*
 3. **Boot.** `Load` returns the persisted version, overrides, unexpired drains, the last 50 history rows and the last 500 audit rows. `m.version` is set to the persisted version (or to the router's initial 1 on an empty database), and the in-memory history and audit ring are warmed from the rows. Reapplying persisted state is not a mutation, so the version does not change; only if boot drops an override or purges an expired one does it commit a new version with an audit entry (sections 4E and 4C).
 4. **History** (rollback targets) is persisted, capped at 50 by `Prune`, so `rollback to_version` works across restarts. Rollback still restores overrides only (section 4G).
 5. **Audit.** Entries for state changes are inside the `Commit`, so a persisted version always has its audit row and vice versa. Entries that change no state (dry runs, rejected mutations, rejected reloads) go through `AppendAudit`, best effort on a bounded drop-oldest queue like the other writers (`marv_store_queue_dropped_total{store="audit"}`). The existing `control_audit` log line is unchanged and stays the always-on record. Retention is `state.audit_retention` (default 90 days), enforced by `Prune`. `GET /admin/v1/audit` keeps serving the in-memory ring (the last 500, warmed at boot); older rows are reachable in the database, and an API for paging them is out of scope here.
@@ -201,7 +201,7 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 2. **`State()` is read-only (D).** A small behaviour change, accepted, so a read never writes.
 3. **Stale overrides are dropped at boot (E)** with an audit entry, rather than refusing to start.
 
-### I. Version drift, conflicts and expiry (proposed; resolves second-review findings)
+### I. Version drift, conflicts and expiry (decided; resolves second-review findings)
 
 A second independent review found that sections 4C, 4D and 4H.2 interact badly. This section changes them; where it conflicts with those sections, this one wins once accepted.
 
@@ -224,7 +224,7 @@ A second independent review found that sections 4C, 4D and 4H.2 interact badly. 
 - **Boot re-applies overrides before catalog discovery** (`cmd/marv/main.go`), so their targets are checked statically only, not against the upstream model list. Documented; the first request to a vanished target fails over as usual.
 - `Router.SwapConfig` stays only as a test helper; production code uses `PrepareConfig` and `CommitConfig(prepared, version)`, so nothing computes `prev.Version + 1` outside the Manager.
 
-**Choices for decision**
+**Choices (all decided)**
 1. **A version exists only once committed.** Expiry applies in memory without touching the version, then commits with the next version (retrying), and every reload commits.
 2. **Ambiguous commits are resolved with `ReadVersion`**, treating "stored equals the version I tried to write" as success.
 3. **Conflicts return a distinct `ErrBackendConflict` as HTTP 503**, trigger a re-load and reconcile, and the Helm chart uses `strategy: Recreate`.
@@ -319,7 +319,7 @@ An independent review of this PR found these design problems. Each was confirmed
 
 ### Second review
 
-A second independent review of the reworked design found further problems. Corrections of fact and stale text were applied directly: leftover wording from superseded designs, call sites and line numbers, `NewManager` not being a mutation path, `CommitSessionPin` needing a context, `breaker.Drain` stamping its own time (so the breaker gets `InstallDrain`), `HasProvider` having no caller, `SwapConfig` becoming a test helper, reload needing a `Commit`, and sizing (WI-08b is now L, 9 to 13 days, and owns a `ControlBackend` conformance suite). The design problems are written up in section 4I and are **proposed, awaiting your decision**:
+A second independent review of the reworked design found further problems. Corrections of fact and stale text were applied directly: leftover wording from superseded designs, call sites and line numbers, `NewManager` not being a mutation path, `CommitSessionPin` needing a context, `breaker.Drain` stamping its own time (so the breaker gets `InstallDrain`), `HasProvider` having no caller, `SwapConfig` becoming a test helper, reload needing a `Commit`, and sizing (WI-08b is now L, 9 to 13 days, and owns a `ControlBackend` conformance suite). The design problems are resolved in section 4I:
 
 - **S1.** The compare-and-set can wedge a healthy instance when memory and the database versions drift apart (expiry, a reload that dropped nothing, an ambiguous commit).
 - **S2.** There is no recovery after a conflict, and `ErrVersionConflict` maps to HTTP 409, which clients retry forever.
