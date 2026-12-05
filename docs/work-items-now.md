@@ -157,7 +157,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 
 ---
 
-## WI-08. Store interface hardening (roadmap 15(a)). Size M (revised from S)
+## WI-08. Store interface hardening (roadmap 15(a)). Size M (revised from S; 4 to 6 days)
 
 **Scope (revised after reading the call sites; full reasoning in [design/store-interfaces.md](design/store-interfaces.md)).** Prepare `internal/store` for durable and shared backends without changing behaviour. The original plan, a context and error return on all four interfaces, would put I/O under the circuit breaker's mutex (`DrainStore` is called inside the admission check) and push error handling into about 20 call sites. Instead: hot-path interfaces stay error-free and gain a context, a separate `Backend` interface (context and errors) is what Postgres and Valkey implement, and one adapter per store owns timeouts, error-to-miss conversion and metrics. `DrainStore` is unchanged, with persistence added asynchronously around it.
 
@@ -167,6 +167,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 - `SessionStore` and `ResponseStateStore` gain a context and `Approx()` (replacing `Len()`); `OverrideStore.Replace` takes a context and returns an error; `DrainStore` is unchanged. `Backend` interfaces and per-store adapters exist; the memory implementations remain and behave identically, and `NewMemory` still builds a pure-memory store.
 - `internal/store/storetest` is a conformance suite (expiry, overwrite, delete, bounds, `-race` concurrency, cancellation) run against the memory implementations now and against Postgres in WI-09.
 - The failure-policy table from the design doc is implemented in the adapters only: session and response-state backend errors become misses and dropped writes, drain persistence is asynchronous and retried, and an override write failure returns an error with nothing applied. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
+- **Drain persistence** keeps the latest pending operation per target (a map, not a queue) and writes the full set every `state.drain_reconcile_interval` (default 60 s) through `DrainBackend.ReplaceAll`. Tests: a newer operation replaces an older one for the same target, the pending set is bounded by the number of distinct targets, and a lost removal is corrected by the next full write (no resurrected drain after a restart).
 - The control plane commits overrides durably **before** applying them to the router and catalog, and restores the previous set if the swap then fails (design section 4).
 - Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
 - The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.

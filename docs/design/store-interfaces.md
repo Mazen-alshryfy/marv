@@ -65,6 +65,9 @@ type DrainBackend interface {
     LoadAll(ctx context.Context) ([]DrainEntry, error)
     Save(ctx context.Context, e DrainEntry) error
     Remove(ctx context.Context, target string) error
+    // ReplaceAll makes the backend hold exactly this set (atomically, in one transaction
+    // for Postgres), deleting anything not in it. Used by the periodic reconcile.
+    ReplaceAll(ctx context.Context, all []DrainEntry) error
 }
 type OverrideBackend interface {
     Load(ctx context.Context) (map[string]RouteOverride, error)
@@ -77,7 +80,7 @@ Adapters, one per store:
 | Adapter | Reads | Writes |
 |---|---|---|
 | Sessions, response states | Memory first. On a miss, ask the backend with a short timeout (default 50 ms, configurable) **only when the backend is shared (Valkey)**. Backend error or timeout is a miss. | Memory immediately; backend write is asynchronous through a bounded queue. A full queue drops the oldest write and counts it (decided). |
-| Drains | Memory only, always. | `Put` and `Delete` update memory synchronously (so the breaker lock is never held across I/O) and enqueue the backend write on a single writer goroutine. |
+| Drains | Memory only, always. | `Put` and `Delete` update memory synchronously (so the breaker lock is never held across I/O) and record the pending operation per target for a single writer goroutine. The writer also reconciles the whole set every `state.drain_reconcile_interval` (default 60 s) using `ReplaceAll`. |
 | Overrides | `Load` from memory. | `Replace` writes the backend **first** and updates memory only on success. |
 
 A single-replica deployment with Postgres never needs the read-through path: memory is the full working set, loaded at boot, and the backend is only a durable copy. Read-through is the Valkey and multi-replica case, so it can be added later without changing the call sites.
@@ -96,12 +99,12 @@ One table, implemented only in the adapters.
 |---|---|---|---|
 | Sessions | Miss: routed as a new session (may reclassify). Never an error to the client. | Dropped, counted. | Start with an empty memory store. |
 | Response states | Miss: the request is routed as if no state were known, which is the existing behaviour for an unknown ID. | Dropped, counted, retried once by the writer. | Empty memory store; warn loudly, since losing these breaks continuations. |
-| Drains | n/a (memory only) | Retried with backoff by the writer; memory is already correct. | Setting `state.on_unavailable`: `degrade` (default: start empty, report durable features not-ready on `/readyz`) or `fail` (refuse to start). A drain is a safety control, so operators who rely on drains surviving restart choose `fail`. |
+| Drains | n/a (memory only) | Retried with backoff by the writer, and healed by the periodic full write; memory is already correct. | Setting `state.on_unavailable`: `degrade` (default: start empty, report durable features not-ready on `/readyz`) or `fail` (refuse to start). A drain is a safety control, so operators who rely on drains surviving restart choose `fail`. |
 | Overrides | n/a (memory only) | **Returns an error to the admin caller**; nothing applied. | Same `state.on_unavailable` setting. |
 
 Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly is skipped for a cooldown rather than retried on every request.
 
-**Overflow policy (decided): drop the oldest write.** For sessions and response states a dropped write only loses a pin, which is a miss later. **Drains need extra care:** a dropped `Remove` would let a drain that an operator lifted reappear after a restart and block a healthy target, and a dropped `Save` would lose a drain. Suggested mitigation, not yet decided: the drain writer queues the *latest state per target* (a map, not a FIFO), so it is bounded by the number of distinct targets and a newer write replaces an older one for the same target instead of overflowing, and it also writes the full drain set at a fixed interval (for example every 60 s) so any lost write self-heals. Overrides do not use a queue at all: `Replace` is synchronous and returns an error.
+**Overflow policy (decided): drop the oldest write.** For sessions and response states a dropped write only loses a pin, which is a miss later. **Drains need extra care:** a dropped `Remove` would let a drain that an operator lifted reappear after a restart and block a healthy target, and a dropped `Save` would lose a drain. **Decided mitigation:** the drain writer keeps the *latest pending state per target* in a map (a pending save, or a pending removal), not a FIFO, so it is bounded by the number of distinct targets and a newer operation replaces an older one for the same target instead of overflowing. It also **writes the full drain set at a fixed interval** (default 60 s, `state.drain_reconcile_interval`), which makes the backend equal to memory by replacing its contents, so any lost or failed write, including a lost removal, self-heals within one interval. Overrides do not use a queue at all: `Replace` is synchronous and returns an error.
 
 **Privacy (P1).** The four stores hold routing metadata only: target IDs, class names, floors, key fingerprints (never keys), drain reasons. They carry no prompts or responses, so they may live in a non-local Postgres or Valkey under the store-locality rule in the roadmap. Required tests: (1) a session pin naming a non-local target is refused for a `:local-only` request, even if the backend returned it; (2) a response-state target outside the requested model's route tree is not honoured; (3) a backend failure never makes a `:local-only` request route to a non-local target.
 
@@ -132,11 +135,11 @@ About ten non-test call sites change, all mechanical, and the breaker does not c
 
 1. **Pure refactor.** Add contexts, `Approx`, the `Backend` interfaces, the adapters wrapping memory-only (no backend), and the conformance suite. No behaviour change; all existing tests pass.
 2. **Reorder the control-plane commit** (section 4) with a fault-injecting test.
-3. **Failure-policy tests** with `FaultyBackend`, including the three P1 tests above.
+3. **Failure-policy tests** with `FaultyBackend`, including the three P1 tests above and the drain tests: a pending operation for a target is replaced by a newer one (coalescing), the pending map never exceeds the number of distinct targets, and a lost removal is corrected by the next full write.
 
 No new dependency, so WI-09 is where the Postgres driver and migrations first appear.
 
-**Revised size: M (3 to 5 days)**, up from S, because of the adapters, the conformance suite and the commit reorder. The call-site changes themselves remain small.
+**Revised size: M (4 to 6 days)**, up from S, because of the adapters, the conformance suite and the commit reorder. The call-site changes themselves remain small.
 
 ## 10. Open questions
 
