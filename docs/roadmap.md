@@ -96,7 +96,7 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
 
 ## Sequencing and dependencies
 
-Item numbers are IDs, not an order. This is the order they have to land in.
+Item numbers are IDs, not an order. This is the order they have to land in. The Now items are broken into sized, testable work items in [work-items-now.md](work-items-now.md).
 
 | Item | Needs first | Notes |
 |---|---|---|
