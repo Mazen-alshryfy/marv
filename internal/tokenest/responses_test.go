@@ -389,3 +389,33 @@ func TestInspectBodyReadsResponsesStateIDs(t *testing.T) {
 		}
 	}
 }
+
+// A /v1/systemone body's input is its `state` and `questions`; both count toward the
+// estimate, so context-window pruning applies to those requests too.
+func TestInspectBodyCountsSystemOneInput(t *testing.T) {
+	est := New()
+	estimate := func(body string) int {
+		t.Helper()
+		ins, err := est.InspectBody([]byte(body))
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		return ins.Capabilities.EstimatedInputTokens
+	}
+	state := strings.Repeat("the quick brown fox jumps over the lazy dog ", 400)
+	questions := `{"q":{"type":"choice","instructions":"pick one","criteria":{"a":"first option","b":"second option"}}}`
+	empty := estimate(`{"model":"m","state":"","questions":{}}`)
+	withState := estimate(`{"model":"m","state":"` + state + `","questions":{}}`)
+	withBoth := estimate(`{"model":"m","state":"` + state + `","questions":` + questions + `}`)
+	if withState-empty < 2000 {
+		t.Fatalf("state is not counted: %d tokens with it, %d without", withState, empty)
+	}
+	if withBoth <= withState {
+		t.Fatalf("questions are not counted: %d with, %d without", withBoth, withState)
+	}
+	// A chat body with a stray `state` field is not a SystemOne request.
+	chat := `"messages":[{"role":"user","content":"hi"}]`
+	if a, b := estimate(`{"model":"m",`+chat+`}`), estimate(`{"model":"m","state":"`+state+`",`+chat+`}`); a != b {
+		t.Fatalf("`state` on a chat body changed the estimate: %d vs %d", a, b)
+	}
+}

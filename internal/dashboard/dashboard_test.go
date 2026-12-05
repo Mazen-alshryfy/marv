@@ -474,7 +474,7 @@ func TestDashboardStateSnapshot(t *testing.T) {
 	}
 
 	// Routing view: rules in order, scopes, catch-all, key policy (no secrets).
-	if len(s.Routing.Rules) != 3 || s.Routing.Rules[0].Name != "ci-fast-path" ||
+	if len(s.Routing.Rules) != 4 || s.Routing.Rules[0].Name != "ci-fast-path" ||
 		s.Routing.Rules[0].Scope != "ci-bot" || s.Routing.Rules[1].Scope != "all" {
 		t.Fatalf("routing rules view wrong: %+v", s.Routing.Rules)
 	}

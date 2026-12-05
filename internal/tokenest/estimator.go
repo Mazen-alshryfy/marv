@@ -179,6 +179,21 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 		estTokens += e.estimateRawWithoutBase64(f)
 	}
 
+	// TypeSafe's /v1/systemone carries its input as `state` (the content, a string) and
+	// `questions` (what to answer about it). Only a body with `questions` is read this
+	// way, so a chat body that happens to have a `state` field is not counted twice.
+	if rawQuestions, ok := top["questions"]; ok && isNonNullJSON(rawQuestions) {
+		estTokens += e.estimateRawWithoutBase64(rawQuestions)
+		if rawState, ok := top["state"]; ok && isNonNullJSON(rawState) {
+			var state string
+			if json.Unmarshal(rawState, &state) == nil {
+				estTokens += e.EstimateText(state)
+			} else {
+				estTokens += e.estimateRawWithoutBase64(rawState)
+			}
+		}
+	}
+
 	var messages []json.RawMessage
 	if rawMsgs, ok := top["messages"]; ok && isNonNullJSON(rawMsgs) {
 		_ = json.Unmarshal(rawMsgs, &messages)

@@ -124,6 +124,9 @@ func (c *Config) Clone() *Config {
 				continue
 			}
 			vpc := &VirtualProvider{}
+			if vp.Dialects != nil {
+				vpc.Dialects = append([]string(nil), vp.Dialects...)
+			}
 			if vp.Models != nil {
 				vpc.Models = make(map[string]*VirtualModel, len(vp.Models))
 				for mName, vm := range vp.Models {
@@ -198,6 +201,9 @@ func cloneVirtualModel(vm *VirtualModel) *VirtualModel {
 		return nil
 	}
 	vc := *vm
+	if vm.Dialects != nil {
+		vc.Dialects = append([]string(nil), vm.Dialects...)
+	}
 	vc.Capabilities = cloneCapabilities(vm.Capabilities)
 	vc.Route = cloneRouteSpec(vm.Route)
 	vc.Classifier = cloneRouteSpec(vm.Classifier)

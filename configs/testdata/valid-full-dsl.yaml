@@ -160,6 +160,11 @@ routing:
       when: 'headers["x-task-type"] == "vision"'
       target: team-ml/vision-router
 
+    - name: systemone-default
+      scope: all
+      when: 'dialect == "typesafe" && model == "default"'
+      target: answers/triage
+
     - name: suffix-review
       scope: all
       when: 'model.matches(r"\breview$")'
@@ -237,6 +242,25 @@ virtual_providers:
             examples: ["Describe the architecture diagram in this screenshot"]
             route:
               target: team-ml/vision-router
+
+  # `dialects` narrows what a virtual model serves; on a virtual provider it is the
+  # default for its models, and a model may override it.
+  answers:
+    dialects: [typesafe]
+    models:
+      triage:
+        type: simple
+        route:
+          # Chat models answer /v1/systemone questions by translation.
+          target: openai/gpt-5-mini
+          fallbacks:
+            - target: anthropic/claude-sonnet-5-5
+              weight: 100
+      triage-any:
+        type: simple
+        dialects: [openai, anthropic, typesafe] # every endpoint, and listed for TypeSafe clients too
+        route:
+          target: openai/gpt-5-mini
 
   team-ml:
     models:

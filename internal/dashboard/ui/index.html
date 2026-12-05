@@ -180,6 +180,12 @@ function modelBadges(m) {
   // claim, so they get their own badge and wording.
   if (m.local) b += '<span class="badge local" title="served by a local: true provider; data stays on-prem">LOCAL</span>';
   if (m.local_capable) b += '<span class="badge localcap" title="a :local-only request to this model still has a local candidate; without :local-only it routes to its configured primary, which may be remote">LOCAL-CAPABLE</span>';
+  // A virtual model that does not serve both chat dialects says which it serves.
+  const served = (m.virtual && m.dialects && m.dialects.length) ? m.dialects.map(esc) : [];
+  if (served.length && !(served.includes("openai") && served.includes("anthropic"))) {
+    const title = served.includes("typesafe") ? "serves POST /v1/systemone only; not listed for chat clients" : "serves only the " + served.join(", ") + " dialect";
+    b += '<span class="badge meta" title="' + title + '">' + served.join("+").toUpperCase() + ' ONLY</span>';
+  }
   b += statusBadge(m.status);
   if (m.aliased) b += '<span class="badge meta">ALIASED</span>';
   if (m.passthrough) b += '<span class="badge meta">PASSTHROUGH</span>';

@@ -13,7 +13,9 @@ import (
 func parseTypeSafeModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {
 	var envelope struct {
 		Models *[]struct {
-			Name string `json:"name"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			ReleaseDate string `json:"release_date"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
@@ -27,7 +29,7 @@ func parseTypeSafeModelsResponse(body []byte) (models map[string]*discoveredMode
 		if m.Name == "" {
 			continue
 		}
-		out[m.Name] = &discoveredModel{upstreamID: m.Name}
+		out[m.Name] = &discoveredModel{upstreamID: m.Name, description: m.Description, releaseDate: m.ReleaseDate}
 	}
 	return out, false, "", nil
 }

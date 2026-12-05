@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -187,7 +188,8 @@ type Snapshot struct {
 	KeyBySecret   map[string]*compiledVirtualKey
 	Rules         []compiledRule
 	VirtualModels map[string]*config.VirtualModel
-	celWarned     *sync.Map // scoped per snapshot so SwapConfig resets once-per-rule CEL warnings
+	vmDialects    map[string][]string // client dialects each virtual model serves
+	celWarned     *sync.Map           // scoped per snapshot so SwapConfig resets once-per-rule CEL warnings
 }
 
 type compiledVirtualKey struct {
@@ -406,6 +408,10 @@ func compileSnapshot(cfg *config.Config, version uint64) (*Snapshot, error) {
 			vms[vpName+"/"+mName] = vm
 		}
 	}
+	vmDialects := make(map[string][]string, len(vms))
+	for id := range vms {
+		vmDialects[id] = cfg.VirtualModelDialects(id)
+	}
 
 	return &Snapshot{
 		Version:       version,
@@ -413,6 +419,7 @@ func compileSnapshot(cfg *config.Config, version uint64) (*Snapshot, error) {
 		KeyBySecret:   keyBySecret,
 		Rules:         rules,
 		VirtualModels: vms,
+		vmDialects:    vmDialects,
 		celWarned:     &sync.Map{},
 	}, nil
 }
@@ -555,6 +562,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 			"virtual_key": cvk.id,
 			"headers":     headers,
 			"local_only":  localOnly,
+			"dialect":     req.Dialect,
 		})
 		if err != nil {
 			warnKey := fmt.Sprintf("%d:%s", i, cr.cfg.Name)
@@ -588,6 +596,31 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		}
 	}
 	dec.RouteModel = targetID
+
+	// 5a. The routed model has to serve the request's dialect. A virtual model serves the
+	// dialects it declares or its targets imply (config.VirtualModelDialects), so a
+	// request in another dialect is a mismatch, as for a concrete model, rather than a
+	// virtual model with nothing eligible. The top-level catch_all is for unknown models
+	// of the dialect it serves: an unknown model on an endpoint it cannot serve stays
+	// unknown instead of being reported as a mismatch with a model the client never named.
+	if req.Dialect != "" {
+		_, isVM := s.VirtualModels[targetID]
+		serves := isVM && slices.Contains(s.vmDialects[targetID], req.Dialect)
+		if !isVM {
+			serves = r.isTargetDialectCompatible(s, targetID, req.Dialect, req.RequireNativeDialect)
+		}
+		switch {
+		case serves:
+		case dec.UsedTopCatchAll:
+			return dec, fmt.Errorf("%w: %q", ErrModelNotFound, baseModel)
+		case isVM && targetID == baseModel:
+			return dec, fmt.Errorf("%w: virtual model %q serves %s, endpoint expects %q", ErrDialectMismatch, targetID, strings.Join(s.vmDialects[targetID], " and "), req.Dialect)
+		case isVM:
+			// Reached through a routing rule: do not name a model the client did not.
+			return dec, fmt.Errorf("%w: the model this request is routed to does not serve the %q dialect", ErrDialectMismatch, req.Dialect)
+		}
+		// A concrete model that cannot serve the dialect is reported by resolveTarget.
+	}
 
 	// 5b. Upstream-held state decides the target of a request that would otherwise go
 	// through a virtual model, but only among the targets that virtual model is
@@ -1451,6 +1484,48 @@ func pruneRouteForLocalOnly(s *Snapshot, route *config.RouteSpec, localOnly bool
 
 	out.Fallbacks = localFBs
 	return out
+}
+
+// VirtualModelDeclaresDialect reports whether a virtual model's `dialects` (or its
+// virtual provider's) lists the dialect.
+func (s *Snapshot) VirtualModelDeclaresDialect(vmID, d string) bool {
+	return s != nil && s.Cfg != nil && s.Cfg.VirtualModelDeclaresDialect(vmID, d)
+}
+
+// ModelDialects returns the client dialects a model can serve, in the order openai,
+// anthropic, typesafe: a virtual model's own (VirtualModelDialects); for a real model,
+// typesafe alone when its provider speaks that, and otherwise all three, since marv
+// translates between the chat dialects and from typesafe to either. Nil when the model's
+// provider is unknown.
+func (s *Snapshot) ModelDialects(canonicalID string) []string {
+	if s == nil || s.Cfg == nil {
+		return nil
+	}
+	if d, isVM := s.vmDialects[canonicalID]; isVM {
+		return d
+	}
+	ref, err := config.ParseModelRef(canonicalID)
+	if err != nil {
+		return nil
+	}
+	p := s.Cfg.Providers[ref.Provider]
+	switch {
+	case p == nil:
+		return nil
+	case p.PrimaryDialect() == config.DialectTypeSafe:
+		return []string{config.DialectTypeSafe}
+	}
+	return []string{dialect.OpenAI, dialect.Anthropic, dialect.TypeSafe}
+}
+
+// VirtualModelDialects returns the client dialects a virtual model serves (see
+// config.VirtualModelDialects), or nil for an ID that is not a virtual model. The
+// returned slice must not be modified.
+func (s *Snapshot) VirtualModelDialects(vmID string) []string {
+	if s == nil {
+		return nil
+	}
+	return s.vmDialects[vmID]
 }
 
 // VirtualModelLocalCapable reports whether a `:local-only` request for vmID
