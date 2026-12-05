@@ -1,6 +1,8 @@
 # A local llama.cpp server with a cloud model in front of it. Requests for
 # `virtual/chat:local-only`, or any request made with the `private` key, never
 # leave the LAN: the cloud target is pruned and the local fallback is promoted.
+# local_fallback is used only for :local-only requests; an ordinary request
+# that Anthropic fails has no fallback (add one under route.fallbacks for that).
 version: 2
 
 providers:
