@@ -52,9 +52,12 @@ maintainer reviews it and pushes it to a branch here. A new job that runs on
 `runs-on:` is always a literal, never an input default: Renovate's
 `github-actions` manager only reads `jobs.<id>.runs-on`.
 
-**Platform: linux/amd64 only** (repo policy, 2026-12). Builds pin
-`platforms: linux/amd64`; the `helm`/`shellcheck` installers verify amd64
-tarballs and fail loudly on another arch.
+**Platforms:** CI runners (`shire`) and their tool installers (`helm`,
+`shellcheck`) are **linux/amd64 only** — the installers verify amd64
+tarballs and fail loudly on another arch. The container image ships
+multi-arch (**`linux/amd64,linux/arm64`**), cross-compiled natively by Go
+(`FROM --platform=$BUILDPLATFORM`, `CGO_ENABLED=0`) on the amd64
+`buildkitd` with no QEMU or arm64 builder needed.
 
 Multi-line `run:` blocks inside container jobs must declare `shell: bash`:
 the ARC container-job default resolves to dash, which has no `pipefail`
@@ -166,8 +169,10 @@ unless `mise.toml`'s shellcheck matches the `lint` job's `SHELLCHECK_VERSION`.
 version-pinned in the scripts CI calls; govulncheck additionally
 pins an x/tools bump because x/vuln v1.1.4's bundled one panics on go1.27
 stdlib — rationale in the script, verification via the Go module checksum
-database. No arm64 pins exist — adding them is a deliberate change, not an
-accident. `go` is exact in both places it is a version rather than an image:
+database. No arm64 runner-tool pins exist — adding them is a deliberate
+change, not an accident (the `shire` runners are amd64; the shipped
+container image cross-compiles `linux/arm64` from amd64). `go` is exact in
+both places it is a version rather than an image:
 go.mod's directive and `mise.toml`'s tool pin, so a workstation cannot build
 with a toolchain no CI job runs — and `scripts/lint.sh` checks that, since
 the image reference (`1.27-bookworm@sha256:…`) does not show its patch release.

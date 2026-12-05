@@ -11,9 +11,10 @@
 # that is the trigger to hoist -- until then a matrix job would cost a runner
 # slot per run to emit a one-element list.
 #
-# amd64 only, everywhere: the build is pinned to linux/amd64 rather than
-# inheriting a platform list. The cluster's buildkitd builder is amd64-only
-# and nothing arm64 is shipped (repo policy, 2026-12).
+# Multi-arch image (linux/amd64, linux/arm64) built on the cluster's amd64
+# buildkitd: Dockerfile runs its builder stage on $BUILDPLATFORM and
+# cross-compiles with CGO_ENABLED=0 GOARCH=${TARGETARCH}, and the final
+# distroless stage has no RUN steps, so no QEMU or arm64 builder is needed.
 #
 # PERMISSIONS ARE SUPPLIED BY THE CALLER, ON PURPOSE.
 # This workflow declares no `permissions:` of its own. Per GitHub's reusable
@@ -176,9 +177,9 @@ jobs:
       # (see "Set up Buildx" above). A GitHub Actions layer cache has been
       # measured to cost more than it returns on these runners.
       #
-      # platform is explicit rather than defaulted so a future arm64 node in
-      # the cluster cannot quietly make this a multi-platform build that the
-      # amd64-only builder cannot serve.
+      # Platforms are explicit: Dockerfile cross-compiles on $BUILDPLATFORM
+      # (CGO_ENABLED=0) into a multi-arch distroless index, so the amd64
+      # buildkitd serves both platforms without QEMU.
       - name: Build${{ inputs.push && ' and push' || '' }}
         id: build
         env:
@@ -191,7 +192,7 @@ jobs:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           target: ${{ inputs.target }}
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: ${{ inputs.push }}
           load: false
           tags: ${{ steps.meta.outputs.tags }}
@@ -245,6 +246,7 @@ jobs:
           {
             echo "### ${IMAGE_NAME}"
             echo
+            echo "- platforms: \`linux/amd64,linux/arm64\`"
             echo "- pushed: \`${PUSHED}\`"
             echo "- digest: \`${DIGEST:-n/a}\`"
             echo "- attestation: ${attest}"
