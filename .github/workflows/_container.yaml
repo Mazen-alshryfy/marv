@@ -185,6 +185,10 @@ jobs:
       # `ARG TARGETOS` / `ARG TARGETARCH`. Export each platform's final stage
       # and verify the binary's ELF e_machine header BEFORE pushing anything to
       # GHCR; buildkitd caches the layers so the push step below reuses them.
+      #
+      # The binary path (/usr/local/bin/marv) and `target == ''` gate assume
+      # this repo's single image; if a second image is added, replace both with
+      # a `verify-binary` input (path inside the image, empty to skip).
       - name: Verify binary architectures
         if: inputs.target == ''
         shell: bash

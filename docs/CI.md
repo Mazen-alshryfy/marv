@@ -57,7 +57,11 @@ maintainer reviews it and pushes it to a branch here. A new job that runs on
 tarballs and fail loudly on another arch. The container image ships
 multi-arch (**`linux/amd64,linux/arm64`**), cross-compiled natively by Go
 (`FROM --platform=$BUILDPLATFORM`, `CGO_ENABLED=0`) on the amd64
-`buildkitd` with no QEMU or arm64 builder needed.
+`buildkitd` with no QEMU or arm64 builder needed. Before pushing,
+`_container.yaml` exports each platform's final stage and asserts that
+`/usr/local/bin/marv`'s ELF `e_machine` header matches the target arch
+(catching regressions such as adding defaults to `ARG TARGETOS`/`TARGETARCH`,
+which would otherwise silently ship an amd64 binary in the arm64 image).
 
 Multi-line `run:` blocks inside container jobs must declare `shell: bash`:
 the ARC container-job default resolves to dash, which has no `pipefail`
