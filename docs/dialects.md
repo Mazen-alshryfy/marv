@@ -18,26 +18,33 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 providers:
   <name>:
     endpoint:
-      dialects: [openai, anthropic]        # native dialects, primary first
+      dialects: [openai, anthropic]        # native dialects (openai | anthropic | typesafe),
+                                           # primary first; default [openai], or from the name
+                                           # (anthropic, typesafe) or engine ollaya;
+                                           # typesafe cannot be combined with another
       base_url: <url>                      # used for the primary dialect, discovery, health and classifiers
-      dialect_base_urls: {anthropic: <url>}   # non-primary dialects only
-      dialect_base_urls_allow_remote: false   # local providers: allow another host
-      dialect_auth: {anthropic: bearer}       # bearer | x-api-key | both
-    default_capabilities:                  # request forms for translated requests
-      thinking_form: adaptive | manual | none
-      sampling_params: true
-      output_limit_field: max_tokens | max_completion_tokens
-      thinking_levels: [low, medium, high]
+      dialect_base_urls: {anthropic: <url>}   # default none; non-primary dialects only
+      dialect_base_urls_allow_remote: false   # default false; local providers: allow another host
+      dialect_auth: {anthropic: bearer}       # bearer | x-api-key | both; default inferred:
+                                              # openai -> bearer; anthropic -> x-api-key, or
+                                              # both when the primary dialect is not anthropic
+    default_capabilities:                  # or models.<id>.capabilities; shape translated requests
+      thinking_form: adaptive | manual | none            # unset: chosen from the model name
+      sampling_params: <bool>              # unset: from the model name (Anthropic), else sent
+      output_limit_field: max_tokens | max_completion_tokens   # unset: from the model name
+      thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
+                                           # unset: low, medium, high assumed
 
 virtual_providers:
   <ns>:
     dialects: [openai, anthropic, typesafe]   # default for its models
     models:
       <name>:
-        dialects: [...]                       # narrows; cannot add one a target cannot serve
+        dialects: [...]                       # default: every dialect all targets can serve;
+                                              # narrows only; [] is an error
 
 server:
-  timeouts: {ttft: 30s, classifier: 2s}
+  timeouts: {ttft: 30s, classifier: 2s}       # defaults; count_tokens caps ttft at 5s
 ```
 
 ```yaml

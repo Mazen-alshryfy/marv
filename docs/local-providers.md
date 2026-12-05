@@ -10,27 +10,32 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 providers:
   "<engine>[<instance>]":          # the bracketed instance name is just part of the ID
     local: true                    # default false
-    discover: true                 # poll the server for its models; default false
-    discover_interval: 30s         # default 30s
-    gpu_pool: <name>               # providers sharing a GPU share breaker state
+    discover: true                 # default false; true exposes every model the server lists
+                                   # (local providers only); every provider is polled either way
+    discover_interval: 30s         # default 30s: period of model-list, health and engine probes
+    gpu_pool: <name>               # default none; providers sharing a GPU share breaker state
     endpoint:
-      engine: llamacpp | vllm | ollaya     # enables engine-specific probes; omit for generic servers
+      engine: llamacpp | vllm | ollaya     # default none (generic server, no engine probes)
       base_url: <url>                      # required
       dialects: [openai, anthropic]        # what the server speaks natively, primary first
-      dialect_base_urls: {anthropic: <url>}
-      dialect_base_urls_allow_remote: false   # lets a local provider's second dialect use another host
-    keys: [<secret>, ...]          # optional
-    aliases:
+                                           # default [openai]; engine ollaya -> [typesafe]
+      dialect_base_urls:                   # default none: every dialect uses base_url
+        anthropic: <url>                   # non-primary only; same scheme and host as base_url
+      dialect_base_urls_allow_remote: false   # default false; true lifts the same-host check
+      dialect_auth: {anthropic: bearer}    # bearer | x-api-key | both; see cloud-providers.md
+    keys: [<secret>, ...]          # default none (unauthenticated server)
+    passthrough: [<glob>, ...]     # default none; only needed without discover: true
+    aliases:                       # default none; ordered, first match wins
       - {match: <glob>, as: <name>}
     default_capabilities: {...}    # see capabilities.md
     models:
       <id or alias>:
         capabilities: {...}
-    embedded_capabilities: true
+    embedded_capabilities: true    # default true; its token limits never apply to local providers
 
 circuit_breakers:
   pools:
-    <gpu_pool name>: {...}         # see resilience.md
+    <gpu_pool name>: {...}         # overlays circuit_breakers.default; see resilience.md
 ```
 
 ```yaml
@@ -51,7 +56,7 @@ Provider IDs may carry a bracketed instance name (`llamacpp[box]`, `vllm[yoshi]`
 | Key | Meaning |
 |---|---|
 | `local` | `true` only when data never leaves your network. Defaults to `false`. |
-| `discover` | Poll the server for its models and cache them (`discover_interval` sets the period). Discovered models of a `local` provider are exposed to clients automatically. |
+| `discover` | Expose every model the server lists to clients, without a `passthrough` list. Only takes effect on a `local: true` provider. marv polls every provider's model list regardless (`discover_interval` sets the period, default `30s`). |
 | `endpoint.engine` | `llamacpp`, `vllm` or `ollaya`. Turns on engine-specific metadata and capacity probes. Omit it for generic servers. |
 | `endpoint.base_url` | Required for any provider that is not a well-known hosted name. |
 | `endpoint.dialects` | What the server speaks natively, primary first. See [dialects.md](dialects.md). |

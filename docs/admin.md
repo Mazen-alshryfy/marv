@@ -8,22 +8,23 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 
 ```yaml
 server:
+  listen: ":8080"                  # default :8080; the data plane
   admin_listen: "127.0.0.1:9090"   # default loopback; a non-loopback address requires admin_key
-  admin_key: <secret>              # required for the control plane, even on loopback
+  admin_key: <secret>              # default none; required for the control plane, even on loopback
 
 control_plane:
   rest_enabled: false              # default false
   mcp_enabled: false               # default false
-  default_override_ttl: 30m
+  default_override_ttl: <duration> # default none: overrides without a ttl never expire
 
 dashboard:
-  enabled: false                   # default false
+  enabled: false                   # default false; every "required" below applies when enabled
   base_url: https://<host>         # required; origin only; http only for loopback
   session_secret: <secret>         # required; base64, decodes to >= 32 bytes
-  session_ttl: 12h                 # 1s..7d
+  session_ttl: 12h                 # default 12h; 1s..7d
   github:
-    client_id: <id>
-    client_secret: <secret>
+    client_id: <id>                # required
+    client_secret: <secret>        # required
   allowed_users: [<github login>, ...]   # at least one of users/orgs is required
   allowed_orgs: [<github org>, ...]
 ```

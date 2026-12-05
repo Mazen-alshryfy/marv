@@ -12,29 +12,34 @@ virtual_providers:
     dialects: [openai, anthropic, typesafe]   # optional default for its models
     models:
       <name>:
-        type: simple | complex
-        dialects: [...]            # optional; narrows what the model serves
-        response_model_mode: requested | upstream
-        capabilities_from: <class | catch_all | provider/model>   # advisory; see below
+        type: simple | complex     # required
+        dialects: [...]            # default: the provider's dialects, else every dialect all
+                                   # targets can serve; narrows only; [] is an error
+        response_model_mode: requested | upstream   # default: server.response_model_mode
+        capabilities_from: <ref>   # advisory; simple: <provider>/<model>, default route.target
+                                   # complex: <class> | catch_all | <provider>/<model>,
+                                   # default none (inherits nothing)
         capabilities: {...}        # advisory overrides; see capabilities.md
 
-        route: &route              # simple models. A "route" is:
-          target: <provider>/<model>
-          fallbacks:               # optional; weights sum to 100
+        # type: simple
+        route: &route              # required. A "route" is:
+          target: <provider>/<model>   # required; a real or complex virtual model, never a simple one
+          fallbacks:               # optional; each weight > 0, weights sum to exactly 100
             - {target: <provider>/<model>, weight: <1-100>}
           local_fallback: <provider>/<model>    # optional; must be a local: true provider
 
-        classifier: <route>        # complex models
+        # type: complex
+        classifier: <route>        # required
         catch_all: <route>         # required
         classes:                   # at least two, declared smallest to largest
-          - name: <string>         # no "/"; "catch_all" and "bail_out" are reserved
-            signals: [<string>, ...]
-            examples: [<string>, ...]
-            route: <route>
+          - name: <string>         # required, unique; no "/"; "catch_all" and "bail_out" are reserved
+            signals: [<string>, ...]   # at least one
+            examples: [<string>, ...]  # at least one
+            route: <route>         # required
 
 server:
-  max_nesting_depth: 3             # complex -> complex nesting
-  timeouts: {classifier: 2s}
+  max_nesting_depth: 3             # default 3: complex -> complex nesting
+  timeouts: {classifier: 2s}       # default 2s
 ```
 
 Virtual models live under `virtual_providers.<namespace>.models` and are addressed `<namespace>/<model>`. You can define as many namespaces as you like.

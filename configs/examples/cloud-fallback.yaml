@@ -1,5 +1,7 @@
 # Two cloud providers behind one name: Claude first, Qwen via OpenRouter if it fails.
-# Clients call `virtual/smart` (or anything marv can route there).
+# Clients call `virtual/smart`, or a passed-through model directly
+# (`anthropic/claude-opus-5-5`, `openrouter/qwen/qwen3.8-27b`). With no
+# routing.catch_all, any other model name gets a 404.
 version: 2
 
 providers:

@@ -35,7 +35,7 @@ curl localhost:8080/v1/chat/completions \
   -d '{"model":"virtual/smart","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-Data plane on `:8080`; the admin listener (`/metrics`, `/healthz`, `/readyz`, control plane, dashboard) defaults to `127.0.0.1:9090`. Every `${env.VAR}` in a config must be set at startup.
+Data plane on `:8080`; the admin listener (`/metrics`, `/healthz`, `/readyz`, control plane, dashboard) defaults to `127.0.0.1:9090`. Every `${env.VAR}` in a config must be set, and not empty, at startup.
 
 ## Examples
 
@@ -47,7 +47,9 @@ One name over two providers: Claude first, Qwen on OpenRouter if it fails.
 
 ```yaml
 # Two cloud providers behind one name: Claude first, Qwen via OpenRouter if it fails.
-# Clients call `virtual/smart` (or anything marv can route there).
+# Clients call `virtual/smart`, or a passed-through model directly
+# (`anthropic/claude-opus-5-5`, `openrouter/qwen/qwen3.8-27b`). With no
+# routing.catch_all, any other model name gets a 404.
 version: 2
 
 providers:
@@ -77,12 +79,14 @@ virtual_providers:
 
 ### Local-first with a privacy guarantee
 
-A cloud primary with a local fallback. `virtual/chat:local-only`, or any call using the `private` key, is served by the local box and cannot reach Anthropic.
+A cloud model for ordinary requests and a local model for private ones. `virtual/chat` is served by Anthropic; `virtual/chat:local-only`, or any call using the `private` key, is served by the local box and cannot reach Anthropic. (`local_fallback` is not an outage fallback: it is used only under `:local-only`.)
 
 ```yaml
 # A local llama.cpp server with a cloud model in front of it. Requests for
 # `virtual/chat:local-only`, or any request made with the `private` key, never
 # leave the LAN: the cloud target is pruned and the local fallback is promoted.
+# local_fallback is used only for :local-only requests; an ordinary request
+# that Anthropic fails has no fallback (add one under route.fallbacks for that).
 version: 2
 
 providers:
@@ -117,12 +121,13 @@ virtual_providers:
 
 ### Classifier routing
 
-A small local model classifies each prompt; easy ones stay local, hard ones go to Claude, and a rule sends `*review` straight to Opus.
+A small local model classifies each prompt; easy ones stay local, hard ones go to Claude, a rule sends model names ending in the word `review` (`code-review`, but not `codereview`) straight to Opus, and any model name marv does not know goes to the classifier.
 
 ```yaml
 # A complex virtual model: a small local model classifies each prompt, easy
-# ones stay local, hard ones go to Claude. Model names ending in "review" are
-# routed straight to Claude by a rule; anything marv does not know falls into
+# ones stay local, hard ones go to Claude. Model names ending in the word
+# "review" (`review`, `code-review`, not `codereview`) are routed straight to
+# Claude by a rule; anything marv does not know falls into
 # `virtual/auto`.
 version: 2
 

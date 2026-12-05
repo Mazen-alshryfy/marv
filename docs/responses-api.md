@@ -10,13 +10,16 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 providers:
   <name>:
     default_capabilities:          # or models.<id>.capabilities
-      responses_api: true | false  # unset: marv asks the upstream and remembers
-      hosted_tools: [web_search, ...]   # built-in tool types; [] means none; unset means unknown
+      responses_api: true | false  # unset (default): marv asks the upstream and remembers
+      hosted_tools: [web_search, ...]   # built-in tool types (web_search also covers
+                                        # web_search_preview, ...); [] means none;
+                                        # unset (default) means unknown
     keys: [<secret>, ...]          # follow-ups to stored state are pinned to the key that created it
 
 server:
-  response_model_mode: requested   # also rewrites "model" inside response.* events
-  allow_anonymous: false           # anonymous callers share one state memory
+  response_model_mode: requested   # requested (default) | upstream; also applies to the
+                                   # "model" inside response.* events
+  allow_anonymous: false           # default false; anonymous callers share one state memory
 
 # no other settings: state memory holds up to 50,000 entries for 30 days, in process
 ```

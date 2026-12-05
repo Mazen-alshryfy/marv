@@ -1,6 +1,7 @@
 # A complex virtual model: a small local model classifies each prompt, easy
-# ones stay local, hard ones go to Claude. Model names ending in "review" are
-# routed straight to Claude by a rule; anything marv does not know falls into
+# ones stay local, hard ones go to Claude. Model names ending in the word
+# "review" (`review`, `code-review`, not `codereview`) are routed straight to
+# Claude by a rule; anything marv does not know falls into
 # `virtual/auto`.
 version: 2
 

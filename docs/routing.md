@@ -9,24 +9,26 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 ```yaml
 routing:
   rules:                           # evaluated in order; first match wins
-    - name: <string>
-      scope: all | [<virtual key>, ...]
-      when: <CEL expression>       # model, virtual_key, headers, local_only, dialect
-      target: <provider>/<model>
-  catch_all: <provider>/<model>    # only for unknown models that no rule matched
+    - name: <string>               # optional; shown in logs and X-Marv-Route
+      scope: all                   # default all; or <key id>, or [<key id>, ...] ([] matches none)
+      when: <CEL expression>       # required; model, virtual_key, headers, local_only, dialect
+      target: <provider>/<model>   # required; any real or virtual model
+  catch_all: <provider>/<model>    # default none: an unknown model gets 404
+                                   # only for unknown models that no rule matched
 
 virtual_keys:
-  <id>:
-    name: <string>
-    key: <secret>                  # ${env.VAR}
-    allowed_models: [<glob>, ...]  # matched against the model the client asked for
-    force_local_only: false
-    debug_logging: false
+  <id>:                            # the ID used by scope and CEL; "all" is reserved
+    name: <string>                 # display name only
+    key: <secret>                  # required, unique; ${env.VAR}
+    allowed_models: [<glob>, ...]  # default none = every model; matched against the model
+                                   # the client asked for
+    force_local_only: false        # default false
+    debug_logging: false           # default false
 
 server:
-  allow_anonymous: false           # needed if virtual_keys is empty
-  response_model_mode: requested   # requested | upstream
-  timeouts: {ttft: 30s, ttft_per_1k_tokens: 500ms}
+  allow_anonymous: false           # default false; must be true if virtual_keys is empty
+  response_model_mode: requested   # requested (default) | upstream
+  timeouts: {ttft: 30s, ttft_per_1k_tokens: 500ms}   # defaults
 
 # fallbacks live on routes: see virtual-models.md
 ```
@@ -42,7 +44,7 @@ server:
 
 ## Rules
 
-`routing.rules` is an ordered list. Each rule has a `name`, a `scope` (`all`, or a list of virtual-key names), a [CEL](https://github.com/google/cel-go) `when` expression, and a `target`:
+`routing.rules` is an ordered list. Each rule has an optional `name`, a `scope` (`all`, the default, or a list of virtual-key IDs, the keys under `virtual_keys:`), a [CEL](https://github.com/google/cel-go) `when` expression, and a `target`:
 
 ```yaml
 routing:
@@ -68,7 +70,7 @@ Variables available to `when`:
 | Variable | Type | Value |
 |---|---|---|
 | `model` | string | The model name the client sent (without `:local-only`) |
-| `virtual_key` | string | The calling key's name |
+| `virtual_key` | string | The calling key's ID (its key under `virtual_keys:`, not its `name`); `anonymous` for an anonymous caller |
 | `headers` | map(string, string) | Request headers, e.g. `headers["x-task-type"] == "vision"` |
 | `local_only` | bool | Whether the request is `:local-only` |
 | `dialect` | string | `"openai"`, `"anthropic"` or `"typesafe"`, so one model name can route differently per endpoint |
@@ -99,7 +101,7 @@ route:
 ```
 
 - Weights in one route sum to `100`. Fallbacks are tried after the primary in a weighted-random order, so a heavier fallback is tried first more often.
-- Targets and fallbacks are real models; a complex model's class or fallback may also be another *complex* model (see [nesting](virtual-models.md#composition)). A route in a complex model cannot name a simple virtual model, reuse its `route:` with a YAML anchor instead.
+- Targets and fallbacks are real models or *complex* virtual models (see [nesting](virtual-models.md#composition)). A route inside any virtual model cannot name a simple virtual model; reuse its `route:` with a YAML anchor instead. Each fallback `weight` must be greater than `0`.
 - **What triggers a fallback:** the provider is unhealthy or the model unlisted; the request is known not to fit the model (capability or context mismatch); a circuit breaker is open or the target is drained; or a runtime failure before the first response byte: `429`, `5xx`, connect error, first-token timeout, a context-overflow `400`, a malformed `2xx`, an in-band stream error.
 - **Pre-first-byte boundary.** Retries and fallbacks happen only before anything is flushed to the client. For streaming requests marv withholds its own status line and headers until the first upstream SSE `data:` event, so even a slow target can still fall back. After the first byte a failure is reported to the client (a dialect-correct error event for streams). The first-token deadline is described in [resilience.md](resilience.md#first-token-deadline).
 - **Context-overflow `400`s** fall back without poisoning health or breakers. The overflow `400` is returned only when every attempted candidate overflowed; otherwise the retryable failure is reported.

@@ -9,21 +9,21 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 ```yaml
 providers:
   <name>:
-    local: false                   # the only thing that makes a provider eligible for :local-only
+    local: false                   # default false; the only thing that makes a provider eligible for :local-only
     endpoint:
-      dialect_base_urls_allow_remote: false   # lets a local provider's second dialect use another host
+      dialect_base_urls_allow_remote: false   # default false; lets a local provider's second dialect use another host
 
 virtual_keys:
   <id>:
-    force_local_only: false        # every request from this key is :local-only
+    force_local_only: false        # default false; true makes every request from this key :local-only
 
 virtual_providers:
   <ns>:
     models:
       <name>:
-        route:                     # also valid on classifier and catch_all routes
+        route:                     # also valid on classifier, catch_all and class routes
           target: <provider>/<model>
-          local_fallback: <provider>/<model>   # promoted under :local-only; must be local: true
+          local_fallback: <provider>/<model>   # default none; promoted under :local-only; must be local: true
 
 telemetry:
   redact_local_only_bodies: true   # default true
