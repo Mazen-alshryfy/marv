@@ -17,7 +17,8 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | ID | Work item | Roadmap | Size | Needs |
 |---|---|---|---|---|
 | WI-01 | Same-target retries | 1 | M | none |
-| WI-02 | Config reload | 2 | M | none |
+| WI-02 | Config reload, phase 1 (everything but the provider set) | 2 | M | none |
+| WI-02b | Live provider reconciliation | 2 | L (unscheduled) | WI-02, WI-04 |
 | WI-03 | TLS on the listeners | 4 | S | WI-02 for certificate reload |
 | WI-04 | Upstream TLS settings | 4 | M | none |
 | WI-05 | Attempt and fallback response headers | 5 | S | WI-01 |
@@ -30,7 +31,7 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | WI-12 | `group` label on keys | 3 | S | none |
 | WI-13 | Budgets and durable ledger | 3 | L | WI-09, WI-10, WI-11 |
 
-Totals: 5 S, 5 M, 2 L (WI-07 excluded as unscheduled) gives roughly **35 to 75 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
+Totals: 5 S, 5 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly **35 to 75 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
 
 ---
 
@@ -57,18 +58,33 @@ Totals: 5 S, 5 M, 2 L (WI-07 excluded as unscheduled) gives roughly **35 to 75 w
 
 **Scope.** Reload the config file on SIGHUP and through an admin endpoint: load, validate, then swap. A failed reload leaves the running config untouched.
 
-**Already in the code.** `Router.SwapConfig` validates, compiles and atomically swaps the routing snapshot, and `Catalog.ApplyConfig` exists; the control plane already uses versioned, rolled-back mutations with an audit log. The new work is the file loader, the wiring, and recording a reload as a version in that history.
+**Already in the code.** `Router.SwapConfig` validates, compiles and atomically swaps the routing snapshot; the control plane already uses versioned, rolled-back mutations with an audit log. The new work is the file loader, the wiring, a provider-change check, and recording a reload as a version in that history.
+
+**What `Catalog.ApplyConfig` and `SyncConfig` actually do (read in `internal/catalog/catalog.go`).** Both update only each provider's *set of referenced models* and the virtual-model listings, then store the new config and rebuild entries. They iterate `c.providers`, a map built once in `New` and never changed afterwards (it is read without a lock, so it is treated as immutable). Consequences: a config that **adds** a provider leaves the catalog without it (`HasProvider` is false, so routing to it fails); one that **removes** a provider leaves a stale runtime still probing and listed; and one that **changes** a provider's endpoint, keys, `local` flag, discovery, aliases, passthrough or capability overrides is not applied, because those live in per-provider runtime state built at startup (for example per-key cooldown slices sized to the key list). `SyncConfig`, which also refreshes newly referenced models, has no caller outside the catalog; only `ApplyConfig` is used, by the control plane for route overrides, where the provider set never changes.
+
+**Decision: reload in two phases.** Phase 1 (this item) reloads everything except the provider set. Phase 2 (WI-02b) reconciles providers live.
 
 **Acceptance criteria**
 - `SIGHUP` and `POST /admin/v1/reload` run the same path as `-validate` (with the real environment, not `-allow-missing-env`), then call `SwapConfig` and `Catalog.ApplyConfig`.
 - On any error, the old config stays active, the HTTP call returns the validation error, and the audit log records a rejected reload.
 - A successful reload becomes a new version in the control plane's history, visible in `GET /admin/v1/state`, and can be rolled back with the existing rollback endpoint.
 - Sticky sessions, response-state pins, drains and route overrides survive a reload; a test reloads while a request is streaming and the stream completes.
-- Settings that cannot change live (listen addresses, TLS certificate paths, proxy transport settings) are listed in the response as "requires restart", never silently ignored. `SwapConfig` documents that transports, mux and catalog are not rebuilt, so this list must be explicit.
+- **Phase 1 reloads** `virtual_keys`, `routing`, `virtual_providers` (simple and complex models, classifiers, classes) and other sections the router snapshot compiles from. Before swapping, reload compares the `providers` section with the running one. **If it differs in any way, the reload is rejected** with a message naming the changed providers and saying a restart is required; nothing is partly applied.
+- Settings that cannot change live (listen addresses, TLS certificate paths, proxy transport settings, the provider set) are listed in the response as "requires restart", never silently ignored. `SwapConfig` documents that transports, mux and catalog are not rebuilt, so this list is explicit and tested section by section (`telemetry`, `circuit_breakers` and `server` are not yet classified; the first task is a test that reloads a change in each and records which take effect).
 - Mixed-state key checks (roadmap 12) hook in here later, so the reload path validates through a single function.
 - Documented in `docs/admin.md`.
 
-**Risks.** `Catalog.ApplyConfig` behaviour when a provider is removed, renamed or has its keys changed is unverified; read it and add tests for add, remove and change before relying on it.
+**Risks.** The section-by-section classification above is the main unknown; `circuit_breakers` in particular may be read from the live snapshot or captured at startup. Rejecting any provider change is deliberately conservative: adding a new local box then needs a restart until WI-02b.
+
+## WI-02b. Live provider reconciliation (roadmap 2, phase 2). Size L, unscheduled
+
+**Scope.** Let a reload add, remove and change providers without a restart.
+
+**What it needs.** Make the catalog's provider map copy-on-write (an atomic pointer, or a lock on every read, since it is read unlocked today); rebuild a provider's runtime when its config changes while **keeping health, quarantine and cooldown state for unchanged providers**; stop probing a removed provider and drop its entries; rebuild the proxy transports and classifier client for changed endpoints or TLS settings (WI-04); and decide what happens to in-flight requests to a removed provider (let them finish).
+
+**Acceptance criteria (when scheduled).** Adding a provider makes its models routable within one discovery sweep; removing one returns a clear routing error and leaves in-flight requests untouched; changing keys preserves other providers' state; a `-race` test reloads while requests stream.
+
+**Why unscheduled.** Audience B changes providers rarely, and a restart already works. Revisit if restarts become painful once sessions and counters are durable (WI-09).
 
 ---
 
@@ -247,7 +263,7 @@ WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unschedule
 
 ## Open items that affect these
 
-- WI-02: how `Catalog.ApplyConfig` handles a removed or changed provider is unread.
+- WI-02: *resolved by reading the code:* `ApplyConfig` does not handle added, removed or changed providers (see WI-02). Still open: which of `telemetry`, `circuit_breakers` and `server` reload live.
 - WI-04: whether upstream TLS settings can be rebuilt live, or stay restart-required.
 - WI-09: migration tool and Postgres driver choice, and the `/readyz` behaviour when the database is down.
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
