@@ -120,7 +120,7 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 
 **F. Rollback with `clear_drains` spans two backends.** Each durable step is applied in memory immediately after its own write succeeds. The overrides are written and applied first; each drain removal then follows. If a drain removal fails, the operation returns an error saying which steps were applied and which drains remain, and memory and backend agree at every point.
 
-### G. Reload through the Manager (proposed; resolves review finding R1)
+### G. Reload through the Manager (decided; resolves review finding R1)
 
 **The problem.** The Manager rebuilds every effective config as `baseCfg` (its own startup copy) plus the live overrides. A reload that called `Router.SwapConfig` directly would publish a new config the Manager does not know about: `baseCfg` stays old, so the next `UpdateRoute`, rollback or expiry rebuilds from the old base and silently undoes the reload, and live overrides vanish from the router while `OverrideStore` still holds them. `baseCfg` is also read without a lock in places (`validateDrainTarget`), and `control/http.go` reads parts of it once, at route registration.
 
@@ -136,7 +136,7 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 
 **Rollback and "reset to startup".** Version records already store the override set; each reload record also stores the base config's digest for the audit trail. **The rollback endpoint restores overrides only, never a previous base config or key set.** Restoring an old base would re-enable keys that a later reload revoked, which is a security regression, so the file stays the single authority for everything but overrides. Consequences: a reload is not undone by the rollback endpoint (edit the file and reload again); rolling back to a pre-reload version restores that version's overrides on top of the *current* base, dropping any that no longer apply; and `reset_to_startup` is redefined as "clear all overrides, leaving the currently loaded file", which is what it did before the first reload.
 
-**Choices for R1**
+**Choices for R1 (all decided)**
 1. **Rollback never restores a previous base config or keys** (above), so reload cannot be rolled back with the rollback endpoint.
 2. **Default-deny allowlist** for the sections reload may change, rather than a denylist of known restart-required sections.
 3. **Sequencing:** WI-02 depends on WI-08b, since reload is a client of its commit function. The alternative, shipping WI-02 first under the current lock structure and folding it into the commit function later, delivers reload sooner at the price of reworking it.
@@ -224,11 +224,11 @@ No new dependency, so WI-09 is where the Postgres driver and migrations first ap
 4. Is persisting sessions worth the extra rows (and the churn from a write per turn), given a 45-minute TTL?
 5. ~~Should a runtime Postgres outage fail `/readyz`?~~ **Decided: no.** `/readyz` stays ready; the outage is exposed through `marv_store_up{store}`, a `store_degraded` field in the body, and a log on each transition.
 
-## 11. Review findings awaiting decision
+## 11. Review findings
 
-An independent review of this PR found these design problems. Each was confirmed against the source. None is resolved yet; the suggested fixes are the reviewer's, lightly edited.
+An independent review of this PR found these design problems. Each was confirmed against the source. R1, R2 and R3 are resolved (struck through below, with the resolution in sections 4 and 5); R4 and R5 are open. Suggested fixes for the open ones are the reviewer's, lightly edited.
 
-- **R1. Reload must go through the Manager** (WI-02). **Proposed resolution in section 4G**, awaiting confirmation of three choices: rollback never restores an old base config or keys, a default-deny allowlist of reloadable sections, and WI-02 sequenced after WI-08b.
+- ~~**R1. Reload must go through the Manager**~~ **Resolved** in section 4G: reload is a client of the commit function; rollback restores overrides only, never an old base config or keys; reload may change only allowlisted sections (default-deny); WI-02 follows WI-08b.
 - ~~**R2. The drain writer can race a removal.**~~ **Resolved:** drains are persisted synchronously through the Manager, before the breaker is touched (see "Drain persistence" in section 5). The per-target map and periodic full write were dropped.
 - ~~**R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.**~~ **Resolved** in section 4: prepare/commit split of `SwapConfig` so the in-memory commit cannot fail; persistence under `persistMu` with `m.mu` never held across I/O; expiry applied in memory first with best-effort persistence; `State()` read-only; stale overrides dropped at boot.
 - **R4. Versions and audit are not durable together.** At boot `m.version` comes from the router snapshot and history starts empty, so a persisted audit log would repeat version numbers, and a client holding a pre-restart `expected_version` could match a different state. Nothing says how persisted overrides are re-applied at boot. *Suggested:* an audit and version backend, a persisted version counter, and a boot step (build the effective config, `SwapConfig`, schedule expiry).
