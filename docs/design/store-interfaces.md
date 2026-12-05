@@ -97,7 +97,7 @@ Adapters, one per store:
 
 With a single replica, Postgres is the durable copy for overrides, drains, versions and audit, so none of those read through at request time. Response states are the exception: the memory store holds only 50,000 of them, the upstream keeps a state for 30 days, and an evicted entry would silently break a later continuation, so a miss reads through (see Retention below). Sessions are not read through, because every first turn of a conversation misses by design.
 
-### Retention, eviction and boot loading (proposed; resolves review finding R5)
+### Retention, eviction and boot loading (decided; resolves review finding R5)
 
 **The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL), both LRU, with expiry applied lazily on `Get`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
 
@@ -110,7 +110,7 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 5. **Conformance.** The shared suite (WI-08) gains tests for TTL expiry, `Prune` over the cap deleting the oldest rows first, and `LoadRecent` ordering and limit, and runs against every backend.
 6. **Privacy (P1).** Rows hold the virtual-key ID, base model, a hashed session ID, target IDs and key fingerprints: routing metadata only, so the store-locality rule permits a non-local database.
 
-**Choices for R5**
+**Choices for R5 (all decided)**
 1. **Retention in the backend contract:** `expires_at` on every row, and `Prune` removing expired rows and then the oldest over a cap (default 10 times the memory cap), every 10 minutes; memory evictions are not mirrored.
 2. **Boot loads only the newest N rows**, N being the memory cap.
 3. **Response states read through on a memory miss** (50 ms timeout); sessions do not.
@@ -254,7 +254,7 @@ About a dozen non-test call sites change, all mechanical, and the breaker does n
 
 - **Context and error on every interface, as in the roadmap.** Rejected: I/O under the breaker lock, and error handling repeated at every call site.
 - **Never read through; backends only persist and hydrate at boot.** Simplest, and enough for Postgres on one replica. Rejected as the *only* design because it would force a rewrite of the hot-path interfaces when Valkey and multiple replicas arrive. The adapters here make read-through an addition, not a change.
-- **Persist the session store at all?** Sessions expire after 45 minutes, so durability only helps across restarts, at a write per turn on the hottest path. Proposed (R5): off by default, opt-in with `state.stores.sessions: postgres`.
+- **Persist the session store at all?** Decided (R5): no, not by default. Sessions expire after 45 minutes, so durability only helps across restarts, at a write per turn on the hottest path. Opt in with `state.stores.sessions: postgres`.
 
 ## 9. Phasing
 
@@ -273,15 +273,15 @@ No new dependency, so WI-09 is where the Postgres driver and migrations first ap
 1. Is a 50 ms read-through timeout the right default, and should it be per store?
 2. ~~Writer queue overflow.~~ **Decided:** drop the oldest queued write and count it (`marv_store_queue_dropped_total{store}`) for sessions and response states; never block the producer. Drains and overrides are persisted synchronously by the Manager and have no queue.
 3. ~~`state.on_unavailable` setting.~~ **Decided:** no setting. At boot marv fails closed only for drains, overrides and database-mode keys (30 s bounded retry); sessions, response states and the ledger degrade and catch up. See the suggested per-store selection under the boot policy.
-4. ~~Is persisting sessions worth the extra rows?~~ **Proposed (R5): no, not by default; opt-in per store.**
+4. ~~Is persisting sessions worth the extra rows?~~ **Decided (R5): no, not by default; opt-in per store.**
 5. ~~Should a runtime Postgres outage fail `/readyz`?~~ **Decided: no.** `/readyz` stays ready; the outage is exposed through `marv_store_up{store}`, a `store_degraded` field in the body, and a log on each transition.
 
 ## 11. Review findings
 
-An independent review of this PR found these design problems. Each was confirmed against the source. R1 to R4 are resolved (struck through below, with the resolution in sections 4 and 5); R5 is open. The suggested fix for R5 is the reviewer's, lightly edited.
+An independent review of this PR found these design problems. Each was confirmed against the source. All five are resolved (struck through below, with the resolutions in sections 3, 4 and 5).
 
 - ~~**R1. Reload must go through the Manager**~~ **Resolved** in section 4G: reload is a client of the commit function; rollback restores overrides only, never an old base config or keys; reload may change only allowlisted sections (default-deny); WI-02 follows WI-08b.
 - ~~**R2. The drain writer can race a removal.**~~ **Resolved:** drains are persisted synchronously through the Manager, before the breaker is touched (see "Drain persistence" in section 5). The per-target map and periodic full write were dropped.
 - ~~**R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.**~~ **Resolved** in section 4: prepare/commit split of `SwapConfig` so the in-memory commit cannot fail; persistence under `persistMu` with `m.mu` never held across I/O; expiry applied in memory first with best-effort persistence; `State()` read-only; stale overrides dropped at boot.
 - ~~**R4. Versions and audit are not durable together.**~~ **Resolved** in section 4H: one `ControlBackend` with an atomic `Commit` (version, history row, audit entry, state change); the Manager's version is the single persisted authority; compare-and-set on the persisted version; audit atomic with state changes and best-effort for dry runs and rejections.
-- **R5. Backends do not see LRU evictions or expiry.** **Proposed resolution in the "Retention, eviction and boot loading" part of section 3**, awaiting confirmation of four choices: retention in the backend (`expires_at`, `Prune` with a row cap), boot loading only the newest N rows, response states reading through on a miss while sessions do not, and sessions not persisted by default.
+- ~~**R5. Backends do not see LRU evictions or expiry.**~~ **Resolved** in the "Retention, eviction and boot loading" part of section 3: retention in the backend (`expires_at`, `Prune` with a row cap), boot loading only the newest N rows, response states reading through on a miss while sessions do not, and sessions not persisted by default.
