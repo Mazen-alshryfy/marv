@@ -564,19 +564,19 @@ func TestOTLPRecordsAfterShutdownAreCountedDropped(t *testing.T) {
 	}
 }
 
-// stallOTLPExporter fills one batch so the export loop posts it, and holds that POST until
-// release is called (also at cleanup), so nothing drains the queue meanwhile. It returns
-// the telemetry, the number of spans in the held batch, and release.
+// stallOTLPExporter fills one batch so the export loop posts it, and holds every POST until
+// release is called (also at cleanup), so nothing drains the queue meanwhile. Holding only
+// the first POST would not be enough: if it ran into the exporter's HTTP timeout on a slow
+// machine, the retry would be answered and the queue would drain mid-test. It returns the
+// telemetry, the number of spans in the held batch, and release.
 func stallOTLPExporter(t *testing.T) (*Collector, int, func()) {
 	t.Helper()
 	started, held := make(chan struct{}), make(chan struct{})
 	var startOnce, releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(held) }) }
 	col := newOTLPTestCollector(t, func(n int, w http.ResponseWriter) {
-		if n == 1 {
-			startOnce.Do(func() { close(started) })
-			<-held
-		}
+		startOnce.Do(func() { close(started) })
+		<-held
 		w.WriteHeader(http.StatusOK)
 	})
 	t.Cleanup(release) // runs before the server's Close (cleanups are LIFO)
@@ -639,7 +639,8 @@ func TestOTLPQueueCountCapUnderConcurrentLoad(t *testing.T) {
 }
 
 // Large requests against a stalled collector: the byte cap binds well before the count cap,
-// queued bytes never exceed it, and every span is accounted for as exported or dropped.
+// exactly as many requests as fit under it are queued, and every span is accounted for as
+// exported or dropped.
 func TestOTLPQueueByteCapUnderConcurrentLoad(t *testing.T) {
 	tel, heldSpans, release := stallOTLPExporter(t)
 	long := strings.Repeat("x", otlpMaxAttrBytes)
@@ -668,9 +669,12 @@ func TestOTLPQueueByteCapUnderConcurrentLoad(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// Every request has the same size and nothing drains, so the count is exact: a request
+	// is refused only once the queued bytes plus its own exceed the cap, which cannot
+	// happen before `fits` requests are in.
 	queued := len(tel.otlp.ch)
-	if queued > fits || queued == 0 {
-		t.Fatalf("queued items = %d, want 1..%d", queued, fits)
+	if queued != fits {
+		t.Fatalf("queued items = %d, want %d", queued, fits)
 	}
 	if b := tel.otlp.queuedBytes.Load(); b > otlpQueueMaxBytes || b != int64(queued)*size {
 		t.Fatalf("queuedBytes = %d for %d items of %d bytes (cap %d)", b, queued, size, otlpQueueMaxBytes)
@@ -682,6 +686,82 @@ func TestOTLPQueueByteCapUnderConcurrentLoad(t *testing.T) {
 	shutdownTel(t, tel)
 	if got := otlpSpanCount(t, tel, otlpOutcomeExported); got != float64(heldSpans+queued*len(spans)) {
 		t.Fatalf("exported spans = %v, want %d", got, heldSpans+queued*len(spans))
+	}
+	if b := tel.otlp.queuedBytes.Load(); b != 0 {
+		t.Fatalf("queuedBytes = %d after shutdown, want 0", b)
+	}
+}
+
+// Enqueuing while the export loop drains, with Shutdown called while enqueuers are still
+// running: small and large requests are mixed so batches flush on both the span and the
+// byte limit and the queued bytes rise and fall. Whatever the interleaving, every span
+// ends up counted exactly once (exported, or dropped at a cap or after shutdown began) and
+// nothing is left in the queue or in its byte count.
+func TestOTLPEnqueueWhileDrainingAndShutdown(t *testing.T) {
+	col := newOTLPTestCollector(t, nil) // answers 200 at once
+	tel := newOTLPTestCollectorTelemetry(col.URL, nil)
+
+	small := tracedRecord()
+	long := strings.Repeat("x", otlpMaxAttrBytes)
+	big := tracedRecord()
+	big.RequestedModel, big.RouteModel, big.UpstreamProvider, big.UpstreamModel = long, long, long, long
+	for i := 0; i < otlpMaxAttemptSpans; i++ {
+		big.BeginUpstreamAttempt(UpstreamAttempt{Provider: long, Model: long, Host: long, FallbackReason: long, KeyIndex: 2})
+		big.EndUpstreamAttempt(503, nil)
+	}
+	smallSpans, bigSpans := len(spansFromDecision(small)), len(spansFromDecision(big))
+
+	const workers, perWorker = 16, 120
+	var enqueued, wantSpans atomic.Int64
+	shutdownErr := make(chan error, 1)
+	var shutdownOnce sync.Once
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				rec, n := small, smallSpans
+				if (i+w)%3 == 0 {
+					rec, n = big, bigSpans
+				}
+				wantSpans.Add(int64(n))
+				tel.otlp.EnqueueDecision(rec)
+				// Half way through, shut down while the other enqueuers keep going.
+				if enqueued.Add(1) == workers*perWorker/2 {
+					shutdownOnce.Do(func() {
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+							defer cancel()
+							shutdownErr <- tel.Shutdown(ctx)
+						}()
+					})
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	if err := <-shutdownErr; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	exported := otlpSpanCount(t, tel, otlpOutcomeExported)
+	dropped := otlpSpanCount(t, tel, otlpOutcomeDropped)
+	failed := otlpSpanCount(t, tel, otlpOutcomeFailed)
+	rejected := otlpSpanCount(t, tel, otlpOutcomeRejected)
+	if got := exported + dropped + failed + rejected; got != float64(wantSpans.Load()) {
+		t.Fatalf("spans accounted for = %v (exported %v, dropped %v, failed %v, rejected %v), want %d",
+			got, exported, dropped, failed, rejected, wantSpans.Load())
+	}
+	if exported == 0 || failed != 0 || rejected != 0 {
+		t.Fatalf("exported %v, failed %v, rejected %v: want some exported and none failed or rejected", exported, failed, rejected)
+	}
+	if n, b := len(tel.otlp.ch), tel.otlp.queuedBytes.Load(); n != 0 || b != 0 {
+		t.Fatalf("after shutdown: %d items and %d bytes still queued", n, b)
+	}
+	// What the collector received is what was counted as exported.
+	if got := float64(len(col.spans(t))); got != exported {
+		t.Fatalf("collector received %v spans, exporter counted %v exported", got, exported)
 	}
 }
 
