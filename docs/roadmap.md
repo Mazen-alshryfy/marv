@@ -15,7 +15,7 @@ Caveat: the comparison pages were researched from public sources and mark many c
 These are marv's differentiators from the survey. A feature that costs one of them needs an explicit decision.
 
 - **P1. Fail-closed privacy.** `:local-only` and `force_local_only` must hold for any new feature (caches, retries, new endpoints, logs).
-- **P2. Memory-first; external stores are optional and loosening.** Marv must still run as one static binary with all state in memory, and that stays the default and the test baseline. Direction set for audience B: features that need durability or sharing (budgets, keys, usage history, multi-replica) will get optional Postgres and/or Valkey backends, and some may eventually *require* one. Anything that needs a store must say so, and the core router (routing, privacy, dialects, local discovery) must keep working without one.
+- **P2. Durable state is first-class (replaces "no required database").** The in-memory design was an MVP scoping decision made to ship sooner, not a design goal, and its costs now show: restarts drop sessions, response-state pins, drains, overrides and any usage counts. From here, durable state goes behind store interfaces with a memory implementation (zero-config quickstart and the test baseline), Postgres as the expected durable backend and Valkey for shared hot state (item 15). The core router must still degrade safely when a store is down, and P1 wins any conflict.
 - **P3. Fail-open capabilities.** Prune on *known* mismatch only.
 - **P4. Local-aware routing.** Slots, queues and zero-cost health checks stay the centre of gravity.
 
@@ -32,7 +32,7 @@ What B changes against A: writable key management (12), team scope (22) and the 
 | Rate limits, budgets, spend/cost accounting | 10 (all but llm-d) | Yes, in-memory per replica |
 | Response caching (exact and/or semantic) | 9 | Exact: yes. Semantic: needs embeddings/vector store |
 | Config reload, write-capable control plane | 8 | Yes |
-| Multi-replica HA / shared state | 8 | Conflicts with P2 unless optional |
+| Multi-replica HA / shared state | 8 | Yes, through item 15(c) |
 | Guardrails, PII handling | 8 | Partly: on-brand as *routing*, off-brand as vendor integrations |
 | Same-target retries with backoff | 7 | Yes |
 | More endpoints (embeddings first, then images/audio/batch/rerank) | 7 | Embeddings yes; the rest low value for marv's users |
@@ -45,14 +45,20 @@ What B changes against A: writable key management (12), team scope (22) and the 
 
 Two gaps are *already* marv's strengths and worth defending rather than closing: classifier routing with capability pruning (vLLM Semantic Router is the only close one, and it needs a model runtime), and hard local-only enforcement (no other page found a transport-level guard).
 
-## Now (small, no new infrastructure, high frequency)
+## Now (high frequency; item 15 is the first new infrastructure)
 
 1. **Same-target retries with backoff and `Retry-After`.** Configurable retry count and backoff before falling back, honour `Retry-After`, add an attempt-count response header. Seven products have it, and fallback-without-retry is the most visible reliability gap. Must not retry into a non-local target under `:local-only` (P1). Pre-first-byte only.
 2. **Config validate-then-activate reload.** SIGHUP and/or an admin endpoint that runs the existing `-validate` path and swaps the snapshot atomically; add an ETag/revision and rollback to the control plane. Today a restart loses sticky sessions, response-state pins and overrides, so reload removes the main reason to restart. The survey names vLLM-SR's ETag/CAS plan/apply/rollback as the pattern to borrow.
-3. **In-memory usage accounting and per-key limits.** Count requests and tokens per virtual key and model (the token counters already exist as `marv_tokens_total`), then add RPM/TPM limits and optional per-key budgets with reset windows. Add an optional free-form `group` label on virtual keys so usage, limits and budgets can be aggregated across keys (the smallest slice of team identity). Cost comes from an optional per-model price in config; local models cost nothing. Counters live in memory and are flushed to Postgres once item 15(b) exists; until then they reset on restart, which has to be documented. This is the gap nearly every page leads with, and it is what makes marv safe to share beyond one person.
+3. **Usage accounting and per-key limits.** Count requests and tokens per virtual key and model (the token counters already exist as `marv_tokens_total`), then add RPM/TPM limits and optional per-key budgets with reset windows. Add an optional free-form `group` label on virtual keys so usage, limits and budgets can be aggregated across keys (the smallest slice of team identity). Cost comes from an optional per-model price in config; local models cost nothing. Counters live in memory and flush to Postgres through item 15(b), so build this on 15(a) and (b) rather than shipping a memory-only version that resets on restart. This is the gap nearly every page leads with, and it is what makes marv safe to share beyond one person.
 4. **Native TLS listener with certificate reload.** Docs currently say "put TLS in front". A direct listener is small and removes a deployment dependency. Also add per-provider upstream TLS settings (custom CA file, optional client certificate) so local servers behind an internal CA work; a code search found no such setting, so upstream calls use the system trust store only. JWT, OIDC and in-marv client mTLS stay out; for identity from a fronting proxy see item 25.
 5. **Cheap observability wins.** Extra response headers (serving provider/model, fallback index, attempt count; Bifrost and vLLM-SR do this), OpenTelemetry GenAI metric/trace names (Envoy), and per-provider/model cost counters in Prometheus (Kong). The Envoy page did not check whether marv already follows GenAI conventions, so audit first.
 6. **Caller metadata in CEL rules.** Portkey routes on request metadata. Exposing selected headers and request fields to `routing.rules` is a small extension of the existing rule engine. Check it cannot be used to bypass `force_local_only`.
+15. **State backends: harden the store interfaces, then Postgres, then Valkey.** *(Moved to Now: the MVP deferred this, and items 3, 12, 21 and 22 all build on it. Phases (a) and (b) are Now; (c) is Next.)* Today `internal/store` has memory-only interfaces (`DrainStore`, `OverrideStore`, `ResponseStateStore` and sessions) whose methods take no context and return no errors, so a network backend cannot be added without changing them. Phases:
+    - **(a) Interface hardening.** Add `context.Context` and error returns, and define failure behaviour per use: limits and budgets fail open or closed by config, sticky sessions fall back to memory, and anything privacy-related fails closed (P1). Keep the memory implementations as the default and the reference for tests.
+    - **(b) Postgres, the durable backend.** Virtual keys (item 12), usage ledger and budgets (item 3), route overrides and drains, audit records, and adaptive-routing outcomes (item 21). Counters stay in memory and flush in batches, so the request path never waits on the database.
+    - **(c) Valkey, the shared hot-path backend.** Rate-limit and budget counters, sticky sessions, Responses-API state, breaker state and the response cache (item 8). It earns its place when there is more than one replica (item 16) or when cache volume outgrows memory; a single replica with Postgres does not need it.
+    - **Store locality (P1).** Each store declares `local: true|false`, like a provider. Request or response *content* (cache bodies, payload logs) is written only to a store declared local; metadata (counts, IDs, timings) may go to any store. For a `:local-only` or `force_local_only` request, a non-local store never receives content, and an unreachable store never causes the request to be routed or served by a non-local path.
+    - The snapshot-file idea is dropped: it would be a third persistence path to maintain on the way to a real database.
 
 ## Next (medium, mostly self-contained)
 
@@ -68,12 +74,6 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
 22. **Team scope above keys.** Teams as a shared allow-list, limit and budget over several keys, defined in YAML. Builds on the `group` label from item 3 and on writable keys (item 12). No SSO, SCIM or billing.
 13. **Azure OpenAI and OpenRouter-style aggregator polish.** Azure is nearly OpenAI-compatible and the cheapest step in provider breadth.
 
-15. **State backends: harden the store interfaces, then Postgres, then Valkey.** *(Promoted from Later; reframed after the decision to expect external stores.)* Today `internal/store` has memory-only interfaces (`DrainStore`, `OverrideStore`, `ResponseStateStore` and sessions) whose methods take no context and return no errors, so a network backend cannot be added without changing them. Phases:
-    - **(a) Interface hardening.** Add `context.Context` and error returns, and define failure behaviour per use: limits and budgets fail open or closed by config, sticky sessions fall back to memory, and anything privacy-related fails closed (P1). Keep the memory implementations as the default and the reference for tests.
-    - **(b) Postgres, the durable backend.** Virtual keys (item 12), usage ledger and budgets (item 3), route overrides and drains, audit records, and adaptive-routing outcomes (item 21). Counters stay in memory and flush in batches, so the request path never waits on the database.
-    - **(c) Valkey, the shared hot-path backend.** Rate-limit and budget counters, sticky sessions, Responses-API state, breaker state and the response cache (item 8). It earns its place when there is more than one replica (item 16) or when cache volume outgrows memory; a single replica with Postgres does not need it.
-    - **Store locality (P1).** Each store declares `local: true|false`, like a provider. Request or response *content* (cache bodies, payload logs) is written only to a store declared local; metadata (counts, IDs, timings) may go to any store. For a `:local-only` or `force_local_only` request, a non-local store never receives content, and an unreachable store never causes the request to be routed or served by a non-local path.
-    - The snapshot-file idea is dropped: it would be a third persistence path to maintain on the way to a real database.
 19. **MCP tool gateway, proxy-only first slice.** *(Promoted from Later: agents remain marv's main clients.)* ** Proxy and multiplex third-party MCP servers over Streamable HTTP, with per-key tool filtering and allow-lists. Marv already has an MCP server for its own control plane, so the transport exists, but this adds a security surface (tool authorization, upstream credentials) and tool calls that leave the network need a `:local-only` rule (P1): a tool server must be `local: true` to be reachable from a local-only key. Do after items 3 and 20, since both supply the key scoping and hook model it needs. REST-to-MCP conversion (Kong, Higress, APISIX) is not planned.
 
 ## Later (large, or needs a decision first)
@@ -121,6 +121,8 @@ No decision either way. Revisit when the open questions below are answered.
 
 ## Housekeeping found along the way
 
+- **"No database" is advertised as a strength in other docs.** The README ("Small to run... all state in memory"), `comparisons/README.md` ("built for ... no database") and the "Choose marv if" sections, and the market survey's differentiator list all say so. That wording will become wrong as item 15 lands. Reword it to "runs without a database, and uses one for durable features" when the first backend ships.
+
 - **The comparison pages disagree with the market survey on two products.** The survey says TensorZero archived its repo in June 2026 and Portkey was acquired by Palo Alto Networks in spring 2026. [`comparisons/README.md`](comparisons/README.md) still presents TensorZero as an active "stronger gateway" and Portkey as a live product. Verify both and fix whichever is stale before anyone relies on them.
 - The README's Features list and the comparisons should be re-read after items 1 to 4 ship, since "marv does not do..." is stated in several places (`comparisons/README.md`, each page's lead).
 
@@ -128,7 +130,7 @@ No decision either way. Revisit when the open questions below are answered.
 
 1. ~~Who is the audience?~~ **Decided:** scenario B, a small shared group (see [Audience](#audience)).
 2. ~~Is single-replica a permanent position?~~ **Decided for now:** yes. Item 16 is parked, and per-replica accounting is the design. Revisit only if B's users hit a single-replica limit. Keeping a pluggable state interface (the `internal/store` interface already exists) leaves the door open.
-3. **Postgres first, or Valkey first?** *Proposed, not yet confirmed:* Postgres first (item 15(b)). A single replica needs durability, not sharing, and Postgres also holds keys, the ledger and audit, which Valkey is poor at. Add Valkey when multi-replica or cache volume demands it. Reverse the order only if you expect to run several replicas soon.
+3. **Postgres first, or Valkey first?** *Proposed, not yet confirmed:* Postgres first (item 15(b)), now stronger since the in-memory design was an MVP shortcut. A single replica needs durability, not sharing, and Postgres also holds keys, the ledger and audit, which Valkey is poor at. Add Valkey when multi-replica or cache volume demands it. Reverse the order only if you expect to run several replicas soon.
 4. **How much is cloud-provider breadth worth?** It is the biggest single item and is only justified if users actually need Bedrock or Vertex.
 5. **Adaptive routing:** what counts as an outcome, and is a reporting-only first step enough?
 6. **Teams:** keys with a group label, or a real scope above keys?
