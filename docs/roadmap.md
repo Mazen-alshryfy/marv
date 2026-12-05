@@ -65,18 +65,36 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
 16. **Optional shared state and multi-replica.** Redis-backed sessions, limits and breaker state. Eight products offer HA, but every free-tier implementation needs a database. Only worth doing if single-replica proves to be the blocker for real users, and only as opt-in.
 17. **Semantic cache and embedding-based routing.** Kong, APISIX, Higress, Bifrost and vLLM-SR all need a vector store or embedding service. Marv's LLM classifier already covers routing, so this is low priority.
 18. **Read/write dashboard.** Only after keys and reload exist. Until then the REST/MCP control plane is the write path.
-19. **MCP tool gateway.** Six products have one. It is a separate product surface from model routing. Revisit only if users ask.
+19. **MCP tool gateway.** *Reopened, see [Under evaluation](#under-evaluation-reopened-from-non-goals).*
 
-## Explicit non-goals
+## Under evaluation (reopened from non-goals)
 
-Each of these appears in the comparisons but would turn marv into a different product. Stating them helps answer "why doesn't marv do X".
+These were first listed as non-goals and were reopened on review. None has a placement yet; each needs a scoping decision before it can be ranked.
 
-- **LLMOps stack:** prompt management, evaluation, fine-tuning, A/B bandits (TensorZero, Helicone). Weighted fallbacks cover simple traffic splitting.
-- **Cluster scheduling:** KV-cache-aware replica routing, prefill/decode disaggregation, autoscaling (llm-d, Higress `ai-load-balancer`). marv composes in front of these.
-- **Kubernetes CRD control plane, hosted control plane, orgs/teams/SCIM/billing** (Envoy, Portkey, LiteLLM Enterprise).
-- **A 170-provider catalogue.** Reach long-tail providers through their OpenAI-compatible endpoints.
-- **Plugin API (Wasm/Lua/ext_proc).** Forking or CEL rules are the extension story for now.
-- **Multi-model execution** (fusion, ensembles, mixture-of-models) from vLLM-SR.
+- **Adaptive routing.** Learn from outcomes which class or target works best (the useful slice of what TensorZero did with adaptive A/B and what vLLM-SR calls feedback learning). Still out: prompt management, evaluations and fine-tuning. To decide: what is the outcome signal (explicit feedback header, escalation or retry events, user-supplied score)? Where do outcomes live without a database (P2)? Is it advisory (report which class under-performs) or does it change routing live? A reporting-only first step fits the in-memory model.
+- **Teams and tenant identity.** Where "per-key budgets" (item 3) ends and "teams" begins. Options: (a) keys only, with a free-form `group` label for aggregation; (b) teams as a budget and allow-list scope above keys; (c) full orgs, SSO and SCIM. Billing and SCIM stay out unless (c) is chosen. To decide: the audience question below, and whether groups can be expressed in YAML alone.
+- **Extension mechanism.** Five of 11 products have a plugin API. Options, smallest first: (a) an external HTTP hook called before routing and/or after the response, with a timeout and a fail-open or fail-closed setting per hook; (b) more CEL surface (see item 6); (c) in-process Wasm. Under `:local-only` a hook must itself be a `local: true` endpoint, or P1 is broken. Option (a) is also the escape hatch for guardrails and custom auth, so it may reduce pressure on items 9 and 12.
+- **MCP tool gateway.** Proxy and multiplex third-party MCP servers, with per-key tool filtering. Six products have one, and agents are marv's main clients. Marv already has an MCP server for its own control plane, so the transport exists. To decide: scope (proxy only, or also REST-to-MCP conversion as Kong, Higress and APISIX do), tool-level authorization (CEL as in Envoy?), and how `:local-only` applies to tool calls that leave the network.
+
+## Parked (undecided, not in scope for now)
+
+No decision either way. Revisit when the open questions below are answered.
+
+- **Cluster scheduling.** KV-cache-aware replica routing, prefill/decode disaggregation, autoscaling (llm-d, Higress `ai-load-balancer`). llm-d composes in front of marv; a plain "pool of replicas" provider is the only piece worth reconsidering.
+- **Kubernetes CRD control plane.** Envoy and Higress. The Helm chart and YAML are the current answer.
+- **Long-tail provider catalogue.** LiteLLM's ~170. Bedrock and Vertex are tracked separately as item 14.
+
+## Non-goals (confirmed)
+
+- **Prompt management, evaluation and fine-tuning** (TensorZero, Helicone). The adaptive-routing slice has been reopened above.
+- **Hosted control plane** (Portkey, Helicone). Contradicts the local-first, no-database position.
+- **Multi-model execution** (fusion, ensembles, mixture-of-models; vLLM-SR only).
+
+### Exclusions made elsewhere in this document, not yet reviewed
+
+- Vendor moderation integrations (item 9), firm only for `:local-only` traffic.
+- mTLS, JWT and OIDC left to a fronting layer (item 4).
+- Images, audio, batch, rerank and files endpoints (item 7).
 
 ## Housekeeping found along the way
 
@@ -89,3 +107,7 @@ Each of these appears in the comparisons but would turn marv into a different pr
 2. **Is single-replica a permanent position?** If yes, drop 16 and keep per-replica accounting. If "optional Redis" is acceptable, items 3, 8 and 15 should be designed with a pluggable state interface now (the `internal/store` interface already exists).
 3. **Where do accounting and keys persist without a database?** Options are reset-on-restart (simplest), a snapshot file, or Prometheus as the source of truth.
 4. **How much is cloud-provider breadth worth?** It is the biggest single item and is only justified if users actually need Bedrock or Vertex.
+5. **Adaptive routing:** what counts as an outcome, and is a reporting-only first step enough?
+6. **Teams:** keys with a group label, or a real scope above keys?
+7. **Extension hooks:** is an external HTTP hook enough, or is in-process Wasm needed?
+8. **MCP gateway:** proxy only, or REST-to-MCP conversion as well?
