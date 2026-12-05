@@ -80,8 +80,8 @@ Adapters, one per store:
 | Adapter | Reads | Writes |
 |---|---|---|
 | Sessions, response states | Memory first. On a miss, ask the backend with a short timeout (default 50 ms, configurable) **only when the backend is shared (Valkey)**. Backend error or timeout is a miss. | Memory immediately; backend write is asynchronous through a bounded queue. A full queue drops the oldest write and counts it (decided). |
-| Drains | Memory only, always. | `Put` and `Delete` update memory synchronously (so the breaker lock is never held across I/O) and record the pending operation per target for a single writer goroutine. The writer also reconciles the whole set every `state.drain_reconcile_interval` (default 60 s) using `ReplaceAll`. |
-| Overrides | `Load` from memory. | `Replace` writes the backend **first** and updates memory only on success. |
+| Drains | Memory only, always. | **Refuse to start.** A drain is a safety control, so it must not silently come back empty. |
+| Overrides | `Load` from memory. | **Refuse to start.** |
 
 A single-replica deployment with Postgres never needs the read-through path: memory is the full working set, loaded at boot, and the backend is only a durable copy. Read-through is the Valkey and multi-replica case, so it can be added later without changing the call sites.
 
@@ -97,12 +97,16 @@ One table, implemented only in the adapters.
 
 | Store | Backend read fails or times out | Backend write fails | Backend down at boot |
 |---|---|---|---|
-| Sessions | Miss: routed as a new session (may reclassify). Never an error to the client. | Dropped, counted. | Start with an empty memory store. |
-| Response states | Miss: the request is routed as if no state were known, which is the existing behaviour for an unknown ID. | Dropped, counted, retried once by the writer. | Empty memory store; warn loudly, since losing these breaks continuations. |
-| Drains | n/a (memory only) | Retried with backoff by the writer, and healed by the periodic full write; memory is already correct. | Setting `state.on_unavailable`: `degrade` (default: start empty, report durable features not-ready on `/readyz`) or `fail` (refuse to start). A drain is a safety control, so operators who rely on drains surviving restart choose `fail`. |
-| Overrides | n/a (memory only) | **Returns an error to the admin caller**; nothing applied. | Same `state.on_unavailable` setting. |
+| Sessions | Miss: routed as a new session (may reclassify). Never an error to the client. | Dropped, counted. | **Refuse to start** (see below). |
+| Response states | Miss: the request is routed as if no state were known, which is the existing behaviour for an unknown ID. | Dropped, counted, retried once by the writer. | **Refuse to start.** |
+| Drains | n/a (memory only) | Retried with backoff by the writer, and healed by the periodic full write; memory is already correct. | **Refuse to start.** A drain is a safety control, so it must not silently come back empty. |
+| Overrides | n/a (memory only) | **Returns an error to the admin caller**; nothing applied. | **Refuse to start.** |
 
 Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly is skipped for a cooldown rather than retried on every request.
+
+**Boot policy (decided): fail closed.** If `state.postgres` is configured and Postgres is unreachable at startup, marv does not start. It retries the connection and the initial load for a bounded window (`state.connect_timeout`, default 30 s, so a database that starts a few seconds after marv in Kubernetes does not cause a crash loop), then exits non-zero with a clear error naming the DSN host and the failure, and never starts with empty stores. There is no `degrade` mode in v1; one can be added later as an explicit opt-in if a real need appears. A deployment with no `state.postgres` is unaffected and stays memory-only. In database key mode (roadmap 12) this is also unavoidable, since the keys are in Postgres.
+
+**Runtime policy.** The decision above covers boot. After marv is serving, a Postgres outage does not stop it: stores keep serving from memory, the table's read and write rules apply, and `marv_store_up{store}` goes to 0. Whether `/readyz` should also report not-ready is open (question 5): on a single replica, failing readiness takes the whole gateway out of rotation whenever the database blips.
 
 **Overflow policy (decided): drop the oldest write.** For sessions and response states a dropped write only loses a pin, which is a miss later. **Drains need extra care:** a dropped `Remove` would let a drain that an operator lifted reappear after a restart and block a healthy target, and a dropped `Save` would lose a drain. **Decided mitigation:** the drain writer keeps the *latest pending state per target* in a map (a pending save, or a pending removal), not a FIFO, so it is bounded by the number of distinct targets and a newer operation replaces an older one for the same target instead of overflowing. It also **writes the full drain set at a fixed interval** (default 60 s, `state.drain_reconcile_interval`), which makes the backend equal to memory by replacing its contents, so any lost or failed write, including a lost removal, self-heals within one interval. Overrides do not use a queue at all: `Replace` is synchronous and returns an error.
 
@@ -145,5 +149,6 @@ No new dependency, so WI-09 is where the Postgres driver and migrations first ap
 
 1. Is a 50 ms read-through timeout the right default, and should it be per store?
 2. ~~Writer queue overflow.~~ **Decided:** drop the oldest queued write and count it (`marv_store_queue_dropped_total{store}`); never block the producer. See the drain caveat in section 5.
-3. Should `state.on_unavailable` be one setting or per store?
+3. ~~`state.on_unavailable` setting.~~ **Decided:** no setting. Marv fails closed at boot when a configured Postgres is unreachable (30 s bounded retry). No degrade mode in v1.
 4. Is persisting sessions worth the extra rows (and the churn from a write per turn), given a 45-minute TTL?
+5. During runtime, should a Postgres outage make `/readyz` fail? Suggested: no. Keep serving, expose `marv_store_up{store}`, and show the state in the `/readyz` body without changing its status code, because failing readiness removes the only replica from rotation.

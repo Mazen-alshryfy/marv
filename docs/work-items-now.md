@@ -184,7 +184,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 **Acceptance criteria**
 - `state.postgres` config with a DSN from `${env.VAR}`, pool settings, and a `local: true|false` declaration (store locality rule, roadmap 15). Content is never written to a store not declared local; this work only writes metadata.
 - Migrations embedded in the binary and applied with a version table; a `marv -migrate` mode and a startup check that refuses to run against a newer schema.
-- Overrides, drains and audit entries persist across restart; with Postgres unavailable at boot marv follows the documented policy (default: start with memory stores and report not-ready on `/readyz` for durable features; fail closed if so configured).
+- Overrides, drains and audit entries persist across restart; **with Postgres configured but unreachable at boot, marv fails closed:** it retries for `state.connect_timeout` (default 30 s), then exits non-zero with an error naming the host, and never starts with empty stores. No degrade mode in v1. A deployment with no `state.postgres` is unchanged. After boot, an outage does not stop marv; `marv_store_up{store}` reports it (the `/readyz` behaviour is an open question in the design doc).
 - Counters and other hot data are never written on the request path; writes are batched and asynchronous.
 - A Postgres service container in CI (the current workflows in `.github/workflows` have none) running the store tests against a real database, in addition to the memory tests.
 - Helm chart: optional external DSN secret; no bundled database.
@@ -269,5 +269,5 @@ WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unschedule
 
 - WI-02: *resolved by reading the code:* `ApplyConfig` does not handle added, removed or changed providers (see WI-02). Still open: which of `telemetry`, `circuit_breakers` and `server` reload live.
 - WI-04: whether upstream TLS settings can be rebuilt live, or stay restart-required.
-- WI-09: migration tool and Postgres driver choice, and the `/readyz` behaviour when the database is down.
+- WI-09: migration tool and Postgres driver choice, and whether `/readyz` should fail during a runtime outage (suggested: no).
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
