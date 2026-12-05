@@ -1,0 +1,33 @@
+# A local llama.cpp server with a cloud model in front of it. Requests for
+# `virtual/chat:local-only`, or any request made with the `private` key, never
+# leave the LAN: the cloud target is pruned and the local fallback is promoted.
+version: 2
+
+providers:
+  "llamacpp[box]":
+    local: true
+    discover: true
+    endpoint:
+      engine: llamacpp
+      base_url: http://box.lan:8095
+      dialects: [openai, anthropic]   # llama-server speaks both; no translation needed
+  anthropic:
+    keys: ["${env.ANTHROPIC_API_KEY}"]
+
+virtual_keys:
+  me:
+    name: Me
+    key: ${env.MARV_KEY}
+  private:
+    name: Never leaves the LAN
+    key: ${env.PRIVATE_KEY}
+    force_local_only: true
+
+virtual_providers:
+  virtual:
+    models:
+      chat:
+        type: simple
+        route:
+          target: anthropic/claude-sonnet-5-5
+          local_fallback: "llamacpp[box]/qwen3.8-27b"

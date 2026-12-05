@@ -1,81 +1,21 @@
 # marv
 
-**marv** is a privacy-aware, local-first LLM model router written in Go with composable virtual models, LLM-classifier routing with pre-classification capability pruning, and fail-closed `:local-only` enforcement.
+**marv** is a privacy-aware, local-first LLM model router written in Go. It sits between your clients (OpenAI, Anthropic and TypeSafe SDKs, coding agents, CI jobs) and your models (cloud APIs and your own llama.cpp, vLLM and Ollaya servers), and decides per request where each one goes, with composable virtual models, LLM-classifier routing with capability pruning, and fail-closed `:local-only` enforcement.
 
-## Key Features
+## Features
 
-- **Composable Virtual Models**: Define simple weighted-fallback virtual models and complex LLM-classifier virtual models (with signals, examples, `catch_all`, and complex→complex DAG nesting with static + runtime cycle detection). For `/v1/models` and dashboard metadata (advisory only; routing always capability-checks concrete targets fail-open), simple virtual models inherit capabilities from `route.target` by default while complex virtual models opt in explicitly via `capabilities_from` (class name, `catch_all`, or `<provider>/<model>`); both support an optional `capabilities` override block.
-- **Virtual Model Dialects**: a virtual model serves the client dialects that all of its targets can serve, so no target is ever dead weight.
-  - **What a target can serve**: a chat model serves `openai`, `anthropic` and `typesafe` (the chat dialects translate into each other, and a `POST /v1/systemone` request is translated for a chat model). A TypeSafe model serves `typesafe` only.
-  - **What follows**: a simple virtual model over chat targets serves all three; one with a TypeSafe target serves `typesafe` only, and may fall back to chat models; a complex virtual model never serves `typesafe`, because a `/v1/systemone` request has no prompt to classify. A classifier's dialect does not count: it is called by marv, not by the client.
-  - **`dialects`** on a virtual model, or on its virtual provider as the default for its models, narrows that to the dialects the model is meant for, for example `dialects: [typesafe]` for a question-answering model over chat targets, or `dialects: [openai]`. It cannot add a dialect: declaring one that a target cannot serve is a load error, as is a virtual model left with no dialect at all (a TypeSafe target in a complex model, or next to one). An empty list (`dialects: []`) is also an error; leave the key out to use the default.
-  - **Live route overrides** are validated the same way. An override that points a virtual model at one serving fewer dialects narrows the first model too, or is refused if that model declares a dialect it would lose.
-  - **At request time** a request in a dialect the virtual model does not serve gets a `400` dialect mismatch, as for a concrete model. An unknown model on an endpoint the top-level `routing.catch_all` cannot serve gets a `404`, instead of falling into it.
-  - **Routing rules** see the request's dialect as `dialect` (`"openai"`, `"anthropic"` or `"typesafe"`), so one model name can route differently per endpoint: `when: 'model == "default" && dialect == "typesafe"'`.
-  - The dashboard marks a virtual model that does not serve both chat dialects, and `/v1/models` reports `marv_dialects`.
-- **Pre-Classification Candidate Pruning**: Filters classes by primary-target capabilities (fail-open when metadata is unknown; structured-output needs are detected in both dialects from a JSON-schema output format or a `strict: true` tool, see [spec](docs/spec.md)) and primary-or-capable-fallback health; skips classification on `0` surviving classes, runs 2-way classification (`sole_class` vs. `bail_out`) on `1`, and never capability-blocks `catch_all`.
-- **Fail-Closed `:local-only` Privacy**: Appending `:local-only` (or setting `force_local_only: true` on a virtual key) prunes all non-local targets/fallbacks/classifiers, promotes explicit `local_fallback` entries, enforces a hard pre-egress transport guard, and redacts debug bodies.
-- **Local-First Discovery & Zero-Cost Health Checks**: Polls `/v1/models` (plus `llama.cpp` `/props` & `/slots`, `vLLM` `max_model_len` + `/metrics` `vllm:num_requests_waiting`, Anthropic and OpenRouter model-list limits & capability flags — decoded leniently per entry so a foreign shape can never fail discovery — and `Ollaya` `/metrics` `ollaya_requests_queued`), merges an offline embedded capability table for well-known models (never querying external APIs; matched on the upstream model ID, never an alias name; overridden by provider defaults, runtime discovery, and per-model config, and its token limits are dropped for `local: true` providers or when any of those sets a limit; `embedded_capabilities: false` on a provider turns it off; its values count as *known*, so they can reject a request). marv records where each capability value came from (`embedded_table`, `provider_default`, `discovery` or `model_config`; for the table, the matched rule and its `source` URL): a capability rejection's error text says when the value is from marv's built-in table and how to override it (per-model `capabilities` or `embedded_capabilities: false`) without naming the provider, upstream model or rule, the decision record's `capability_rejections` lists each rejected target with the field, the check's message and that source, and the dashboard shows it per value. It also supports ordered glob aliasing and wildcard passthrough, handles `429` `Retry-After` backoff gracefully, never spends tokens on health probes, and keeps unhealthy models listed with status annotations.
-- **Sticky Sessions, Circuit Breakers & Live Control Plane**: Sticky session pinning with graceful escalation (Anthropic clients sending `metadata.user_id`, including Claude Code, are pinned from the first turn; `X-Marv-Session-ID` recommended for other clients with volatile system prompts), token-normalized TTFT, per-provider slot circuit breakers, vLLM queue-depth spillover (`queue_depth_open` / `queue_depth_close` hysteresis on `vllm:num_requests_waiting`, default `8`/`4`, `0` disables; a saturated vLLM is demoted behind every other candidate but still used when nothing else is eligible, so it never causes a `503`/`403`), pre-first-byte fallback on context-overflow `400`s (without poisoning health or breakers; the overflow `400` is returned only when every attempted candidate overflowed, otherwise the retryable failure is reported), and an opt-in REST/MCP control plane (`control_plane.rest_enabled` / `control_plane.mcp_enabled` default `false` and require `server.admin_key` even on loopback).
-- **Native Multi-Dialect Providers**: Many servers speak both wire formats. Declare `endpoint.dialects: [openai, anthropic]` on a provider (primary first) and marv passes requests in either dialect straight through with no translation.
-  - **Only list dialects your server version really serves.** marv does not probe for them. If the server does not serve one, requests in that dialect fail with the upstream's `404` and do not fall back; marv logs a one-time `declared_dialect_unsupported` warning per provider and dialect and counts each occurrence in `marv_declared_dialect_unsupported_total`.
-  - **Where the version claims come from** (all serve both dialects on one base URL): llama.cpp `llama-server` from January 2026 (project docs); vLLM from v0.11.1 (release notes; confirmed against a live v0.34.0); Strata 0.2.x (project docs); OpenRouter at `/api/v1/messages` (its docs; not tested with non-Anthropic models, so it is left commented out in `configs/real-world.yaml`).
-  - **Different URL for the second dialect**: add `endpoint.dialect_base_urls: {anthropic: <url>}`. It is normalised like `endpoint.base_url` (a trailing `/` or `/v1` is dropped) and may not override the primary dialect, because discovery, health checks and classifier calls always use `endpoint.base_url`. On a `local: true` provider it must share `endpoint.base_url`'s scheme and host (another port is fine), since `:local-only` requests are sent there; `endpoint.dialect_base_urls_allow_remote: true` lifts that check.
-  - **Auth headers**: OpenAI wire uses a bearer token. Anthropic wire uses `x-api-key`, and for an OpenAI-primary provider the bearer token as well (vLLM accepts only bearer); an Anthropic-primary provider gets `x-api-key` only. Override per dialect with `endpoint.dialect_auth: {anthropic: bearer}` (`bearer`, `x-api-key` or `both`).
-  - **Shared health state**: circuit breakers and drains are keyed by model and provider, not by dialect. Errors on one dialect open the breaker for the other, and draining one drains both. That suits a single-process local server; on a gateway such as OpenRouter it means an outage of one endpoint takes the model out for both.
-  - **Audit**: every routing decision records `client_dialect`, `upstream_dialect`, `translated`, and `upstream_host`, so the log shows where a request was sent and whether cross-dialect translation ran.
-  - **Cross-Dialect Translation (`internal/dialect`)**: When a client sends `/v1/chat/completions` to an Anthropic-only provider or `/v1/messages` to an OpenAI-only provider, marv translates the request, non-streaming response, error envelope, and SSE stream (text, vision, tool calls/results, thinking/reasoning blocks, and JSON-schema structured outputs) to and from the provider's primary dialect while keeping native passthrough preferred whenever the provider speaks the client's dialect. Limits and failure handling:
-    - A request that cannot be expressed in the target dialect (PDF `document` blocks, `file`/`input_audio` parts, server-tool history, a `tool_choice` naming a dropped tool, no non-empty messages) moves on to the next candidate. The client gets `400` only if no candidate could take it and none failed for a retryable reason; otherwise it gets that failure's usual `502`/`503`/`504`. The `400` names the dialect pair and the unsupported feature, not the provider or model.
-    - A `2xx` body that is not a completion (an error envelope, no `choices`), an in-band stream error before any content, and a stream that ends without its terminal event (`finish_reason`/`[DONE]`, or `message_delta`/`message_stop`) count as failures: before the response is committed marv falls back; after, the client gets a dialect-correct error event instead of a fabricated clean finish.
-    - OpenAI `reasoning_effort` becomes adaptive thinking with `output_config.effort` on Claude 4.6 and later, and a `budget_tokens` budget on earlier or unrecognised models (dropped there when `tool_choice` forces a tool or the request continues a tool loop, which manual thinking rejects). Which named thinking levels a model accepts is declared per model via `capabilities.thinking_levels` (canonical scale `none < minimal < low < medium < high < xhigh < max`); a requested level the target does not accept maps to the nearest supported one, ties rounded up (so `high` on a model supporting only `medium`/`xhigh` becomes `xhigh`, while `xhigh` on an undeclared model still becomes `high`). Every such mapping is recorded on the routing decision (`thinking_mapping`) and debug log. Anthropic `output_config.effort` toward OpenAI dialects follows the same rule, defaulting to the `low`/`medium`/`high` set `reasoning_effort` accepts everywhere unless the model declares wider levels. OpenAI reasoning text is not returned to Anthropic clients as `thinking` blocks, because those would be unsigned and break later native Anthropic turns. Requests to `o`-series and `gpt-5` models use `max_completion_tokens`.
-    - **Request forms.** Three choices above are read from the upstream model name: the thinking form (adaptive on Claude 4.6 and later, Fable and Mythos), whether `temperature` and `top_p` are sent (dropped for Claude Opus 4.7 and later, every Claude 5 model, Fable and Mythos, which reject non-default values), and the output-limit field. A deployment name, gateway alias or privately named fine-tune is not recognised by name, so each can be declared in `capabilities`, per model or as a provider `default_capabilities`: `thinking_form` (`adaptive`, `manual` or `none`, which never sends a thinking configuration), `sampling_params` (`false` drops `temperature` and `top_p` from requests translated to either dialect; only Anthropic upstreams have a name rule, so an OpenAI-dialect upstream is sent both unless this is declared) and `output_limit_field` (`max_tokens` or `max_completion_tokens`). A declared value overrides the name rule; unset keeps it. Anthropic's Models API states which thinking types a model accepts, so `thinking_form` is discovered for an Anthropic provider. These settings only shape translated requests: they never reject one and do not touch same-dialect passthrough.
-    - Upstream SSE comment keepalives keep `stream_idle` alive and are forwarded as client keepalives (`ping` events for Anthropic clients, `:` comments for OpenAI clients); they do not count as a first token.
-  - **Token counting**: `POST /v1/messages/count_tokens` follows the same key, `allowed_models` and `:local-only` rules as `/v1/messages`, but never calls a classifier and never touches sticky sessions. For a complex virtual model the count therefore comes from its `catch_all` target's tokenizer, which may differ from the class that later serves the real request; `X-Marv-Model` on the response names the model that answered. It is passed to the first Anthropic-speaking candidate; when there is none, or that server lacks the route, fails or does not answer within `server.timeouts.ttft` capped at 5s, marv answers `200` with its own estimate. The `X-Marv-Token-Count` header says `upstream` or `estimated`. An upstream `401`/`402`/`403` (a broken provider key) also logs one `count_tokens_upstream_auth_failed` warning per provider. Count requests leave circuit breakers, health state and inference metrics alone and are counted in `marv_count_tokens_total`.
-- **TypeSafe (`endpoint.dialects: [typesafe]`)**: [TypeSafe](https://api.typesafe.ai/docs) is not a chat API. Its dialect, `typesafe`, is `GET /v1/models` listing `models[].name` and `POST /v1/systemone`, which answers a choice question about a piece of content. Name the provider `typesafe` (which defaults `endpoint.dialects: [typesafe]` and `endpoint.base_url: https://api.typesafe.ai`) or declare `endpoint.dialects: [typesafe]` explicitly, and use one of its models as a complex virtual model's `classifier` target or call it through marv.
-  - **How it classifies**: one `choice` question. The prompt excerpt is the content; each surviving class is a criterion described by its signals and examples, plus `bail_out`. The chosen criterion is the class; `bail_out`, an unknown choice or an error goes to the `catch_all`, as with any classifier. marv takes the top choice and does not yet read the answer's confidence.
-  - **Passthrough (`POST /v1/systemone`)**: list a model in the provider's `passthrough` (or leave discovery on) and clients can send TypeSafe requests to marv with `model: typesafe/jev-latest`. The body is relayed unchanged apart from `model` and the upstream key, with virtual keys, key rotation, breakers, metrics (including token usage) and the decision log as for any request. There is no streaming and no classifier call, and with `response_model_mode: requested` (the default) the answer's `model` is the name the client sent.
-  - **Translated for chat models (one way)**: a `POST /v1/systemone` request can also be served by an OpenAI- or Anthropic-compatible model, named directly or as a fallback of a virtual model.
-    - marv asks the chat model to rate every option of every question from 0 to 100, with the content as the user message. The prompt asks for a JSON answer; a JSON schema is sent as well only for a model known to enforce one (`structured_outputs: true`, declared or discovered), because a server that does not support it would answer `400`. Empty or missing `state` is sent as the placeholder `(empty)`, since a chat request needs a non-empty user message.
-    - The answer is built from the ratings: `probabilities` are the ratings normalised to sum to 1, `choice` is the highest rating, compared before rounding (a tie goes to the option that sorts first), and `confidence` is its probability. These are the model's own ratings, not calibrated probabilities as a TypeSafe model gives.
-    - An option the model left out counts as 0 and one it made up is ignored. A question with no usable rating, or an answer that is not the requested JSON, fails that candidate, so the next one is tried instead of a guess being relayed.
-    - Only `choice` questions can be translated; another question type is refused with a `400` naming it. Upstream errors reach the client as `{"detail": ...}`, and the decision record shows `translated: true`.
-  - **Never a chat target**: the translation does not run the other way, so an OpenAI or Anthropic request is never sent to a TypeSafe model, which only answers questions. Naming one directly gets a `400` (dialect mismatch) without the provider being contacted. On a provider, `typesafe` cannot be combined with other entries in `dialects`.
-  - **Self-hosted ([Ollaya](https://github.com/ollaya-dev/ollaya))**: Ollaya serves open decision models behind the same wire. Declare it with `endpoint.engine: ollaya` and a `base_url` (default port `11435`); the engine implies `dialects: [typesafe]` and adds a `/metrics` poll of `ollaya_requests_queued` / `ollaya_requests_in_flight`, which feeds the same queue-depth preference as vLLM (`circuit_breakers.*.queue_depth_open`). Its `/v1/models` lists the models installed, loaded or not, so a healthy model can still pay a load on its first request.
-  - **Discovery**: a provider declared `typesafe` whose server answers `/v1/models` in another shape is marked unhealthy with the reason, rather than read as having no models.
-- **OpenAI Responses API (`POST /v1/responses`)**: Passed through unchanged, with the model rewritten, to servers that implement the route. A request that uses none of the API's server-held state or built-in tools is translated for any other upstream: to Chat Completions for an OpenAI-compatible server without the route, and to `/v1/messages` for an Anthropic provider. Request inspection reads `input` (a string or items, including images, tool calls and tool outputs), `instructions`, `max_output_tokens`, a `text.format` of type `json_schema` and `strict: true` tools, so virtual-model routing, capability pruning, `:local-only` and sticky sessions work as for Chat Completions. Limits:
-  - **Translation.** Passthrough is preferred wherever the route is served. Otherwise `input` items, `instructions`, function tools and their calls and outputs, `tool_choice`, `text.format`, `max_output_tokens`, sampling parameters and `reasoning.effort` are carried over, and the answer comes back as a Response object or `response.*` events, including function-call items and usage. Toward Anthropic the request goes through the same translator as Chat Completions, so its rules and the model's declared request forms apply. What only a Responses API server can do is never dropped silently:
-    - A request using `previous_response_id`, `conversation`, `item_reference`, an explicit `store: true`, or any tool type other than `function` (built-in tools and `custom` tools alike) is routed only to servers that implement the route.
-    - `tool_choice` of type `allowed_tools` sends only the allowed tools, with its mode, so the model cannot call a tool the request left out for that turn. One that allows anything but declared function tools is refused.
-    - A stored `prompt` template, files and images passed by `file_id`, `input_file` parts, and other input item types are refused with a `400` that names the feature.
-    - Reasoning items in `input` are left out: they are readable only by the model that wrote them. Reasoning text from the upstream is not returned either.
-    - A translated response is not stored. It reports `store: false`, and its ID cannot be used as a later `previous_response_id`. A request that leaves `store` out is still translated, because clients that never use stored state leave it out too; one that asks for `store: true` is not.
-    - When an answer is cut short (`max_output_tokens`, a content filter, or a stream that fails), the last output item is reported `incomplete`, not `completed`: a function call's arguments may stop mid-object.
-  - **Finding out whether the route is served.** Speaking `openai` does not imply it: many OpenAI-compatible servers serve only Chat Completions. Declare `responses_api: false` in the provider's `default_capabilities` (or a model's `capabilities`) and marv translates without asking; `responses_api: true` records that the route is served. Left unset, marv asks: a `404`/`405` from `/v1/responses` does not count against the model's health and logs a one-time `responses_endpoint_unsupported` warning per provider, and a translatable request is then retried on the same model as Chat Completions before any fallback. When that retry is served, marv skips the route for that model for the next 10 minutes, then asks again so an upgraded server is noticed. Whatever the Chat Completions request answers is handled as for any Chat Completions request, so a second `404` (an unknown model) is relayed, the same as for a model declared `responses_api: false`. A model declared `responses_api: true` is taken at its word and never retried in another form. A request that cannot be translated moves on to the next candidate instead, and with `responses_api: false` the model is pruned for it before dispatch (a request that names it directly gets a `400`).
-  - **Only `POST /v1/responses` is served.** `GET /v1/responses/{id}`, cancel and the input-items endpoints are not, so `background: true` is refused with `400`.
-  - **Server-held state goes back to where it was created.** `previous_response_id`, `conversation` and `item_reference` refer to state the upstream holds under the account of the key that created it. marv remembers, per virtual key, which target and provider key served each stored response and conversation it relays, and sends a request that continues one back there:
-    - **Same key.** On a provider with several `keys`, the follow-up uses the key that created the state, even while that key is cooling down, and no other key is tried. The state belongs to the key, not the model, so a follow-up that names another model of the same provider is pinned too.
-    - **Virtual models.** A follow-up that asks for a virtual model (or that a rule or `routing.catch_all` sends to one) goes straight to the target that holds its state: no classification, no fallbacks, and the sticky session is neither read nor written. This happens only when that virtual model is configured to route to the target (as a primary, fallback or local fallback of its route, `catch_all` or classes, or of a virtual model those name). State therefore never reaches a target the requested model could not, so removing a model from a key's `allowed_models` also ends follow-ups to its targets through other models, and switching mid-conversation to a virtual model without that target gets the `400` below instead of being sent back. `allowed_models`, `:local-only`, and the capability checks on the target still apply.
-    - **No other target can serve it.** When that target is unhealthy or its key is rate limited, the client gets that failure rather than another target's answer. A `:local-only` follow-up to state held by a non-local target is refused with `403`. These errors do not name the target.
-    - **What marv does not know.** The memory holds up to 50,000 entries for 30 days, in process, and is lost on restart. It is learned only from answers marv relayed (a response's ID, unless the response was not stored or failed; its conversation; and a `previous_response_id` or `conversation` an upstream accepted), and never from an `item_reference`. A request that continues state marv does not know is handled as it always was: on a virtual model it is refused with `400` (as is state whose target the virtual model does not route to), and on a concrete model it goes out with the provider's keys in rotation, so keys of a provider used that way should belong to one upstream account/project.
-    - **Anonymous access.** With `allow_anonymous: true` every unauthenticated caller is the same virtual key, so they share one memory: any of them that knows a response ID is routed by it.
-    - **First-token deadline.** marv's token estimate cannot see the stored history. When the upstream reported the size of the state being continued, that size is added to the visible estimate. Otherwise the deadline assumes the target's input window when that is known, capped at 128k tokens (at most 64s more at the default `ttft_per_1k_tokens`, so a stalled model still falls back), or the visible estimate if that is larger.
-  - **Streaming.** OpenAI opens a stream with `response.created`/`response.in_progress` before generating. marv keeps holding its response through those, so the first-token deadline and pre-commit fallback still apply to a model that stalls after them. A `response.failed` (or `error`) event before any output falls back like any other model error; one after output has been relayed is recorded as a failure, not a success. A non-streaming `2xx` whose body has `status: "failed"` falls back the same way and is relayed only if nothing else succeeds. Content TTFT is measured on the first non-empty `.delta` event.
-  - **Hosted tools.** `web_search*` and `mcp` tools make the upstream itself contact the network, so `:local-only` requests that carry them are refused with `403`. Outside `:local-only`, `capabilities.hosted_tools` lists the built-in tool types a model supports on its provider (every tool `type` other than `function` and `custom`, which the client runs itself), and a `/v1/responses` request using a type outside the list is pruned from that model. An entry also covers the spellings that extend it with an underscore, so `web_search` covers `web_search_preview` and `web_search_2025_08_26`. `hosted_tools: []` means none are supported; leaving it unset means unknown, and the upstream's own error is relayed. Hosted tools also count as plain tool use for the `tools` capability.
-  - **`response_model_mode: requested`** also rewrites the `model` nested in `response.*` SSE events.
-  - **Audit.** Decision records carry `endpoint`, so Responses and Chat Completions traffic (both `client_dialect=openai`) can be told apart. A request steered by server-held state carries `state_pin`: `key`, `target` or `target+key`.
-- **One Model List for Every SDK**: `GET /v1/models` returns a single superset that the OpenAI, Anthropic and TypeSafe SDKs all read, so no client has to say which it is.
-  - **`data`** (OpenAI and Anthropic) lists the models a chat client can use. A model that only answers `POST /v1/systemone` is not in it.
-  - **`models`** (TypeSafe: `name`, `description`, `release_date`) lists the models meant for `POST /v1/systemone`: TypeSafe models, virtual models that serve only `typesafe`, and virtual models that declare `typesafe` in `dialects`. It is always present (empty when there are none) and is not paginated, so every page carries all of it. `description` and `release_date` are relayed from the upstream's own list where it gives them, and are otherwise empty and the Unix epoch. Any other chat model can be named on `/v1/systemone` too, but is not listed a second time.
-  - **`marv_dialects`** on each `data` entry and on `GET /v1/models/{id}` says which client dialects can use the model.
-  - The key's `allowed_models`, `healthy_only=true` and the `:local-only` variants apply to both lists.
+- **Virtual models.** Name a route once (`virtual/coder`) and give it a primary, weighted fallbacks, a local fallback, or an LLM classifier that picks among classes. They nest, and cycles are rejected. → [virtual-models.md](docs/virtual-models.md), [routing.md](docs/routing.md)
+- **Local-first, fail-closed privacy.** Append `:local-only` to a model name, or set `force_local_only` on a key, and nothing leaves your network: non-local targets are pruned, local fallbacks promoted, and a hard transport guard backs it up. → [privacy.md](docs/privacy.md)
+- **Cloud and local providers side by side.** Passthrough, aliasing and multi-key rotation for hosted APIs; discovery, slot and queue awareness for llama.cpp, vLLM and Ollaya. → [cloud-providers.md](docs/cloud-providers.md), [local-providers.md](docs/local-providers.md)
+- **One endpoint, three dialects.** OpenAI Chat Completions and Responses, Anthropic Messages and TypeSafe, passed through losslessly when client and upstream agree and translated (including streaming, tools, vision and thinking) when they do not. → [dialects.md](docs/dialects.md), [responses-api.md](docs/responses-api.md), [typesafe.md](docs/typesafe.md)
+- **Capability-aware, fail-open.** marv prunes targets that are *known* not to fit (no vision, too small a window) before sending, never because it does not know. Discovery, an offline embedded table and per-model overrides, with provenance. → [capabilities.md](docs/capabilities.md)
+- **Sticky sessions, escalation, circuit breakers.** Conversations stay on one model until they outgrow it; saturated or failing servers are routed around; first-token deadlines let slow targets fall back. → [resilience.md](docs/resilience.md)
+- **Observable.** Structured routing-decision logs, Prometheus metrics, optional OTLP traces. → [observability.md](docs/observability.md)
+- **Operable.** A read-only GitHub-SSO dashboard, and an opt-in REST and MCP control plane to drain targets and re-route live. → [admin.md](docs/admin.md)
+- **One model list** that the OpenAI, Anthropic and TypeSafe SDKs all read, with health status. → [model-list.md](docs/model-list.md)
+- **Small to run.** One static binary, a distroless image, a stateless Helm chart, all state in memory.
 
-  Details of `data`: Each model carries the OpenAI fields (`id`, `object`, `created`, `owned_by`), the Anthropic fields (`type`, `display_name`, `created_at`, `lifecycle`, `max_input_tokens` and `max_tokens` from the model's known limits, and `capabilities`, `deprecated_at`, `retires_at` and `line`, which are always `null`) and marv's `marv_status`, `marv_status_reason`, `marv_variant_of` (variants only), `marv_local`, `marv_virtual`, `marv_capabilities` and `marv_dialects`; the envelope carries `object: "list"` plus `has_more`, `first_id` and `last_id`. Exposed local models and local-capable virtual models also appear as synthesized `<id>:local-only` entries (`marv_local: true`, `marv_variant_of: <id>`); literal upstream IDs ending in `:local-only` are suppressed, since that suffix is a reserved request modifier stripped before catalog lookup. `marv_local` means "requests for this ID are guaranteed to stay on `local: true` providers": false on a virtual model's base entry (ordinary requests may leave the LAN), true on its `:local-only` variant. marv has no creation dates, so `created` is `0` and `created_at` is `1970-01-01T00:00:00Z`; `display_name` is the model ID. Without `limit` the whole list comes back as one page. Models come back in ID order, not newest first as Anthropic returns them. Anthropic paging (`limit` 1–1000, `after_id` or `before_id`) walks that order, after the key's `allowed_models` and `healthy_only=true` have been applied; a `limit` outside 1–1000, or both cursors together, is a `400`. `GET /v1/models/{id}` returns one model (the ID may be sent raw or percent-encoded) and gives `404` for any model the list would not show that key.
-- **Streaming First-Token Deadline**: For streaming requests, `server.timeouts.ttft` (default `30s`, plus `server.timeouts.ttft_per_1k_tokens`, default `500ms`, per 1k estimated input tokens) bounds the wait for the first upstream SSE `data:` event. marv holds its own response until that event arrives, so a slow target can still fall back; if every candidate times out the client gets `504`. Upstream SSE comment keepalives do not extend the deadline, repeated timeouts open that model's circuit breaker for the cooldown, and clients see no response headers until the first event. Raise `ttft` for reasoning models that stay silent for longer than the default.
-- **Observability & Packaging**: Structured `slog` JSON routing decisions, byte-capped in-memory ring buffer, Prometheus `/metrics` (Alloy-ready; request, latency, TTFT, classifier, fallback and pruning series, plus scrape-time gauges for circuit-breaker state per model, local-provider and `gpu_pool` scope (`marv_circuit_breaker_state{scope,provider,model,pool,state}`) and per-provider in-flight requests and llama.cpp slots (`marv_provider_in_flight_requests`, `marv_provider_slots`, `marv_provider_slots_busy`, `marv_provider_slots_saturated`, `marv_provider_slots_utilization_threshold_ratio`, `marv_provider_slots_last_poll_timestamp_seconds`) and vLLM request queues (`marv_provider_queue_requests{provider,state="waiting"|"running"}`, `marv_provider_queue_saturated`, `marv_provider_queue_depth_threshold`, `marv_provider_queue_last_poll_timestamp_seconds`) and the size of the Responses API state map (`marv_response_states`; expired entries are removed only when looked up, so it tends toward the map's bound and does not measure live state), plus `marv_response_state_pinned_requests_total{state_pin="key"|"target"|"target+key"}` counting requests steered by known Responses API state, including ones then refused or blocked before reaching an upstream; and upstream-reported token usage, `marv_tokens_total{upstream_provider,upstream_model,direction="input"|"output"}`, read from the `usage` of non-streaming responses and from the usage events of streams (OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, translated or not) without delaying or buffering the stream. Input counts the whole prompt, cache reads and writes included; output includes reasoning tokens. marv never estimates usage: a successful response whose upstream reported none adds nothing to `marv_tokens_total` and is counted in `marv_token_usage_missing_total` instead. The usual case is an OpenAI Chat Completions stream whose client did not set `stream_options.include_usage`; marv does not add it for the client), optional OTLP/HTTP trace export (see below), multi-stage static `Dockerfile` (`distroless/nonroot`), and stateless Helm chart (`charts/marv/`).
-- **OTLP/HTTP Trace Export (optional)**: `telemetry.otlp.enabled`, `endpoint`, `service_name` (default `marv`) and `headers` (`${env.VAR}` works; put collector credentials here, since an `endpoint` with userinfo is rejected). `endpoint` is a base URL: `/v1/traces` is appended to its path unless the path already ends with it, so `http://alloy:4318` and `https://otlp-gateway.example/otlp` both work. Each inference request becomes a `marv.inference` server span with routing metadata and `pruned_class` events, plus one `marv.classifier` client span per classifier call (a hop that falls back to a second classifier model gets one span for each) and one `marv.upstream` client span per upstream attempt (every key try and every fallback candidate), each timed from when it ran. An attempt span carries the provider, upstream model, host, key index, attempt number, upstream HTTP status, time to first token, the `marv.fallback_reason` that led to it and, when it failed, an `error.type` code with status `ERROR` (a client disconnect stays `UNSET`). A request keeps at most 8 classifier and 16 attempt spans; past that the root reports `marv.classifier_spans_total` and `marv.attempt_spans_total`. Spans never carry prompt or response text: upstream and classifier error messages (which can quote either) are exported only as a fixed `error.type` code such as `upstream_http_402` or `classifier_unrecognized_class`, and string attributes are truncated to 256 bytes. Status follows the OTel HTTP server conventions (`ERROR` for 5xx only). marv ingests an incoming W3C `traceparent` (the span joins the caller's trace, and `trace_id`/`span_id` go into the `routing_decision` log for Loki↔Tempo correlation) but does not inject one into upstream or classifier requests. Sampling is parent-based and decided before any span is built: a caller's `traceparent` decides by its sampled flag (flags `00`: nothing is exported for that request), and a request without one is exported with probability `telemetry.otlp.sample_ratio` (`0` to `1`, default `1`: export everything), using the OpenTelemetry trace-ID-ratio rule so the decision is the same for a given trace ID everywhere. Requests rejected before routing (auth, body parsing) and `count_tokens` are not traced. Export is asynchronous and never blocks a request: spans are queued (whole requests at a time, capped by count and by bytes), retried on `429`/`502`/`503`/`504` and transport errors (honouring `Retry-After`), and flushed for up to 5s at shutdown. `marv_otlp_spans_total{outcome="exported|rejected|failed|dropped"}` counts every span, and failures log a `WARN` at most once a minute. The exporter ignores `HTTP(S)_PROXY`, like marv's upstream traffic.
-- **Read-Only Admin Dashboard (GitHub SSO)**: An opt-in, read-only web dashboard on the isolated admin listener (`/dashboard/`) gated by GitHub OAuth SSO (authorization code + PKCE) and an explicit `allowed_users`/`allowed_orgs` allow-list. It shows global routing rules, providers & discovered models (local/aliased/passthrough/health-checked models first, others hidden by default), failing provider/model health checks, missing discoverable capability attributes, live per-model metrics, and `LOCAL`/`LOCAL-CAPABLE`/`VIRTUAL` badges — `LOCAL` means served by a local provider, `LOCAL-CAPABLE` means a `:local-only` request for that virtual model still has a local candidate while ordinary requests may leave the LAN. Clicking a virtual model expands a rendered summary of its routing rules (targets, weighted fallbacks, `local_fallback`, classes, live control-plane overrides). The dashboard is strictly read-only and never exposes API keys, virtual key secrets, or request/response bodies.
-
-## Quick Start
+## Quick start
 
 Requires Go (managed via `mise.toml`):
 
@@ -83,50 +23,178 @@ Requires Go (managed via `mise.toml`):
 mise install
 go test -race ./...
 
-# Validate a config file (with placeholder env vars for CI/linting)
-go run ./cmd/marv -validate -allow-missing-env -config configs/real-world.yaml
+# Validate a config (placeholder env vars allowed, as in CI)
+go run ./cmd/marv -validate -allow-missing-env -config configs/examples/cloud-fallback.yaml
 
-# Run marv
-go run ./cmd/marv -config configs/real-world.yaml
+# Run it
+export ANTHROPIC_API_KEY=... OPENROUTER_API_KEY=... MARV_KEY=choose-a-secret
+go run ./cmd/marv -config configs/examples/cloud-fallback.yaml
+
+curl localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $MARV_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"virtual/smart","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-## Read-Only Admin Dashboard
+Data plane on `:8080`; the admin listener (`/metrics`, `/healthz`, `/readyz`, control plane, dashboard) defaults to `127.0.0.1:9090`. Every `${env.VAR}` in a config must be set at startup.
 
-Opt-in (default off). Served on the isolated admin listener under `/dashboard/`, gated by GitHub SSO + allow-list:
+## Examples
+
+Complete configurations, each validated in CI (`scripts/check.sh config`). The full-size reference, with every provider and class from a real homelab, is [`configs/real-world.yaml`](configs/real-world.yaml).
+
+### Cloud fallback
+
+One name over two providers: Claude first, Qwen on OpenRouter if it fails.
 
 ```yaml
-dashboard:
-  enabled: true
-  base_url: https://marv.example.com        # required; origin only (no path/query), https except for loopback hosts
-  session_secret: ${env.MARV_DASHBOARD_SESSION_SECRET}   # required; `openssl rand -base64 32` — must decode to >= 32 bytes
-  session_ttl: 12h
-  github:
-    client_id: ${env.MARV_GITHUB_CLIENT_ID}
-    client_secret: ${env.MARV_GITHUB_CLIENT_SECRET}
-  allowed_users: [mwp]          # GitHub logins (case-insensitive); at least one of users/orgs is required
-  allowed_orgs: [mwpastore]     # active org membership, checked via the GitHub API
+# Two cloud providers behind one name: Claude first, Qwen via OpenRouter if it fails.
+# Clients call `virtual/smart` (or anything marv can route there).
+version: 2
+
+providers:
+  anthropic:
+    keys: ["${env.ANTHROPIC_API_KEY}"]
+    passthrough: ["claude-*-5-5"]
+  openrouter:
+    keys: ["${env.OPENROUTER_API_KEY}"]
+    passthrough: ["qwen/qwen3.8-27b"]
+
+virtual_keys:
+  me:
+    name: Me
+    key: ${env.MARV_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      smart:
+        type: simple
+        route:
+          target: anthropic/claude-opus-5-5
+          fallbacks:
+            - target: openrouter/qwen/qwen3.8-27b
+              weight: 100
 ```
 
-Create a GitHub OAuth app with callback URL `<base_url>/dashboard/auth/callback` — no account-level scopes unless you use `allowed_orgs`, in which case it needs `read:org` **and** org-level access (a GitHub App must be installed on the org and granted read access to members; if the token comes back without the scope the dashboard reports it instead of guessing). `base_url` is not cosmetic: the callback `redirect_uri` and the cookie's `Secure` flag are derived from it, so a reverse proxy cannot be tricked into minting an origin-check redirect or a clear-text session cookie.
+### Local-first with a privacy guarantee
 
-Sessions are sealed (AES-256-GCM, HKDF-derived keys per cookie purpose from the decoded `session_secret` bytes) and expire on `session_ttl` (`1s`–`7d`, default `12h`); the cookie carries only the GitHub login, validated `https://` avatar/profile URLs, the authorizing allow-list source/org, and a random `jti` — never a GitHub token. Revocation: removing a login from `allowed_users` cuts that session off at the next request, and logout (`POST /dashboard/logout`, CSRF-protected via `http.CrossOriginProtection`) revokes the cookie server-side (by `jti`) instead of only clearing it client-side. Access granted through `allowed_orgs` is re-checked on each login and stays valid for at most 1 hour (enforced on both issue and verify), so a revoked org membership expires on its own; removing the authorizing org from `allowed_orgs` cuts its sessions off at the next request. The only way to revoke everything at once is to rotate `session_secret` and restart.
+A cloud primary with a local fallback. `virtual/chat:local-only`, or any call using the `private` key, is served by the local box and cannot reach Anthropic.
 
-The dashboard lives on the **admin listener**, which by default binds to loopback (`server.admin_listen: "127.0.0.1:9090"`) and therefore serves nobody. To publish it, set `server.admin_listen: ":9090"` (which also requires `server.admin_key`), put TLS in front, and **restrict the public route to `/dashboard/`** — that listener also serves unauthenticated `/metrics`, `/healthz` and `/readyz` plus the admin-key-gated control plane, so a route forwarding the whole port publishes those as well. In the Helm chart, `dashboard.enabled: true` only adds the Service port; the feature itself is switched on by `dashboard.enabled` in the mounted config, so set both — and note that the `admin_listen` shipped in that config is still loopback. Add the GitHub env vars to a Secret listed under `envFromSecrets`.
+```yaml
+# A local llama.cpp server with a cloud model in front of it. Requests for
+# `virtual/chat:local-only`, or any request made with the `private` key, never
+# leave the LAN: the cloud target is pruned and the local fallback is promoted.
+version: 2
 
-The UI is a single embedded page (no build step; no external assets except the session avatar, which GitHub's CDN serves and the CSP allows by host) served under a per-response CSP nonce, with: overview cards, global routing rules (CEL `when`/scope/target, catch-all, virtual-key policy), providers & models (native `dialects`, badges for `LOCAL`, `LOCAL-CAPABLE`, `VIRTUAL`, health; hidden-by-default discovered-but-unsurfaced models behind a toggle), failing health checks + breakers/drains, capability gaps (unknown attributes, auto-discoverable vs manual-config, and attributes filled only by the embedded capability table, with the matched rule and a link to its source; in the model list, table-filled values are marked `†` and every value's tooltip names its source), and per-model live metrics (requests, HTTP 4xx/5xx & transport/timeout errors, duration p50/p95, TTFT p50/p99, fallbacks — a quantile beyond the highest histogram bucket is shown as `> value` instead of disappearing). `LOCAL` means the model is served by a `local: true` provider; `LOCAL-CAPABLE` is weaker — a `:local-only` request for that virtual model still has a local candidate, but ordinary requests go wherever the rules point. Virtual models expand to a rendered routing-rule summary (targets, weighted fallbacks, `local_fallback`, class signals/examples, live overrides), and the view keeps its expanded rows, filter focus, selection and scroll position across the 10 s refresh. Everything is read-only: there are no mutation routes, and the only non-GET route is `POST /dashboard/logout` (protected against cross-origin POSTs).
+providers:
+  "llamacpp[box]":
+    local: true
+    discover: true
+    endpoint:
+      engine: llamacpp
+      base_url: http://box.lan:8095
+      dialects: [openai, anthropic]   # llama-server speaks both; no translation needed
+  anthropic:
+    keys: ["${env.ANTHROPIC_API_KEY}"]
 
-## Trace Export Smoke Test
+virtual_keys:
+  me:
+    name: Me
+    key: ${env.MARV_KEY}
+  private:
+    name: Never leaves the LAN
+    key: ${env.PRIVATE_KEY}
+    force_local_only: true
 
-The OTLP exporter is tested against `httptest` collectors only. To check it against a real one by hand:
+virtual_providers:
+  virtual:
+    models:
+      chat:
+        type: simple
+        route:
+          target: anthropic/claude-sonnet-5-5
+          local_fallback: "llamacpp[box]/qwen3.8-27b"
+```
 
-1. Start a local Grafana stack with an OTLP receiver: `docker run --rm -p 3000:3000 -p 4318:4318 grafana/otel-lgtm`.
-2. Point marv at it (`telemetry.otlp: {enabled: true, endpoint: http://localhost:4318}`) and send one inference request with a `traceparent: 00-<32 hex>-<16 hex>-01` header, through a virtual model that classifies and falls back if you can.
-3. On the admin listener, `/metrics` should show `marv_otlp_spans_total{outcome="exported"}` rising within a few seconds and no `failed`/`dropped`.
-4. In Grafana (`http://localhost:3000`, Explore, Tempo), open that trace ID (it is also the `trace_id` of the `routing_decision` log line): expect a `marv.inference` root under your parent span with `marv.classifier` and `marv.upstream` children, and no prompt or response text in any attribute.
+### Classifier routing
+
+A small local model classifies each prompt; easy ones stay local, hard ones go to Claude, and a rule sends `*review` straight to Opus.
+
+```yaml
+# A complex virtual model: a small local model classifies each prompt, easy
+# ones stay local, hard ones go to Claude. Model names ending in "review" are
+# routed straight to Claude by a rule; anything marv does not know falls into
+# `virtual/auto`.
+version: 2
+
+providers:
+  "llamacpp[box]":
+    local: true
+    discover: true
+    endpoint:
+      engine: llamacpp
+      base_url: http://box.lan:8095
+  anthropic:
+    keys: ["${env.ANTHROPIC_API_KEY}"]
+
+virtual_keys:
+  me:
+    name: Me
+    key: ${env.MARV_KEY}
+
+routing:
+  rules:
+    - name: review
+      scope: all
+      when: 'model.matches(r"\breview$")'
+      target: virtual/reviewer
+  catch_all: virtual/auto
+
+virtual_providers:
+  virtual:
+    models:
+      reviewer:
+        type: simple
+        route:
+          target: anthropic/claude-opus-5-5
+
+      auto:
+        type: complex
+        classifier:
+          target: "llamacpp[box]/qwen3.8-27b"
+        catch_all:
+          target: "llamacpp[box]/qwen3.8-27b"
+        classes:
+          - name: quick
+            signals: ["One-line shell or git questions", "Trivial edits"]
+            examples: ["What flag makes rsync skip existing files?"]
+            route:
+              target: "llamacpp[box]/qwen3.8-27b"
+          - name: hard
+            signals: ["Multi-file refactors", "Subtle concurrency bugs"]
+            examples: ["Find the race in this worker pool"]
+            route:
+              target: anthropic/claude-opus-5-5
+              fallbacks:
+                - target: "llamacpp[box]/qwen3.8-27b"
+                  weight: 100
+```
 
 ## Documentation
 
-- [docs/spec.md](docs/spec.md) — Architecture & functional specification (v0.3)
-- [configs/real-world.yaml](configs/real-world.yaml) — Reference real-world configuration
-- [configs/testdata/](configs/testdata/) — Valid and invalid DSL fixtures driving the test suite
-- [docs/research/](docs/research/) — Adversarial review, market survey, and implementation options analysis
+| Topic | |
+|---|---|
+| [Cloud providers and models](docs/cloud-providers.md) | Providers, keys, addressing, passthrough, aliases, serving-tier variants |
+| [Local engines, providers and models](docs/local-providers.md) | llama.cpp, vLLM, Ollaya, discovery, GPU pools |
+| [Virtual providers and models](docs/virtual-models.md) | Simple and complex models, classifiers, pruning, nesting |
+| [Routing rules and fallbacks](docs/routing.md) | CEL rules, catch-all, weighted fallbacks, virtual keys |
+| [Local-only routing and local fallbacks](docs/privacy.md) | `:local-only`, `force_local_only`, fail-closed guarantees |
+| [Sticky sessions, escalation, circuit breakers](docs/resilience.md) | Session pinning, spillover, first-token deadline |
+| [Dialects and translation](docs/dialects.md) | Native multi-dialect providers, cross-dialect translation, token counting |
+| [OpenAI Responses API](docs/responses-api.md) | Passthrough, translation, server-held state |
+| [TypeSafe and Ollaya](docs/typesafe.md) | The `typesafe` dialect, `/v1/systemone` |
+| [Capabilities: discovery, gaps, overrides](docs/capabilities.md) | What marv knows about models and how to correct it |
+| [The model list](docs/model-list.md) | `GET /v1/models` for every SDK |
+| [Logs and metrics](docs/observability.md) | Decision logs, Prometheus, OTLP traces |
+| [Dashboard and control plane (MCP)](docs/admin.md) | Admin listener, GitHub SSO dashboard, REST and MCP |
+
+Design and project material: [docs/spec.md](docs/spec.md) (architecture and functional specification), [docs/CI.md](docs/CI.md) (workflow suite), [docs/research/](docs/research/) (adversarial review, market survey, implementation options), and [configs/testdata/](configs/testdata/) (valid and invalid DSL fixtures driving the test suite). [docs/comparisons/](docs/comparisons/README.md) compares marv with LiteLLM, Bifrost, Portkey, Envoy AI Gateway, TensorZero, Kong, Higress, Apache APISIX, vLLM Semantic Router, llm-d and Helicone, leading with what marv does not do.
