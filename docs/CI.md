@@ -76,7 +76,9 @@ Ruleset behaviour worth knowing (observed on the `mwpastore/homelab`
 (PR onto PR onto `main`) is evaluated against `main`'s rules, so PRs whose
 base is a stack branch show `mergeable_state=blocked`; and the API supports
 bypass-merging only the bottom PR of a stack, never the whole stack at once
-(`merge-async` with `bypass_rules`).
+(`merge-async` with `bypass_rules`). That is one reason `pull_request` has no
+`branches` filter: a stacked PR runs CI against its own base, so the required
+`CI` check reports on it instead of never arriving.
 
 ## Images & chart
 
