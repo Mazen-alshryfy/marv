@@ -54,10 +54,12 @@ type SessionStore interface {
 // Implemented by Postgres (WI-09) and, later, Valkey. May fail.
 type SessionBackend interface {
     Get(ctx context.Context, key SessionKey) (SessionPin, bool, error)
-    Set(ctx context.Context, key SessionKey, pin SessionPin) error
+    Set(ctx context.Context, key SessionKey, pin SessionPin) error // upsert; row expires at UpdatedAt + TTL
     Delete(ctx context.Context, key SessionKey) error
+    LoadRecent(ctx context.Context, n int) ([]SessionEntry, error) // unexpired, newest first; boot warm-up
+    Prune(ctx context.Context, now time.Time, maxRows int) (PruneResult, error) // expired rows, then oldest over maxRows
 }
-type ResponseStateBackend interface { /* same shape */ }
+type ResponseStateBackend interface { /* same shape, with ResponseStateEntry */ }
 // Everything the control-plane Manager persists, behind one atomic commit (section 4H).
 // Implemented by Postgres (WI-09). A memory implementation makes Commit a no-op.
 type ControlBackend interface {
@@ -88,11 +90,31 @@ Adapters, one per store:
 
 | Adapter | Reads | Writes |
 |---|---|---|
-| Sessions, response states | Memory first. On a miss, ask the backend with a short timeout (default 50 ms, configurable) **only when the backend is shared (Valkey)**. Backend error or timeout is a miss. | Memory immediately; backend write is asynchronous through a bounded queue. A full queue drops the oldest write and counts it (decided). |
+| Sessions | Memory only by default (see "Retention" below). When persisted: memory first, with no read-through on a miss unless the backend is shared (Valkey). | Memory immediately; the backend write is asynchronous through a bounded queue. A full queue drops the oldest write and counts it (decided). |
+| Response states | Memory first. **On a miss, read through to the backend** with a short timeout (default 50 ms, configurable); an error or timeout is a miss. | Same as sessions: memory immediately, asynchronous bounded queue, drop oldest. |
 | Drains | Memory only, always. | Not an adapter write. `Manager.Drain` and `Manager.Undrain` call the backend **synchronously, before** the drain is applied to the breaker, and return an error to the admin caller if it fails (see "Drain persistence" in section 5). |
 | Overrides | `Load` from memory. | `Replace` is synchronous: it writes the backend, then updates memory, and returns an error to the admin caller on failure. |
 
-A single-replica deployment with Postgres never needs the read-through path: memory is the full working set, loaded at boot, and the backend is only a durable copy. Read-through is the Valkey and multi-replica case, so it can be added later without changing the call sites.
+With a single replica, Postgres is the durable copy for overrides, drains, versions and audit, so none of those read through at request time. Response states are the exception: the memory store holds only 50,000 of them, the upstream keeps a state for 30 days, and an evicted entry would silently break a later continuation, so a miss reads through (see Retention below). Sessions are not read through, because every first turn of a conversation misses by design.
+
+### Retention, eviction and boot loading (proposed; resolves review finding R5)
+
+**The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL), both LRU, with expiry applied lazily on `Get`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
+
+**Design.**
+
+1. **The backend owns retention by time and by size, not by mirroring evictions.** Every row carries `updated_at` and `expires_at` (`UpdatedAt` plus the store's TTL, the same rule as memory). Memory evictions are not propagated, because memory is a cache. `Prune(ctx, now, maxRows)` deletes expired rows and then, if the table is still over `maxRows`, the rows with the oldest `updated_at`. It runs at boot and every 10 minutes, and each run reports `marv_store_pruned_total{store,reason}` (`expired` or `over_cap`) and a `marv_store_rows{store}` gauge. Default caps are ten times the memory cap: 500,000 response states and 100,000 sessions, configurable.
+2. **Boot loads only the newest N rows.** `LoadRecent(n)` returns the `n` most recently updated unexpired rows, with `n` equal to the memory store's cap (10,000 and 50,000), so the in-memory set at boot is exactly what the LRU would have kept. Boot never loads a whole table.
+3. **Response states read through; sessions do not.** On a memory miss the response-state adapter asks the backend (50 ms timeout, error means miss) and, on a hit, repopulates memory. This is what keeps a continuation working after its entry was evicted, which is the failure that matters: the upstream still holds the state and marv would otherwise route the continuation to the wrong place. It also covers a restart, since the warm-up is capped. Sessions never read through on a single replica, because a miss is the normal first turn; they would read through only with a shared Valkey backend and several replicas.
+4. **Sessions are not persisted by default.** A pin expires after 45 minutes, so persistence only helps across a restart, and it costs a write per turn on the hottest path. The default is memory; operators can turn it on with `state.stores.sessions: postgres`. Response states, overrides, drains, versions and audit persist by default when `state.postgres` is set.
+5. **Conformance.** The shared suite (WI-08) gains tests for TTL expiry, `Prune` over the cap deleting the oldest rows first, and `LoadRecent` ordering and limit, and runs against every backend.
+6. **Privacy (P1).** Rows hold the virtual-key ID, base model, a hashed session ID, target IDs and key fingerprints: routing metadata only, so the store-locality rule permits a non-local database.
+
+**Choices for R5**
+1. **Retention in the backend contract:** `expires_at` on every row, and `Prune` removing expired rows and then the oldest over a cap (default 10 times the memory cap), every 10 minutes; memory evictions are not mirrored.
+2. **Boot loads only the newest N rows**, N being the memory cap.
+3. **Response states read through on a memory miss** (50 ms timeout); sessions do not.
+4. **Sessions are not persisted by default**, opt-in with `state.stores.sessions: postgres`.
 
 ## 4. Commit path in the control plane (decided; resolves review finding R3)
 
@@ -232,7 +254,7 @@ About a dozen non-test call sites change, all mechanical, and the breaker does n
 
 - **Context and error on every interface, as in the roadmap.** Rejected: I/O under the breaker lock, and error handling repeated at every call site.
 - **Never read through; backends only persist and hydrate at boot.** Simplest, and enough for Postgres on one replica. Rejected as the *only* design because it would force a rewrite of the hot-path interfaces when Valkey and multiple replicas arrive. The adapters here make read-through an addition, not a change.
-- **Persist the session store at all?** Sessions expire after 45 minutes, so durability only helps across restarts. Response states (30 days) and overrides and drains matter more. Suggest persisting sessions last, behind the same switch, because the code is nearly free once the adapter exists.
+- **Persist the session store at all?** Sessions expire after 45 minutes, so durability only helps across restarts, at a write per turn on the hottest path. Proposed (R5): off by default, opt-in with `state.stores.sessions: postgres`.
 
 ## 9. Phasing
 
@@ -251,7 +273,7 @@ No new dependency, so WI-09 is where the Postgres driver and migrations first ap
 1. Is a 50 ms read-through timeout the right default, and should it be per store?
 2. ~~Writer queue overflow.~~ **Decided:** drop the oldest queued write and count it (`marv_store_queue_dropped_total{store}`) for sessions and response states; never block the producer. Drains and overrides are persisted synchronously by the Manager and have no queue.
 3. ~~`state.on_unavailable` setting.~~ **Decided:** no setting. At boot marv fails closed only for drains, overrides and database-mode keys (30 s bounded retry); sessions, response states and the ledger degrade and catch up. See the suggested per-store selection under the boot policy.
-4. Is persisting sessions worth the extra rows (and the churn from a write per turn), given a 45-minute TTL?
+4. ~~Is persisting sessions worth the extra rows?~~ **Proposed (R5): no, not by default; opt-in per store.**
 5. ~~Should a runtime Postgres outage fail `/readyz`?~~ **Decided: no.** `/readyz` stays ready; the outage is exposed through `marv_store_up{store}`, a `store_degraded` field in the body, and a log on each transition.
 
 ## 11. Review findings
@@ -262,4 +284,4 @@ An independent review of this PR found these design problems. Each was confirmed
 - ~~**R2. The drain writer can race a removal.**~~ **Resolved:** drains are persisted synchronously through the Manager, before the breaker is touched (see "Drain persistence" in section 5). The per-target map and periodic full write were dropped.
 - ~~**R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.**~~ **Resolved** in section 4: prepare/commit split of `SwapConfig` so the in-memory commit cannot fail; persistence under `persistMu` with `m.mu` never held across I/O; expiry applied in memory first with best-effort persistence; `State()` read-only; stale overrides dropped at boot.
 - ~~**R4. Versions and audit are not durable together.**~~ **Resolved** in section 4H: one `ControlBackend` with an atomic `Commit` (version, history row, audit entry, state change); the Manager's version is the single persisted authority; compare-and-set on the persisted version; audit atomic with state changes and best-effort for dry runs and rejections.
-- **R5. Backends do not see LRU evictions or expiry.** Sessions (10,000) and response states (50,000) are capped by LRU and TTL in memory, but no backend operation deletes expired rows, so Postgres grows without bound and holds entries nothing can read. *Suggested:* a TTL purge in the backend contract, and boot loads only the most recent N entries.
+- **R5. Backends do not see LRU evictions or expiry.** **Proposed resolution in the "Retention, eviction and boot loading" part of section 3**, awaiting confirmation of four choices: retention in the backend (`expires_at`, `Prune` with a row cap), boot loading only the newest N rows, response states reading through on a miss while sessions do not, and sessions not persisted by default.
