@@ -87,10 +87,10 @@ Item numbers are stable IDs, not a ranking; the order inside each section is a r
 
 | Reopened item | Placement | Why there |
 |---|---|---|
-| Teams and tenant identity | Group label in **Now** (item 3); team scope in **Next** (22); orgs/SSO/SCIM in **Later** (24) | The label costs almost nothing and fits in YAML. Teams need writable keys first. Orgs and SSO need a database or an IdP and only matter for the multi-team audience. |
+| Teams and tenant identity | Group label in **Now** (item 3); team scope in **Next** (22); orgs/SSO/SCIM parked (24) | The label costs almost nothing and fits in YAML. Teams need writable keys first. Orgs and SSO need a database or an IdP and only matter for the multi-team audience. |
 | Extension mechanism | External HTTP hook in **Next** (20); Wasm not planned | One hook covers custom guardrails and auth for far less than a plugin runtime, and its P1 rule is easy to state and test. |
 | Adaptive routing | Reporting-only in **Next** (21); live in **Later** (23) | Reporting needs no new infrastructure and reveals whether live adaptation is worth the risk. |
-| MCP tool gateway | Proxy-only in **Later** (19); REST-to-MCP not planned | Largest new surface and the hardest P1 interaction. It should wait for key scoping and the hook model. |
+| MCP tool gateway | Proxy-only in **Next** (19); REST-to-MCP not planned | Largest new surface and the hardest P1 interaction. It should wait for key scoping and the hook model. |
 
 Still undecided: where outcome data and usage counts persist (open question 3), and whether the audience justifies item 24.
 
