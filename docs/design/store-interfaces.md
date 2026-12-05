@@ -84,9 +84,9 @@ Adapters, one per store:
 
 A single-replica deployment with Postgres never needs the read-through path: memory is the full working set, loaded at boot, and the backend is only a durable copy. Read-through is the Valkey and multi-replica case, so it can be added later without changing the call sites.
 
-## 4. Commit path in the control plane (proposed; resolves review finding R3)
+## 4. Commit path in the control plane (decided; resolves review finding R3)
 
-**Status:** proposed, with three choices flagged for decision at the end of this section.
+**Status:** decided, including the three choices at the end of this section.
 
 ### What the code does today
 
@@ -120,10 +120,10 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 
 **F. Rollback with `clear_drains` spans two backends.** Each durable step is applied in memory immediately after its own write succeeds. The overrides are written and applied first; each drain removal then follows. If a drain removal fails, the operation returns an error saying which steps were applied and which drains remain, and memory and backend agree at every point.
 
-### Choices flagged for decision
+### Choices (all decided)
 
-1. **Expiry (C):** apply in memory first and persist best-effort, as above, or hold the expired override live until the write succeeds? The first never keeps a stale route live; the second keeps strict "durable before applied" at the cost of an override outliving its TTL during a database outage.
-2. **`State()` becomes read-only (D).** A small behaviour change, needed so a read never writes.
+1. **Expiry (C):** apply in memory first and persist best-effort. An expired override is never kept live because a database write failed.
+2. **`State()` is read-only (D).** A small behaviour change, accepted, so a read never writes.
 3. **Stale overrides are dropped at boot (E)** with an audit entry, rather than refusing to start.
 
 ## 5. Failure policy
@@ -209,6 +209,6 @@ An independent review of this PR found these design problems. Each was confirmed
 
 - **R1. Reload must go through the Manager** (WI-02). The control plane builds every effective config from its own startup copy (`m.baseCfg`) plus the overrides (`internal/control/manager.go`). A reload that swaps the router directly drops live overrides, and the next override, rollback or expiry rebuilds from the old base and undoes the reload. Rollback history stores only override sets. *Suggested:* replace `baseCfg` under `m.mu`, re-apply the overrides, store the base config per version, and define the outcome for an override that names a virtual model the new file removed.
 - ~~**R2. The drain writer can race a removal.**~~ **Resolved:** drains are persisted synchronously through the Manager, before the breaker is touched (see "Drain persistence" in section 5). The per-target map and periodic full write were dropped.
-- **R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.** **Proposed resolution in section 4**, awaiting your confirmation of three choices: prepare/commit split of `SwapConfig` so the in-memory commit cannot fail; persistence under a separate `persistMu` with `m.mu` never held across I/O; expiry applied in memory first with best-effort persistence; `State()` read-only; stale overrides dropped at boot.
+- ~~**R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.**~~ **Resolved** in section 4: prepare/commit split of `SwapConfig` so the in-memory commit cannot fail; persistence under `persistMu` with `m.mu` never held across I/O; expiry applied in memory first with best-effort persistence; `State()` read-only; stale overrides dropped at boot.
 - **R4. Versions and audit are not durable together.** At boot `m.version` comes from the router snapshot and history starts empty, so a persisted audit log would repeat version numbers, and a client holding a pre-restart `expected_version` could match a different state. Nothing says how persisted overrides are re-applied at boot. *Suggested:* an audit and version backend, a persisted version counter, and a boot step (build the effective config, `SwapConfig`, schedule expiry).
 - **R5. Backends do not see LRU evictions or expiry.** Sessions (10,000) and response states (50,000) are capped by LRU and TTL in memory, but no backend operation deletes expired rows, so Postgres grows without bound and holds entries nothing can read. *Suggested:* a TTL purge in the backend contract, and boot loads only the most recent N entries.

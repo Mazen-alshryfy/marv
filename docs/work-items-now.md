@@ -211,7 +211,7 @@ Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b exc
 - **Rollback with `clear_drains`:** each durable step is applied in memory right after its own write succeeds; a later failure returns an error that states what was and was not applied, and memory and backend agree at every point.
 - `-race` tests run concurrent `UpdateRoute`, `Drain`, `Rollback` and expiry against a `FaultyBackend`.
 
-**Open.** The three choices flagged in design section 4 (expiry policy, read-only `State()`, dropping stale overrides at boot). Review finding R1 (reload through the Manager) uses the same commit function and should be designed with this item; it is not included here.
+**Decided in design section 4:** expiry applies in memory first and persists best-effort; `State()` is read-only; stale overrides are dropped at boot with an audit entry. Review finding R1 (reload through the Manager) uses the same commit function and should be designed with this item; it is not included here.
 
 ---
 
