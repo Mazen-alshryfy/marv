@@ -1,6 +1,6 @@
 # Roadmap (draft)
 
-**Status:** first pass, derived from the [11 competitor comparisons](comparisons/README.md) and the [market survey](research/market-survey.md). Nothing here is committed work. Priorities are a proposal for discussion, and the "Open questions" at the end change the ordering.
+**Status:** working draft derived from the [11 competitor comparisons](comparisons/README.md) and the [market survey](research/market-survey.md). Nothing here is committed work. Audience, state-backend direction and the reopened non-goals have been decided in review; the remaining open questions are at the end.
 
 ## How this was built
 
@@ -12,7 +12,7 @@ Caveat: the comparison pages were researched from public sources and mark many c
 
 ## Principles (the filter)
 
-These are marv's differentiators from the survey. A feature that costs one of them needs an explicit decision.
+P1, P3 and P4 are marv's differentiators from the survey; P2 is an engineering direction. A feature that costs one of them needs an explicit decision.
 
 - **P1. Fail-closed privacy.** `:local-only` and `force_local_only` must hold for any new feature (caches, retries, new endpoints, logs).
 - **P2. Durable state is first-class (replaces "no required database").** The in-memory design was an MVP scoping decision made to ship sooner, not a design goal, and its costs now show: restarts drop sessions, response-state pins, drains, overrides and any usage counts. From here, durable state goes behind store interfaces with a memory implementation (zero-config quickstart and the test baseline), Postgres as the expected durable backend and Valkey for shared hot state (item 15). The core router must still degrade safely when a store is down, and P1 wins any conflict.
@@ -29,7 +29,7 @@ What B changes against A: writable key management (12), team scope (22) and the 
 
 | Gap | Products with it (of 11) | Fits P1-P4? |
 |---|---|---|
-| Rate limits, budgets, spend/cost accounting | 10 (all but llm-d) | Yes, in-memory per replica |
+| Rate limits, budgets, spend/cost accounting | 10 (all but llm-d) | Yes, on the state backends (item 15) |
 | Response caching (exact and/or semantic) | 9 | Exact: yes. Semantic: needs embeddings/vector store |
 | Config reload, write-capable control plane | 8 | Yes |
 | Multi-replica HA / shared state | 8 | Yes, through item 15(c) |
@@ -37,10 +37,10 @@ What B changes against A: writable key management (12), team scope (22) and the 
 | Same-target retries with backoff | 7 | Yes |
 | More endpoints (embeddings first, then images/audio/batch/rerank) | 7 | Embeddings yes; the rest low value for marv's users |
 | More providers / cloud-native auth (Bedrock, Vertex, Azure) | 9 | Yes, but expensive |
-| MCP *tool* gateway | 6 | Off-mission |
-| Native TLS / mTLS / JWT / OIDC | 5 | TLS yes; the rest is deployment-layer |
+| MCP *tool* gateway | 6 | Reopened: proxy-only slice (item 19) |
+| Native TLS / mTLS / JWT / OIDC | 5 | TLS yes; identity header instead of JWT/OIDC (item 25) |
 | Cost-, latency- or usage-based balancing | 5 | Yes, narrow |
-| Plugin / extension API | 5 | Off-mission |
+| Plugin / extension API | 5 | Reopened: external HTTP hook (item 20); no Wasm |
 | Standard GenAI telemetry, richer response headers | 4 | Yes, cheap |
 
 Two gaps are *already* marv's strengths and worth defending rather than closing: classifier routing with capability pruning (vLLM Semantic Router is the only close one, and it needs a model runtime), and hard local-only enforcement (no other page found a transport-level guard).
@@ -73,12 +73,11 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
     - **Consequence to design around.** If the file still defines `virtual_keys` in database mode, every boot overwrites whatever the API created, silently losing keys and budgets. *Suggested safeguard, not yet decided:* make the mode explicit (for example `keys.source: file|database`) and have `-validate` and startup refuse a file that defines keys while the source is `database`, instead of clobbering. If clobbering is wanted as a feature (file as the source of truth, database as a mirror for usage data), say so explicitly and log what was overwritten.
     - **Scope.** Applies to keys and what hangs off them. Providers, virtual models and routing rules stay file-owned; they are the DSL, not tenant data.
 20. **External HTTP hook (extension mechanism, first slice).** A synchronous call to a configured URL before routing and/or after the response, with a timeout and a per-hook fail-open or fail-closed setting. Rules: under `:local-only` or `force_local_only` the hook endpoint must itself be `local: true`, otherwise the request fails closed (P1); hooks see the request but cannot override a privacy constraint. This is the escape hatch for custom guardrails and auth without a plugin runtime, so it may reduce the need for a built-in guardrail suite (item 9) or alternative auth schemes (item 12). In-process Wasm is not planned unless this proves insufficient.
-21. **Adaptive routing, reporting-only first step.** Record per-class and per-target outcomes in memory using signals marv already has (fallback taken, escalation, retry, first-token timeout, an optional caller-supplied feedback header) and surface them on the dashboard, in metrics and through the control plane: which class escalates most, which target fails most. No change to live routing. Depends on items 3 and 5. This tells you whether the live version (item 23) is worth building.
+21. **Adaptive routing, reporting-only first step.** Record per-class and per-target outcomes (in memory, flushed to Postgres through item 15(b)) using signals marv already has (fallback taken, escalation, retry, first-token timeout, an optional caller-supplied feedback header) and surface them on the dashboard, in metrics and through the control plane: which class escalates most, which target fails most. No change to live routing. Depends on items 3 and 5. This tells you whether the live version (item 23) is worth building.
 25. **Trusted identity header.** Accept an identity header (user, group) from a named fronting proxy and map it to a virtual key or group, so per-key policy (`force_local_only`, `allowed_models`, limits, budgets) applies to users authenticated by JWT or OIDC upstream. Only honoured from configured source addresses, so clients cannot forge it. Build alongside item 22. This is the narrow answer to "marv should do OIDC": marv does not validate tokens itself.
-22. **Team scope above keys.** Teams as a shared allow-list, limit and budget over several keys, defined in YAML. Builds on the `group` label from item 3 and on database-mode keys (item 12); in file mode, teams are defined in YAML. No SSO, SCIM or billing.
+22. **Team scope above keys.** Teams as a shared allow-list, limit and budget over several keys. In file mode they are defined in YAML; in database mode they are created through the control plane, owned by the database like keys (item 12). Builds on the `group` label from item 3. No SSO, SCIM or billing.
 13. **Azure OpenAI and OpenRouter-style aggregator polish.** Azure is nearly OpenAI-compatible and the cheapest step in provider breadth.
-
-19. **MCP tool gateway, proxy-only first slice.** *(Promoted from Later: agents remain marv's main clients.)* ** Proxy and multiplex third-party MCP servers over Streamable HTTP, with per-key tool filtering and allow-lists. Marv already has an MCP server for its own control plane, so the transport exists, but this adds a security surface (tool authorization, upstream credentials) and tool calls that leave the network need a `:local-only` rule (P1): a tool server must be `local: true` to be reachable from a local-only key. Do after items 3 and 20, since both supply the key scoping and hook model it needs. REST-to-MCP conversion (Kong, Higress, APISIX) is not planned.
+19. **MCP tool gateway, proxy-only first slice.** *(Promoted from Later: agents remain marv's main clients.)* Proxy and multiplex third-party MCP servers over Streamable HTTP, with per-key tool filtering and allow-lists. Marv already has an MCP server for its own control plane, so the transport exists, but this adds a security surface (tool authorization, upstream credentials) and tool calls that leave the network need a `:local-only` rule (P1): a tool server must be `local: true` to be reachable from a local-only key. Do after items 3 and 20, since both supply the key scoping and hook model it needs. REST-to-MCP conversion (Kong, Higress, APISIX) is not planned.
 
 ## Later (large, or needs a decision first)
 
@@ -87,8 +86,29 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
 17. **Semantic cache and embedding-based routing.** Kong, APISIX, Higress, Bifrost and vLLM-SR all need a vector store or embedding service. Marv's LLM classifier already covers routing, so this is low priority.
 18. **Read/write dashboard.** Only after keys and reload exist, and only for database-owned data: file-owned config stays read-only in the UI. Until then the REST/MCP control plane is the write path.
 26. **Audio endpoints (speech-to-text and text-to-speech) via a generic passthrough.** A passthrough that routes on the model name and enforces `:local-only`, with no translation and no capability pruning, so adding an endpoint is cheap. Transcription is among the most privacy-sensitive workloads, which makes this the on-brand case for extra endpoints. Needs multipart parsing, because `model` is a form field. Before building, confirm which of the configured local engines actually serve these paths; the comparison pages do not say.
-23. **Adaptive routing, live.** Let observed outcomes adjust classifier or target selection. Only after item 21 shows a signal worth acting on, and it needs a decision on where outcome data lives (open question 3). Must never override `:local-only`, capability pruning or an explicit rule.
+23. **Adaptive routing, live.** Let observed outcomes adjust classifier or target selection. Only after item 21 shows a signal worth acting on, and outcome data lives in Postgres (item 15(b)). Must never override `:local-only`, capability pruning or an explicit rule.
 24. **Orgs, SSO and SCIM.** *(Parked: out of scope for audience B.)* Full tenant identity, needed only for a multi-team organisation. Billing stays out.
+
+## Sequencing and dependencies
+
+Item numbers are IDs, not an order. This is the order they have to land in.
+
+| Item | Needs first | Notes |
+|---|---|---|
+| 1 retries, 2 reload, 4 TLS, 5 observability, 6 CEL metadata | nothing | Independent; can run in parallel with item 15(a). |
+| 15(a) interface hardening | nothing | The gate for everything that stores state. Pure refactor behind the memory implementations, so it ships without changing behaviour. |
+| 15(b) Postgres backend | 15(a) | Includes the store-locality rule (P1). |
+| 3 usage accounting, limits, budgets | 15(a), 15(b) | Counting and limits can start in memory on 15(a); budgets that survive restarts need 15(b). |
+| 12 key management (database mode) | 15(b), 2 | File mode needs nothing. Needs the answer on whether a reload clobbers (open question 10). |
+| 22 team scope, 25 identity header | 3, 12 | 25 also needs 4 so the fronting proxy's address can be trusted. |
+| 21 adaptive reporting | 3, 5, 15(b) | Outcomes need the response headers and counters from 3 and 5. |
+| 20 external hook | 6 | Shares the request-context work from 6. |
+| 19 MCP tool gateway | 3, 20 | Needs per-key scoping and the hook model. |
+| 8 response cache | 15(a) | Memory first; Valkey (15(c)) when volume needs it. |
+| 9 sensitivity routing | 20 helpful, not required | The built-in pattern detector stands alone; a local classifier model fits better after the hook exists. |
+| 7 embeddings and rerank, 10, 11, 13 | nothing | Independent. |
+| 23 live adaptive routing | 21 | Only if reporting shows a signal worth acting on. |
+| 18 read/write dashboard | 12 | Database-owned data only. |
 
 ## Reopened items: where they landed
 
@@ -96,12 +116,12 @@ Item numbers are stable IDs, not a ranking; the order inside each section is a r
 
 | Reopened item | Placement | Why there |
 |---|---|---|
-| Teams and tenant identity | Group label in **Now** (item 3); team scope in **Next** (22); orgs/SSO/SCIM parked (24) | The label costs almost nothing and fits in YAML. Teams need writable keys first. Orgs and SSO need a database or an IdP and only matter for the multi-team audience. |
+| Teams and tenant identity | Group label in **Now** (item 3); team scope in **Next** (22); orgs/SSO/SCIM parked (24) | The label costs almost nothing and fits in YAML. Teams need database-mode keys first. Orgs and SSO need a database or an IdP and only matter for the multi-team audience. |
 | Extension mechanism | External HTTP hook in **Next** (20); Wasm not planned | One hook covers custom guardrails and auth for far less than a plugin runtime, and its P1 rule is easy to state and test. |
 | Adaptive routing | Reporting-only in **Next** (21); live in **Later** (23) | Reporting needs no new infrastructure and reveals whether live adaptation is worth the risk. |
 | MCP tool gateway | Proxy-only in **Next** (19); REST-to-MCP not planned | Largest new surface and the hardest P1 interaction. It should wait for key scoping and the hook model. |
 
-Still undecided: where outcome data and usage counts persist (open question 3), and whether the audience justifies item 24.
+Where usage counts and outcome data persist is settled in item 15 (Postgres first; open question 3 only confirms the order). Item 24 stays parked.
 
 ## Parked (undecided, not in scope for now)
 
@@ -126,7 +146,6 @@ No decision either way. Revisit when the open questions below are answered.
 ## Housekeeping found along the way
 
 - **"No database" is advertised as a strength in other docs.** The README ("Small to run... all state in memory"), `comparisons/README.md` ("built for ... no database") and the "Choose marv if" sections, and the market survey's differentiator list all say so. That wording will become wrong as item 15 lands. Reword it to "runs without a database, and uses one for durable features" when the first backend ships.
-
 - **The comparison pages disagree with the market survey on two products.** The survey says TensorZero archived its repo in June 2026 and Portkey was acquired by Palo Alto Networks in spring 2026. [`comparisons/README.md`](comparisons/README.md) still presents TensorZero as an active "stronger gateway" and Portkey as a live product. Verify both and fix whichever is stale before anyone relies on them.
 - The README's Features list and the comparisons should be re-read after items 1 to 4 ship, since "marv does not do..." is stated in several places (`comparisons/README.md`, each page's lead).
 
@@ -136,8 +155,9 @@ No decision either way. Revisit when the open questions below are answered.
 2. ~~Is single-replica a permanent position?~~ **Decided for now:** yes. Item 16 is parked, and per-replica accounting is the design. Revisit only if B's users hit a single-replica limit. Keeping a pluggable state interface (the `internal/store` interface already exists) leaves the door open.
 3. **Postgres first, or Valkey first?** *Proposed, not yet confirmed:* Postgres first (item 15(b)), now stronger since the in-memory design was an MVP shortcut. A single replica needs durability, not sharing, and Postgres also holds keys, the ledger and audit, which Valkey is poor at. Add Valkey when multi-replica or cache volume demands it. Reverse the order only if you expect to run several replicas soon.
 4. **How much is cloud-provider breadth worth?** It is the biggest single item and is only justified if users actually need Bedrock or Vertex.
-5. **Adaptive routing:** what counts as an outcome, and is a reporting-only first step enough?
-6. **Teams:** keys with a group label, or a real scope above keys?
-7. **Extension hooks:** is an external HTTP hook enough, or is in-process Wasm needed?
-8. **MCP gateway:** proxy only, or REST-to-MCP conversion as well?
+5. **Adaptive routing** *(answer when item 21 starts)*: what counts as an outcome, and is a reporting-only first step enough?
+6. ~~Teams: group label or a scope above keys?~~ **Settled by placement:** the label is Now (item 3), a real team scope is Next (item 22).
+7. **Extension hooks** *(answer when item 20 has real users)*: is an external HTTP hook enough, or is in-process Wasm needed?
+8. **MCP gateway** *(answer when item 19 starts)*: proxy only, or REST-to-MCP conversion as well? Current plan is proxy only.
 9. **Key ownership:** the file always wins at boot (decided). Should mixed state be a validation error, or is clobbering with a logged diff acceptable? Is anything beyond keys, groups, budgets and teams database-owned?
+10. **Reload and database-mode keys.** The file wins at boot. Does a live reload (item 2, SIGHUP or admin endpoint) count as a boot? *Suggested:* no. A reload applies file-owned config only (providers, virtual models, routing rules) and leaves database-owned keys alone, so a routine reload never destroys keys. Needs a decision before item 12.
