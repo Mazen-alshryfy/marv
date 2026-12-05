@@ -651,3 +651,119 @@ func TestResponsesStateObserver(t *testing.T) {
 		t.Fatalf("a response that reported no size has size %d", st.Tokens)
 	}
 }
+
+// pinnedCounts reads marv_response_state_pinned_requests_total by state_pin.
+func (h *stateHarness) pinnedCounts() map[string]float64 {
+	h.t.Helper()
+	mfs, err := h.tel.Registry().Gather()
+	if err != nil {
+		h.t.Fatalf("gather: %v", err)
+	}
+	out := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() != "marv_response_state_pinned_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "state_pin" {
+					out[lp.GetValue()] = m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return out
+}
+
+// The pinned-requests counter follows real requests: one count per request steered by
+// state, under the same label as its decision record, including a request that was
+// refused or blocked before any upstream was tried; and nothing for an unpinned request.
+func TestResponsesStatePinnedRequestsCounter(t *testing.T) {
+	h := newStateHarness(t)
+	want := map[string]float64{}
+	check := func(step string) {
+		t.Helper()
+		got := h.pinnedCounts()
+		if len(got) != len(want) {
+			t.Fatalf("%s: counter = %v, want %v", step, got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("%s: counter = %v, want %v", step, got, want)
+			}
+		}
+	}
+
+	// First turns create state; nothing steers them.
+	onMulti := h.post("vk-a", `{"model":"multi/m","input":"hi"}`)
+	h.multi.down.Store(true)
+	onOther := h.post("vk-a", `{"model":"virtual/auto","input":"hi"}`)
+	h.multi.down.Store(false)
+	if onMulti.status != http.StatusOK || onOther.model != "other/m" {
+		t.Fatalf("first turns: %d, %d model=%q", onMulti.status, onOther.status, onOther.model)
+	}
+	check("first turns")
+
+	// A follow-up on the concrete model is sent with the key that created the state.
+	if a := h.post("vk-a", fmt.Sprintf(`{"model":"multi/m","input":"more","previous_response_id":%q}`, onMulti.id)); a.status != http.StatusOK {
+		t.Fatalf("key-pinned follow-up: %d %s", a.status, a.body)
+	}
+	if pin := h.lastRecord().StatePin; pin != telemetry.StatePinKey {
+		t.Fatalf("key-pinned follow-up: state_pin = %q", pin)
+	}
+	want[telemetry.StatePinKey]++
+	check("key-pinned follow-up")
+
+	// A follow-up through the virtual model goes to the target holding the state.
+	follow := fmt.Sprintf(`"input":"more","previous_response_id":%q}`, onOther.id)
+	if a := h.post("vk-a", `{"model":"virtual/auto",`+follow); a.status != http.StatusOK || a.model != "other/m" {
+		t.Fatalf("target-pinned follow-up: %d model=%q", a.status, a.model)
+	}
+	viaVM := h.lastRecord().StatePin
+	if viaVM != telemetry.StatePinTarget && viaVM != telemetry.StatePinTargetKey {
+		t.Fatalf("target-pinned follow-up: state_pin = %q", viaVM)
+	}
+	want[viaVM]++
+	check("target-pinned follow-up")
+
+	// Refused by routing (local-only, and the state is on a non-local target): still
+	// steered by the state, and counted.
+	if a := h.post("vk-a", `{"model":"virtual/auto:local-only",`+follow); a.status != http.StatusForbidden {
+		t.Fatalf("local-only follow-up: %d %s", a.status, a.body)
+	}
+	if pin := h.lastRecord().StatePin; pin != telemetry.StatePinTarget {
+		t.Fatalf("refused follow-up: state_pin = %q, want target", pin)
+	}
+	want[telemetry.StatePinTarget]++
+	check("refused follow-up")
+
+	// Blocked by the circuit breaker before any upstream is tried: fail the target until
+	// its breaker opens, then the next follow-up reaches no upstream and is still counted.
+	h.other.down.Store(true)
+	blocked := false
+	for i := 0; i < 20 && !blocked; i++ {
+		before := h.other.hits()
+		a := h.post("vk-a", `{"model":"virtual/auto",`+follow)
+		if a.status < 500 {
+			t.Fatalf("follow-up with the target down: %d %s", a.status, a.body)
+		}
+		pin := h.lastRecord().StatePin
+		if pin == "" {
+			t.Fatalf("attempt %d: a follow-up with the target down lost its state_pin", i)
+		}
+		want[pin]++
+		blocked = h.other.hits() == before
+		if blocked && pin != telemetry.StatePinTarget {
+			t.Fatalf("breaker-blocked follow-up: state_pin = %q, want target (no key was chosen)", pin)
+		}
+	}
+	if !blocked {
+		t.Fatalf("the target's circuit breaker never opened")
+	}
+	check("breaker-blocked follow-up")
+
+	// A request that names no state is never counted.
+	h.other.down.Store(false)
+	h.post("vk-a", `{"model":"multi/m","input":"fresh"}`)
+	check("unpinned request")
+}

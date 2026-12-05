@@ -123,7 +123,8 @@ func TestSanitizeDebugBodyBase64UTF8AndLocalOnly(t *testing.T) {
 
 func TestCollectorCountsStatePinnedRequests(t *testing.T) {
 	col := New(config.TelemetryConfig{RingBufferMaxBytes: 4096}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
-	for _, pin := range []string{"", "key", "target", "target+key", "key", ""} {
+	// An unpinned request and a value that is not one of the StatePin* constants add nothing.
+	for _, pin := range []string{"", StatePinKey, StatePinTarget, StatePinTargetKey, "key", "", "resp_abc123", "Key"} {
 		col.RecordDecision(DecisionRecord{VirtualKeyID: "k1", RouteModel: "cloud/m", StatusCode: 200, StatePin: pin})
 	}
 
@@ -146,7 +147,7 @@ func TestCollectorCountsStatePinnedRequests(t *testing.T) {
 	}
 	want := map[string]float64{"key": 2, "target": 1, "target+key": 1}
 	if len(got) != len(want) {
-		t.Fatalf("series = %v, want %v (an unpinned request adds no series)", got, want)
+		t.Fatalf("series = %v, want %v (an unpinned request or an unknown value adds no series)", got, want)
 	}
 	for pin, n := range want {
 		if got[pin] != n {

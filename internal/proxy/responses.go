@@ -14,6 +14,7 @@ import (
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/store"
+	"github.com/mwpastore/marv/internal/telemetry"
 	"github.com/mwpastore/marv/internal/tokenest"
 )
 
@@ -128,11 +129,11 @@ func responsesRouteError(ins tokenest.Inspection, dec *router.Decision) (int, st
 func statePinLabel(target, key bool) string {
 	switch {
 	case target && key:
-		return "target+key"
+		return telemetry.StatePinTargetKey
 	case target:
-		return "target"
+		return telemetry.StatePinTarget
 	case key:
-		return "key"
+		return telemetry.StatePinKey
 	}
 	return ""
 }

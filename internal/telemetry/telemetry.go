@@ -45,9 +45,10 @@ type DecisionRecord struct {
 	LocalOnly        bool      `json:"local_only"`
 	MatchedRule      string    `json:"matched_rule,omitempty"`
 	UsedTopCatchAll  bool      `json:"used_top_catch_all,omitempty"`
-	// StatePin says how upstream-held Responses API state steered the request: "target"
-	// (sent straight to the target holding it instead of through a virtual model),
-	// "key" (sent with the provider key that created it), or "target+key".
+	// StatePin says how upstream-held Responses API state steered the request: one of
+	// the StatePin* values, or "" when it did not. It is set as soon as the state decides
+	// something, so it is present on a request that was then refused or never reached an
+	// upstream, and it is never weakened by a later candidate.
 	StatePin          string        `json:"state_pin,omitempty"`
 	VirtualPath       []string      `json:"virtual_path,omitempty"`
 	PrunedClasses     []PrunedClass `json:"pruned_classes,omitempty"`
@@ -202,6 +203,14 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 }
 
 // Collector aggregates slog structured logs, the byte-capped ring buffer, and Prometheus metrics.
+// The values of DecisionRecord.StatePin, which are also the `state_pin` label values of
+// marv_response_state_pinned_requests_total.
+const (
+	StatePinTarget    = "target"     // routed to the target holding the state instead of through a virtual model
+	StatePinKey       = "key"        // sent with the provider key that created the state
+	StatePinTargetKey = "target+key" // both
+)
+
 type Collector struct {
 	cfg        config.TelemetryConfig
 	logger     *slog.Logger
@@ -279,7 +288,7 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		Help: "POST /v1/messages/count_tokens requests by where the answer came from (upstream or marv's estimate) and why.",
 	}, []string{"source", "reason"})
 
-	// state_pin takes only the few values statePinLabel produces (key, target, target+key).
+	// state_pin takes only the StatePin* values: RecordDecision counts nothing else.
 	statePin := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "marv_response_state_pinned_requests_total",
 		Help: "Responses API requests steered by upstream-held state marv knew about, by state_pin: key (sent with the provider key holding it), target (sent to the target holding it instead of through the requested virtual model) or target+key.",
@@ -427,7 +436,9 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		}
 	}
 	c.tokens.record(&rec)
-	if rec.StatePin != "" {
+	// Only the known values become label values, so a caller cannot grow the series.
+	switch rec.StatePin {
+	case StatePinTarget, StatePinKey, StatePinTargetKey:
 		c.statePin.WithLabelValues(rec.StatePin).Inc()
 	}
 	if rec.ClassifierModel != "" {

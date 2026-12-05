@@ -362,6 +362,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		RequestBodyDebug: s.telemetry.SanitizeDebugBody(body, redactDebug, auth.VirtualKey.DebugLogging),
 	}
 	syncDecisionToRecord(&rec, dec)
+	// Known as soon as routing has answered, so a request that is refused, or blocked by
+	// a circuit breaker before any upstream is tried, is still recorded as steered by state.
+	if dec != nil && dec.StateTarget != "" {
+		rec.StatePin = statePinLabel(true, false)
+	}
 
 	if routeErr != nil {
 		status := mapRoutingErrorStatus(routeErr)
@@ -613,7 +618,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				maxKeyTries = 1
 			}
 		}
-		rec.StatePin = statePinLabel(dec.StateTarget != "", keyPinned)
+		// Only ever strengthened: a later candidate that pins no key does not erase a
+		// pin an earlier one applied.
+		if keyPinned {
+			rec.StatePin = statePinLabel(dec.StateTarget != "", true)
+		}
 
 		candOutcome := router.OutcomeNeutral
 		candFailReason := ""
