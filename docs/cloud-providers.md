@@ -10,21 +10,28 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 providers:
   <name>:                          # anthropic | openai | openrouter | typesafe | any other ID
     endpoint:
-      base_url: <url>              # default from the name for the four above; required otherwise
-      dialects: [<dialect>]        # openai | anthropic | typesafe, primary first
-                                   # default: [openai]; anthropic -> [anthropic]; typesafe -> [typesafe]
-      dialect_base_urls: {anthropic: <url>}   # relocate a non-primary dialect
-      dialect_auth: {anthropic: bearer}       # bearer | x-api-key | both
-    local: false                   # default false
-    keys: [<secret>, ...]          # zero or more; ${env.VAR} expands; omit for keyless
-    passthrough: [<glob>, ...]     # upstream IDs exposed to clients as <name>/<id>
-    aliases:                       # ordered, first match wins
+      base_url: <url>              # default from the name for the four above (table below);
+                                   # required otherwise; a trailing / or /v1 is dropped
+      dialects: [<dialect>, ...]   # openai | anthropic | typesafe, primary first, no duplicates
+                                   # default [openai]; name anthropic -> [anthropic];
+                                   # name typesafe or engine ollaya -> [typesafe]
+                                   # typesafe cannot be combined with another dialect
+      dialect_base_urls:           # default none: every dialect uses base_url
+        <non-primary dialect>: <url>
+      dialect_auth:                # bearer | x-api-key | both; default inferred per dialect:
+        <dialect>: <style>         # openai -> bearer; anthropic -> x-api-key, or both when
+                                   # the primary dialect is not anthropic
+    local: false                   # default false (cloud)
+    keys: [<secret>, ...]          # default none (keyless); several rotate; ${env.VAR} expands
+    discover_interval: 30s         # default 30s: how often the model list and health are polled
+    passthrough: [<glob>, ...]     # default none: no upstream model is exposed to clients
+    aliases:                       # default none; ordered, first match wins
       - {match: <glob>, as: <name>}
     default_capabilities: {...}    # for every model of the provider; see capabilities.md
     models:
       <upstream-id or alias>:
         capabilities: {...}        # per-model overrides; see capabilities.md
-    embedded_capabilities: true    # false disables the built-in capability table
+    embedded_capabilities: true    # default true; false disables the built-in capability table
 ```
 
 ## Providers

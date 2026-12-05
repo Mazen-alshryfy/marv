@@ -10,32 +10,37 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 # Declared at provider or model level; every field is optional (unset = unknown = fail open)
 providers:
   <name>:
-    embedded_capabilities: true    # false disables the built-in table for this provider
+    embedded_capabilities: true    # default true; false disables the built-in table for this provider
     default_capabilities: &caps
       vision: <bool>
       tools: <bool>
       structured_outputs: <bool>
-      reasoning: <bool>
+      reasoning: <bool>            # "supports thinking at all"
       thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
+                                   # non-empty, with at least one level other than none;
+                                   # unset: translation assumes low, medium, high
       context_window: <tokens>
       max_input_tokens: <tokens>
       max_output_tokens: <tokens>
-      # request forms: shape translated requests only, never reject
+      # request forms: shape translated requests only, never reject; unset: model-name rule
       thinking_form: adaptive | manual | none
       sampling_params: <bool>
       output_limit_field: max_tokens | max_completion_tokens
       # Responses API
-      responses_api: <bool>
-      hosted_tools: [<tool type>, ...]
+      responses_api: <bool>        # unset: marv tries the route and remembers a 404/405
+      hosted_tools: [<tool type>, ...]   # any type but function and custom; [] = none,
+                                         # unset = unknown (upstream decides)
     models:
       <id or alias>:
-        capabilities: *caps        # wins over discovery
+        capabilities: *caps        # wins over everything else
 
 virtual_providers:
   <ns>:
     models:
       <name>:
-        capabilities_from: <class | catch_all | provider/model>
+        capabilities_from: <ref>   # simple: <provider>/<model>, default route.target
+                                   # complex: <class> | catch_all | <provider>/<model>,
+                                   # default none
         capabilities: *caps
 ```
 
@@ -98,7 +103,7 @@ What each source can supply:
 
 - **Per model or provider:** set the field in config (above). Per-model config wins over everything.
 - **`embedded_capabilities: false`** on a provider turns the table off for it, the right move for fine-tunes served under their base model's name.
-- **Virtual models** may carry a `capabilities` block and, if complex, `capabilities_from`. See [virtual-models.md](virtual-models.md#capabilities-of-a-virtual-model). Setting any token limit there drops inherited table token limits as a set, narrowing `context_window` below an inherited `max_input_tokens` drops the stale `max_input_tokens`, and an override that exceeds an inherited limit logs a deduplicated warning.
+- **Virtual models** may carry a `capabilities` block and `capabilities_from` (a simple model inherits from `route.target` unless it names another `<provider>/<model>`; a complex model inherits only when it names a class, `catch_all` or a `<provider>/<model>`). See [virtual-models.md](virtual-models.md#capabilities-of-a-virtual-model). Setting any token limit there drops inherited table token limits as a set, narrowing `context_window` below an inherited `max_input_tokens` drops the stale `max_input_tokens`, and an override that exceeds an inherited limit logs a deduplicated warning.
 - **Request forms** (`thinking_form`, `sampling_params`, `output_limit_field`) only shape *translated* requests: they never reject one and never touch same-dialect passthrough. Unset keeps the name-based rule (adaptive thinking on Claude 4.6 and later, Fable and Mythos; `temperature`/`top_p` dropped for Claude Opus 4.7 and later and every Claude 5 model; `max_completion_tokens` for `o`-series and `gpt-5`), which a deployment name, gateway alias or private fine-tune would not match.
 
 ## Thinking levels

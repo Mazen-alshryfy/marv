@@ -11,33 +11,37 @@ sessions:
   enabled: false                   # default false: sticky sessions are opt-in
   ttl: 45m
   max_entries: 10000
-  escalation_policy: high_water_mark   # | reclassify_on_trigger
+  escalation_policy: high_water_mark   # high_water_mark (default) | reclassify_on_trigger
 
 circuit_breakers:
-  default: &policy
+  default:                         # every value shown is the default
     ttft_threshold: 5s
     ttft_per_1k_tokens: 500ms
     slot_utilization_open: 0.90    # llama.cpp slots busy / total
     slot_utilization_close: 0.70
     queue_depth_open: 8            # vLLM / Ollaya requests waiting; 0 disables
-    queue_depth_close: 4           # default open / 2
+    queue_depth_close: 4           # default open / 2; must be < open
     consecutive_errors: 3
     cooldown: 30s
-  pools:
-    <gpu_pool name>: *policy       # overlays the default for providers with that gpu_pool
+  pools:                           # default none
+    <gpu_pool name>:               # any subset of the keys above, for providers with that gpu_pool;
+      queue_depth_open: 0          # each key set here overrides the default, the rest inherit
+                                   # (a pool that sets only queue_depth_open gets half of it as close)
 
 server:
-  timeouts:
+  timeouts:                        # every value shown is the default
     ttft: 30s                      # first upstream SSE event, streaming requests
     ttft_per_1k_tokens: 500ms      # extra allowance per 1k estimated input tokens
     stream_idle: 60s
     non_stream: 10m
     dial: 5s
+    health_check: 3s
 
 providers:
   <name>:
-    gpu_pool: <name>
-    discover_interval: 30s         # queue/slot readings stay valid for 2x this plus the probe timeout
+    gpu_pool: <name>               # default none: the provider has its own breaker scope
+    discover_interval: 30s         # default 30s; queue/slot readings stay valid for 2x this
+                                   # plus the probe timeout
 ```
 
 ## Sticky sessions and escalation

@@ -14,9 +14,9 @@ virtual_keys:
 
 providers:
   <name>:
-    passthrough: [<glob>, ...]     # what a cloud provider exposes
-    discover: true                 # what a local provider exposes
-    aliases: [...]
+    passthrough: [<glob>, ...]     # default none: what a provider exposes
+    discover: true                 # default false; local providers: expose everything listed
+    aliases: [...]                 # an aliased model is listed under its alias
 
 virtual_providers:
   <ns>:

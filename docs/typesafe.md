@@ -13,10 +13,12 @@ providers:
       dialects: [typesafe]         # cannot be combined with other dialects
       base_url: https://api.typesafe.ai
     keys: [<secret>]
-    passthrough: [<glob>]          # models clients may send to /v1/systemone; discovery also lists them
+    passthrough: [<glob>]          # default none: models clients may send to /v1/systemone
+                                   # (not needed for a classifier target)
 
   "ollaya[<instance>]":            # self-hosted TypeSafe-wire server
     local: true
+    discover: true                 # default false; exposes every installed model to clients
     endpoint:
       engine: ollaya               # implies dialects: [typesafe]; default port 11435
       base_url: http://<host>:11435
@@ -29,7 +31,10 @@ virtual_providers:
           target: <typesafe provider>/<model>
 
 circuit_breakers:
-  default: {queue_depth_open: 8, queue_depth_close: 4}   # Ollaya queue depth feeds these
+  default: {queue_depth_open: 8, queue_depth_close: 4}   # defaults; Ollaya queue depth feeds these
+
+server:
+  response_model_mode: requested   # requested (default) | upstream: the answer's "model"
 ```
 
 ```yaml
@@ -48,7 +53,7 @@ One `choice` question. The prompt excerpt is the content; each surviving class i
 
 ## Passthrough (`POST /v1/systemone`)
 
-List a model in the provider's `passthrough` (or leave discovery on) and clients can send TypeSafe requests to marv with `model: typesafe/jev-latest`. The body is relayed unchanged apart from `model` and the upstream key, with virtual keys, key rotation, breakers, metrics (including token usage) and the decision log as for any request. There is no streaming and no classifier call, and with `response_model_mode: requested` (the default) the answer's `model` is the name the client sent.
+List a model in the provider's `passthrough` (or, for a `local: true` provider such as Ollaya, set `discover: true`) and clients can send TypeSafe requests to marv with `model: typesafe/jev-latest`. The body is relayed unchanged apart from `model` and the upstream key, with virtual keys, key rotation, breakers, metrics (including token usage) and the decision log as for any request. There is no streaming and no classifier call, and with `response_model_mode: requested` (the default) the answer's `model` is the name the client sent.
 
 ## Translated for chat models, one way
 
