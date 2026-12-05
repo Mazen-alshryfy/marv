@@ -76,7 +76,7 @@ Adapters, one per store:
 
 | Adapter | Reads | Writes |
 |---|---|---|
-| Sessions, response states | Memory first. On a miss, ask the backend with a short timeout (default 50 ms, configurable) **only when the backend is shared (Valkey)**. Backend error or timeout is a miss. | Memory immediately; backend write is asynchronous through a bounded queue. A full queue drops the oldest write and counts it. |
+| Sessions, response states | Memory first. On a miss, ask the backend with a short timeout (default 50 ms, configurable) **only when the backend is shared (Valkey)**. Backend error or timeout is a miss. | Memory immediately; backend write is asynchronous through a bounded queue. A full queue drops the oldest write and counts it (decided). |
 | Drains | Memory only, always. | `Put` and `Delete` update memory synchronously (so the breaker lock is never held across I/O) and enqueue the backend write on a single writer goroutine. |
 | Overrides | `Load` from memory. | `Replace` writes the backend **first** and updates memory only on success. |
 
@@ -100,6 +100,8 @@ One table, implemented only in the adapters.
 | Overrides | n/a (memory only) | **Returns an error to the admin caller**; nothing applied. | Same `state.on_unavailable` setting. |
 
 Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly is skipped for a cooldown rather than retried on every request.
+
+**Overflow policy (decided): drop the oldest write.** For sessions and response states a dropped write only loses a pin, which is a miss later. **Drains need extra care:** a dropped `Remove` would let a drain that an operator lifted reappear after a restart and block a healthy target, and a dropped `Save` would lose a drain. Suggested mitigation, not yet decided: the drain writer queues the *latest state per target* (a map, not a FIFO), so it is bounded by the number of distinct targets and a newer write replaces an older one for the same target instead of overflowing, and it also writes the full drain set at a fixed interval (for example every 60 s) so any lost write self-heals. Overrides do not use a queue at all: `Replace` is synchronous and returns an error.
 
 **Privacy (P1).** The four stores hold routing metadata only: target IDs, class names, floors, key fingerprints (never keys), drain reasons. They carry no prompts or responses, so they may live in a non-local Postgres or Valkey under the store-locality rule in the roadmap. Required tests: (1) a session pin naming a non-local target is refused for a `:local-only` request, even if the backend returned it; (2) a response-state target outside the requested model's route tree is not honoured; (3) a backend failure never makes a `:local-only` request route to a non-local target.
 
@@ -139,6 +141,6 @@ No new dependency, so WI-09 is where the Postgres driver and migrations first ap
 ## 10. Open questions
 
 1. Is a 50 ms read-through timeout the right default, and should it be per store?
-2. Writer queue overflow: drop oldest (proposed) or block the producer? Blocking is unacceptable on the request path; for drains and overrides, which are admin-rate, is dropping acceptable at all, or should the queue be unbounded?
+2. ~~Writer queue overflow.~~ **Decided:** drop the oldest queued write and count it (`marv_store_queue_dropped_total{store}`); never block the producer. See the drain caveat in section 5.
 3. Should `state.on_unavailable` be one setting or per store?
 4. Is persisting sessions worth the extra rows (and the churn from a write per turn), given a 45-minute TTL?
