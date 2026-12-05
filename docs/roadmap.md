@@ -25,6 +25,42 @@ P1, P3 and P4 are marv's differentiators from the survey; P2 is an engineering d
 
 What B changes against A: writable key management (12), team scope (22) and the identity header (25) stay in Next instead of being demoted; persistence (15) moves up because budgets must survive restarts; orgs/SSO/SCIM (24), multi-replica (16) and Bedrock/Vertex (14) are parked.
 
+## Index: everything on the roadmap
+
+One row per item. Item numbers are stable IDs. "Work items" refers to [work-items-now.md](work-items-now.md); the store design is in [design/store-interfaces.md](design/store-interfaces.md).
+
+| # | Item | Bucket | Work items | Status |
+|---|---|---|---|---|
+| 1 | Same-target retries with backoff and `Retry-After` | Now | WI-01 (M) | Scoped |
+| 2 | Config validate-then-activate reload (everything but providers) | Now | WI-02 (M) | Scoped |
+| 3 | Usage accounting, per-key limits, budgets, `group` label | Now | WI-10, WI-11, WI-12, WI-13 | Scoped |
+| 4 | TLS on the listeners and upstream TLS settings | Now | WI-03 (S), WI-04 (M) | Scoped |
+| 5 | Attempt headers, GenAI-convention metrics | Now | WI-05 (S), WI-06 (M) | Scoped |
+| 6 | Request-body fields in CEL rules | Now (trigger-based) | WI-07 (S) | Unscheduled |
+| 15 | State backends: store interfaces, Postgres, then Valkey | Now (a, b), Next (c) | WI-08 (M), WI-09 (L); design done | Scoped, designed |
+| 7 | `/v1/embeddings` and `/v1/rerank` | Next | none yet | Verified, not scoped |
+| 8 | Opt-in exact-match response cache | Next | none yet | Verified, not scoped |
+| 9 | Sensitivity-based routing (local detectors) | Next | none yet | Verified, not scoped |
+| 10 | Cost- and latency-aware selection | Next | none yet (shares WI-11) | Verified, not scoped |
+| 11 | Breaker failure-rate threshold | Next | none yet | Verified, not scoped |
+| 12 | Key management: file or database mode, `key_hash`, `marv keys import/export` | Next | none yet | Decided, not scoped |
+| 13 | Azure OpenAI auth style | Next | none yet | Verified, not scoped |
+| 19 | MCP tool gateway, proxy-only | Next | none yet | Verified, not scoped |
+| 20 | External HTTP hook, pre-routing first | Next | none yet | Verified, not scoped |
+| 21 | Adaptive routing, reporting-only | Next | none yet | Verified, not scoped |
+| 22 | Team scope above keys | Next | none yet | Verified, not scoped |
+| 25 | Trusted identity header | Next | none yet | Verified, not scoped |
+| 17 | Semantic cache and embedding-based routing | Later | none | Low priority |
+| 18 | Read/write dashboard (database-owned data only) | Later | none | After item 12 |
+| 23 | Adaptive routing, live | Later | none | After item 21 |
+| 26 | Audio endpoints via a generic passthrough | Later | none | Check engine support first |
+| 27 | Live provider reconciliation | Later | WI-02b (L) | Unscheduled |
+| 14 | Bedrock and Vertex auth | Later, parked | none | No audience need yet |
+| 16 | Multi-replica | Later, parked | none | Single replica for now |
+| 24 | Orgs, SSO and SCIM | Later, parked | none | Out of scope for audience B |
+
+Parked without an item number: cluster scheduling, a Kubernetes CRD control plane, the long-tail provider catalogue. Confirmed non-goals: prompt management, evaluation and fine-tuning; a hosted control plane; multi-model execution.
+
 ## What the competitors have that marv lacks, by frequency
 
 | Gap | Products with it (of 11) | Fits P1-P4? |
@@ -57,6 +93,7 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
     - **(a) Interface hardening.** Add `context.Context` and error returns, and define failure behaviour per use: limits and budgets fail open or closed by config, sticky sessions fall back to memory, and anything privacy-related fails closed (P1). Keep the memory implementations as the default and the reference for tests.
     - **(b) Postgres, the durable backend.** Virtual keys (item 12), usage ledger and budgets (item 3), route overrides and drains, audit records (the control plane's in-memory audit log, capped and lost on restart, becomes durable), and adaptive-routing outcomes (item 21). Counters stay in memory and flush in batches, so the request path never waits on the database.
     - **(c) Valkey, the shared hot-path backend.** Rate-limit and budget counters, sticky sessions, Responses-API state, breaker state and the response cache (item 8). It earns its place when there is more than one replica (item 16) or when cache volume outgrows memory; a single replica with Postgres does not need it.
+    - **Open:** whether sticky sessions are persisted at all. They expire after 45 minutes, so persistence only helps across restarts; response states, overrides, drains, keys and the ledger matter more. See [design/store-interfaces.md](design/store-interfaces.md).
     - **Store locality (P1).** Each store declares `local: true|false`, like a provider. Request or response *content* (cache bodies, payload logs) is written only to a store declared local; metadata (counts, IDs, timings) may go to any store. For a `:local-only` or `force_local_only` request, a non-local store never receives content, and an unreachable store never causes the request to be routed or served by a non-local path.
     - The snapshot-file idea is dropped: it would be a third persistence path to maintain on the way to a real database.
 
@@ -93,6 +130,7 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
 26. **Audio endpoints (speech-to-text and text-to-speech) via a generic passthrough.** A passthrough that routes on the model name and enforces `:local-only`, with no translation and no capability pruning, so adding an endpoint is cheap. Transcription is among the most privacy-sensitive workloads, which makes this the on-brand case for extra endpoints. Needs multipart parsing, because `model` is a form field. Before building, confirm which of the configured local engines actually serve these paths; the comparison pages do not say.
 23. **Adaptive routing, live.** Let observed outcomes adjust classifier or target selection. Only after item 21 shows a signal worth acting on, and outcome data lives in Postgres (item 15(b)). Must never override `:local-only`, capability pruning or an explicit rule.
 24. **Orgs, SSO and SCIM.** *(Parked: out of scope for audience B.)* Full tenant identity, needed only for a multi-team organisation. Billing stays out.
+27. **Live provider reconciliation (reload, phase 2).** *(Unscheduled; sized in [work-items-now.md](work-items-now.md) as WI-02b.)* Let a reload add, remove and change providers without a restart. The catalog's provider map is built once at startup and treated as immutable, so this needs a copy-on-write map, runtime rebuilds that keep health and cooldown state for unchanged providers, and rebuilt proxy transports. Until then, item 2 rejects any reload that changes the `providers` section and says a restart is required.
 
 ## Sequencing and dependencies
 
@@ -158,8 +196,8 @@ No decision either way. Revisit when the open questions below are answered.
 
 1. ~~Who is the audience?~~ **Decided:** scenario B, a small shared group (see [Audience](#audience)).
 2. ~~Is single-replica a permanent position?~~ **Decided for now:** yes. Item 16 is parked, and per-replica accounting is the design. Revisit only if B's users hit a single-replica limit. Keeping a pluggable state interface (the `internal/store` interface already exists) leaves the door open.
-3. **Postgres first, or Valkey first?** *Proposed, not yet confirmed:* Postgres first (item 15(b)), now stronger since the in-memory design was an MVP shortcut. A single replica needs durability, not sharing, and Postgres also holds keys, the ledger and audit, which Valkey is poor at. Add Valkey when multi-replica or cache volume demands it. Reverse the order only if you expect to run several replicas soon.
-4. **How much is cloud-provider breadth worth?** It is the biggest single item and is only justified if users actually need Bedrock or Vertex.
+3. ~~Postgres first, or Valkey first?~~ **Treated as decided:** Postgres first (WI-09), Valkey when multi-replica or cache volume needs it (15(c)). Marv fails closed at boot if a configured Postgres is unreachable. Say so if you want the order reversed.
+4. ~~How much is cloud-provider breadth worth?~~ **Parked:** item 14 waits until someone in the audience needs Bedrock or Vertex.
 5. **Adaptive routing** *(answer when item 21 starts)*: what counts as an outcome, and is a reporting-only first step enough?
 6. ~~Teams: group label or a scope above keys?~~ **Settled by placement:** the label is Now (item 3), a real team scope is Next (item 22).
 7. **Extension hooks** *(answer when item 20 has real users)*: is an external HTTP hook enough, or is in-process Wasm needed?
