@@ -25,14 +25,15 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | WI-05 | Attempt and fallback response headers | 5 | S | WI-05a (WI-01 for retry counts) |
 | WI-06 | GenAI-convention metrics | 5 | M | none |
 | WI-07 | Body fields in CEL rules | 6 | S | a rule that needs one (unscheduled) |
-| WI-08 | Store interface hardening | 15(a) | M to L, 7 to 10 days (was S) | none |
-| WI-09 | Postgres backend | 15(b) | L | WI-08 |
+| WI-08 | Store interface hardening | 15(a) | M (was S) | none |
+| WI-08b | Durable commit path in the control plane | 15(a) | M to L | WI-08 |
+| WI-09 | Postgres backend | 15(b) | L | WI-08, WI-08b |
 | WI-10 | Usage accounting and RPM/TPM limits | 3 | M | none (limits are in memory by design) |
 | WI-11 | Price schema and cost | 3, 5, 10 | S | none |
 | WI-12 | `group` label on keys | 3 | S | none |
 | WI-13 | Budgets and durable ledger | 3 | L | WI-09, WI-10, WI-11 |
 
-Totals: 5 S, 5 M, 1 M to L (WI-08), 2 L (WI-07 and WI-02b excluded as unscheduled) give roughly **43 to 85 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
+Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b excluded as unscheduled) give roughly **45 to 91 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
 
 ---
 
@@ -175,25 +176,42 @@ Totals: 5 S, 5 M, 1 M to L (WI-08), 2 L (WI-07 and WI-02b excluded as unschedule
 
 ---
 
-## WI-08. Store interface hardening (roadmap 15(a)). Size M to L (revised from S; 7 to 10 days after review)
+## WI-08. Store interface hardening (roadmap 15(a)). Size M (5 to 7 days)
 
-**Scope (revised after reading the call sites; full reasoning in [design/store-interfaces.md](design/store-interfaces.md)).** Prepare `internal/store` for durable and shared backends without changing behaviour. The original plan, a context and error return on all four interfaces, would put I/O under the circuit breaker's mutex (`DrainStore` is called inside the admission check) and push error handling into about 20 call sites. Instead: hot-path interfaces stay error-free and gain a context, a separate `Backend` interface (context and errors) is what Postgres and Valkey implement, and one adapter per store owns timeouts, error-to-miss conversion and metrics. `DrainStore` is unchanged and stays the in-memory read model; the control-plane Manager persists drains synchronously, before applying them.
-
-**Why M to L.** The call-site changes are small (about ten, and the breaker needs none), but the adapters, a shared conformance suite and a reorder of the control plane's commit sequence are new work.
+**Scope (revised after reading the call sites; full reasoning in [design/store-interfaces.md](design/store-interfaces.md)).** Prepare `internal/store` for durable and shared backends without changing behaviour. The original plan, a context and error return on all four interfaces, would put I/O under the circuit breaker's mutex (`DrainStore` is called inside the admission check) and push error handling into about 20 call sites. Instead: hot-path interfaces stay error-free and gain a context, a separate `Backend` interface (context and errors) is what Postgres and Valkey implement, and one adapter per store owns timeouts, error-to-miss conversion and metrics. `DrainStore` is unchanged and stays the in-memory read model. The control-plane changes (durable commit path, drain persistence) are WI-08b.
 
 **Acceptance criteria**
 - `SessionStore` and `ResponseStateStore` gain a context and `Approx()` (replacing `Len()`); `OverrideStore.Replace` takes a context and returns an error; `DrainStore` is unchanged. `Backend` interfaces and per-store adapters exist; the memory implementations remain and behave identically, and `NewMemory` still builds a pure-memory store.
 - `internal/store/storetest` is a conformance suite (expiry, overwrite, delete, bounds, `-race` concurrency, cancellation) run against the memory implementations now and against Postgres in WI-09.
-- The failure-policy table from the design doc is implemented in the adapters only: session and response-state backend errors become misses and dropped writes, drain and override write failures return an error to the admin caller with nothing applied (the backend write comes first), and sessions and response states use a bounded drop-oldest writer. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
-- **Drain persistence** is synchronous, through the Manager: `Drain`, `Undrain` and rollback's `ClearDrains` write `DrainBackend` under a dedicated `persistMu`, not under `m.mu`, and apply to the breaker only after the write succeeds. At boot, unexpired drains are reinstated with a new `CircuitBreaker.RestoreDrain` that keeps their original timestamps, before the listeners start. Tests: a failed `Save` applies nothing; undrain then restart never resurrects the drain; a drain survives restart with its original expiry; an expired drain is not restored; `State()` is not blocked while a slow `Save` is in flight. `PurgeExpired` runs at boot and hourly.
-- The control plane commits overrides durably **before** applying them to the router and catalog, and restores the previous set if the swap then fails (design section 4).
+- Session and response-state backend errors become misses and dropped writes; both use a bounded drop-oldest writer. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
 - Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
 - The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.
 - Asynchronous writes use a context detached from the request, with their own timeout, so a client disconnect cannot cancel a persistence write (`rememberResponsesState` runs after the response is relayed and does a get-then-set).
 - A benchmark shows the adapters add no meaningful overhead on the memory-only path (no hard threshold until measured).
 - No new dependency.
 
-**Why first.** It gates WI-09, WI-10 (durably), and WI-13.
+**Why M.** About a dozen mechanical call-site changes plus the adapters, the conformance suite and the fault-injection tests.
+
+**Why first.** It gates WI-08b, WI-09, and WI-13.
+
+---
+
+## WI-08b. Durable commit path in the control plane (roadmap 15(a)). Size M to L (6 to 9 days)
+
+**Scope.** Restructure `internal/control/manager.go` so every durable mutation commits through one function, writes the backend without holding `m.mu`, and cannot leave memory and the backend disagreeing. Design in [design/store-interfaces.md](design/store-interfaces.md), sections 4 and 5. Behaviour with the memory backend is unchanged, apart from `State()` no longer mutating.
+
+**Acceptance criteria**
+- `Router.SwapConfig` is split into `PrepareConfig` (validate and compile, no side effects) and `CommitConfig` (publish; cannot fail); `SwapConfig` remains as both. `Catalog.ApplyConfig` and the in-memory override replace stay infallible.
+- `UpdateRoute`, `Rollback`, the expiry purge, `Drain` and `Undrain` all commit through one function under `persistMu`. Lock order is `persistMu`, then `m.mu`; `m.mu` is never held across I/O; for `UpdateRoute`, `persistMu` is taken only after the unlocked upstream verification.
+- **Overrides:** the backend write comes after prepare and before any in-memory change. A failed write returns an error with nothing applied, and a fault-injection test proves memory, catalog and router are all unchanged. No compensating write exists.
+- **Drains** (section 5 of the design): `Drain`, `Undrain` and rollback's `ClearDrains` write `DrainBackend` before applying to the breaker. At boot, unexpired drains are reinstated by a new `CircuitBreaker.RestoreDrain` that keeps their original timestamps, before the listeners start. `PurgeExpired` runs at boot and hourly. Tests: a failed `Save` applies nothing; undrain then restart never resurrects the drain; a drain survives restart with its original expiry; an expired drain is not restored.
+- **Expiry:** applied in memory first, then persisted best-effort with a latest-wins retry; an expired override is never kept live because a write failed, and boot ignores expired rows.
+- **`State()` is read-only:** it filters expired overrides from its view and never purges or writes. A test with a hung backend shows `State()` returns promptly while a mutation is stuck on a slow write.
+- **Boot:** overrides load from the backend, expired and no-longer-applicable ones are dropped with an audit entry and `marv_overrides_dropped_total{reason}`, the rest are applied through prepare and commit, and the cleaned set is written back.
+- **Rollback with `clear_drains`:** each durable step is applied in memory right after its own write succeeds; a later failure returns an error that states what was and was not applied, and memory and backend agree at every point.
+- `-race` tests run concurrent `UpdateRoute`, `Drain`, `Rollback` and expiry against a `FaultyBackend`.
+
+**Open.** The three choices flagged in design section 4 (expiry policy, read-only `State()`, dropping stale overrides at boot). Review finding R1 (reload through the Manager) uses the same commit function and should be designed with this item; it is not included here.
 
 ---
 
@@ -279,12 +297,12 @@ Four lanes can run in parallel; the order inside a lane matters.
 |---|---|---|
 | Reliability | WI-01, then WI-05 | WI-05 is only meaningful once retries exist. |
 | Operations | WI-02, then WI-03, then WI-04 | WI-03's certificate reload uses WI-02's reload path. WI-04 can start earlier. |
-| State | WI-08, then WI-09, then WI-13 | WI-08 is the gate for everything durable. |
+| State | WI-08, then WI-08b, then WI-09, then WI-13 | WI-08 is the gate for everything durable; WI-08b changes how the control plane commits and must land before the Postgres backend is used. |
 | Accounting | WI-11 and WI-12 first (S each), then WI-10, then WI-13 | WI-10 only needs memory, so it can start before WI-09 lands. |
 
 WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unscheduled until a rule needs it.
 
-**A reasonable first slice (about 2 to 3 weeks):** WI-11, WI-12 and WI-03 (S each) alongside WI-08 (M), each independent and low-risk, followed by WI-01 and WI-02. That clears the interface gate and ships two visible features without touching Postgres.
+**A reasonable first slice (about 2 to 3 weeks):** WI-11, WI-12 and WI-03 (S each) alongside WI-08 (M) and then WI-08b, each independent and low-risk, followed by WI-01 and WI-02. That clears the interface gate and ships two visible features without touching Postgres.
 
 ## Open items that affect these
 
@@ -292,4 +310,4 @@ WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unschedule
 - WI-04: whether upstream TLS settings can be rebuilt live, or stay restart-required.
 - WI-09: migration tool and Postgres driver choice, (`/readyz` during an outage is decided: it stays ready).
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
-- Design findings R1 to R5 from the independent review are open and affect WI-02, WI-08 and WI-09; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings-awaiting-decision).
+- Design findings R1 to R5 from the independent review are open and affect WI-02, WI-08, WI-08b and WI-09; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings-awaiting-decision).

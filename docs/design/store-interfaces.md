@@ -84,11 +84,47 @@ Adapters, one per store:
 
 A single-replica deployment with Postgres never needs the read-through path: memory is the full working set, loaded at boot, and the backend is only a durable copy. Read-through is the Valkey and multi-replica case, so it can be added later without changing the call sites.
 
-## 4. Commit order in the control plane
+## 4. Commit path in the control plane (proposed; resolves review finding R3)
 
-`control/manager.go` currently does: validate, `catalog.ApplyConfig`, `router.SwapConfig`, then `overrides.Replace`. With a durable `Replace` that can fail, a failure after the swap would leave the running router and the stored set disagreeing.
+**Status:** proposed, with three choices flagged for decision at the end of this section.
 
-**Proposed order:** `overrides.Replace` (durable, can fail) first, then `ApplyConfig` and `SwapConfig`. If `Replace` fails, nothing has changed and the request returns an error. If `SwapConfig` then fails (it re-validates, so this should be rare), the manager calls `Replace` with the previous set and writes an audit entry. This keeps the existing rollback and version history behaviour; the version counter is bumped only after both succeed.
+### What the code does today
+
+Every override mutation follows one shape: compute the next set from `m.overrides`, build the effective config (`baseCfg` plus overrides), validate it, then `catalog.ApplyConfig`, `router.SwapConfig`, and finally `overrides.Replace` (in memory). Four paths do this: `UpdateRoute` (three phases; the middle one runs unlocked because it probes upstreams), `Rollback`, the expiry purge, and `NewManager` at boot. The expiry purge is reached from a `time.AfterFunc` timer **and** from the start of `UpdateRoute`, `Drain`, `Rollback` and `State()`, all under `m.mu`.
+
+### Problems with writing the database inside that shape
+
+1. Holding `m.mu` across a database round trip makes `State()` and every other mutation wait on Postgres, against the code's own promise that `State()` and `Drain()` never block on slow I/O.
+2. `State()` can mutate (it calls the purge), so a plain read could trigger a database write.
+3. The expiry timer has no admin caller to return an error to.
+4. `catalog.ApplyConfig` runs before `SwapConfig` and is never undone if the swap fails, and a compensating `Replace(previous)` can itself fail.
+
+### Proposed design
+
+**A. One commit function, one mutex for durable mutations.** `UpdateRoute`, `Rollback`, the expiry purge, `Drain`, `Undrain`, and later reload (R1) all commit through a single function. They serialise on `persistMu` (the same mutex as in the drain design, now covering every durable control-plane mutation). Lock order is always `persistMu`, then `m.mu`; `m.mu` is never held across I/O; the router, catalog and breaker locks are leaves.
+
+**B. Make the in-memory commit infallible, so no compensation is ever needed.** Split `Router.SwapConfig` into `PrepareConfig(cfg)` (validate and compile a snapshot; no side effects; can fail) and `CommitConfig(prepared)` (publish it; stamps the version at publication; cannot fail). `Catalog.ApplyConfig` and `overrides.Replace` (memory) already cannot fail. The sequence for a mutation is then:
+
+1. Take `persistMu`. (For `UpdateRoute`, only after the unlocked upstream verification, so a slow upstream probe never blocks other mutations behind `persistMu`.)
+2. Under `m.mu`: check `expected_version`, compute the next override set (expired entries treated as absent), build and validate the effective config, `PrepareConfig`. Release `m.mu`.
+3. **Write the backend**: `OverrideBackend.Replace(ctx, next)` with a timeout (`state.write_timeout`, default 2 s). On error: return it. Nothing in memory, the catalog or the router has changed.
+4. Under `m.mu`: `catalog.ApplyConfig`, `CommitConfig`, `overrides.Replace(next)`, bump the version, record history, audit. None of these can fail, so the backend and memory cannot disagree. Release both mutexes.
+
+Because every durable mutation holds `persistMu` from step 1 to step 4, the version cannot change between steps 2 and 4, so there is nothing to re-check and no compensating write.
+
+**C. Expiry: apply in memory first, persist best-effort.** An override carries its own `ExpiresAt`, so an expired row in the database is harmless: boot ignores expired entries. The expiry commit therefore applies in memory first (steps 1, 2 and 4, infallible) and then writes the backend with a timeout; if that fails it is logged, counted, and retried later by a latest-wins timer that rewrites the *current* set. There is no admin caller to fail, no stale override staying live past its TTL because a database is slow, and no resurrection risk. Other mutations also persist the pruned set as part of their own write.
+
+**D. `State()` stops mutating.** It returns overrides with expired entries filtered out of the view and never calls the purge; the timer and the next mutation do the real purge. A client can see a router that still carries an expired override for the few milliseconds before the timer fires, which is already true today between the deadline and the next call.
+
+**E. Boot.** After the catalog and router are built, load overrides from the backend, drop expired ones, then drop any that no longer apply to the current config (a virtual model or class the new file removed). Apply the remainder through the same prepare and commit path, write the cleaned set back if anything was dropped, and record each drop in the audit log with `marv_overrides_dropped_total{reason}`. A dropped override reverts that route to the file's own definition, which is the authoritative, validated config, and `:local-only` rules are immutable here, so dropping is always safe. This is separate from the fail-closed rule: an unreachable database still stops startup (section 5); stale *content* does not.
+
+**F. Rollback with `clear_drains` spans two backends.** Each durable step is applied in memory immediately after its own write succeeds. The overrides are written and applied first; each drain removal then follows. If a drain removal fails, the operation returns an error saying which steps were applied and which drains remain, and memory and backend agree at every point.
+
+### Choices flagged for decision
+
+1. **Expiry (C):** apply in memory first and persist best-effort, as above, or hold the expired override live until the write succeeds? The first never keeps a stale route live; the second keeps strict "durable before applied" at the cost of an override outliving its TTL during a database outage.
+2. **`State()` becomes read-only (D).** A small behaviour change, needed so a read never writes.
+3. **Stale overrides are dropped at boot (E)** with an audit entry, rather than refusing to start.
 
 ## 5. Failure policy
 
@@ -113,7 +149,7 @@ Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_
 
 **Drain persistence (decided; replaces the earlier per-target map and periodic full write).** The review (R2) showed that an asynchronous writer with a periodic full snapshot can resurrect a lifted drain, and that drains were acknowledged before they were durable. Drains are written only by the Manager (`Drain`, `Undrain`, and `ClearDrains` in rollback), so the Manager persists them itself:
 
-1. `Manager.Drain` validates the target (outside any lock, as today), then takes a dedicated `persistMu` that serialises all drain-store mutations.
+1. `Manager.Drain` validates the target (outside any lock, as today), then takes `persistMu`, which serialises every durable control-plane mutation (drains, overrides, rollback, expiry; section 4).
 2. Under `m.mu` it checks `expected_version`, computes the entry (`CreatedAt`, `ExpiresAt`) and handles `dry_run`, then releases `m.mu`.
 3. It calls `DrainBackend.Save` with a timeout (`state.write_timeout`, default 2 s). **On error, nothing is applied** and the error is returned.
 4. It re-takes `m.mu`, applies the entry to the breaker, bumps the version, records history and the audit entry.
@@ -135,7 +171,7 @@ Add `internal/store/storetest`, a table of behavioural tests that any implementa
 | `router/router.go:535,701` | Pass the request context to `Get` and `Set`. |
 | `proxy/responses_state.go:38,169-190` | `lookupResponsesState` passes the request context. `rememberResponsesState` takes no context today and runs after the response is relayed, so it receives a context detached from the request (own timeout), or a client disconnect would cancel the write. |
 | `router/breaker.go` | **One new method**, `RestoreDrain(DrainEntry)`, so boot can reinstate a drain with its original timestamps. `DrainStore` and the admission logic are unchanged. |
-| `control/manager.go` | `Drain`, `Undrain` and rollback's `ClearDrains` persist through `DrainBackend` before applying (section 5); `Replace` takes a context and returns an error; reorder the commit as in section 4; `Len` becomes `Approx`. |
+| `control/manager.go` | All durable mutations commit through one function under `persistMu` (section 4); `Drain`, `Undrain` and rollback's `ClearDrains` persist through `DrainBackend` before applying (section 5); `State()` stops purging; `Replace` takes a context and returns an error; reorder the commit as in section 4; `Len` becomes `Approx`. |
 | `router/metrics.go:144`, `dashboard/snapshot.go:60`, `control/manager.go:669` | `Len()` becomes `Approx()`. |
 | `store/store.go` | `Store` gains the adapters and a constructor taking optional backends; `NewMemory` still builds the pure-memory store, so every existing test and the default deployment are unchanged. |
 
@@ -147,15 +183,17 @@ About a dozen non-test call sites change, all mechanical, and the breaker does n
 - **Never read through; backends only persist and hydrate at boot.** Simplest, and enough for Postgres on one replica. Rejected as the *only* design because it would force a rewrite of the hot-path interfaces when Valkey and multiple replicas arrive. The adapters here make read-through an addition, not a change.
 - **Persist the session store at all?** Sessions expire after 45 minutes, so durability only helps across restarts. Response states (30 days) and overrides and drains matter more. Suggest persisting sessions last, behind the same switch, because the code is nearly free once the adapter exists.
 
-## 9. Phasing inside WI-08
+## 9. Phasing
 
+**WI-08 (interfaces and adapters), size M, 5 to 7 days**
 1. **Pure refactor.** Add contexts, `Approx`, the `Backend` interfaces, the adapters wrapping memory-only (no backend), and the conformance suite. No behaviour change; all existing tests pass.
-2. **Reorder the control-plane commit** (section 4) with a fault-injecting test.
-3. **Failure-policy tests** with `FaultyBackend`, including the three P1 tests above and the drain tests: a failed `Save` applies nothing and returns an error; `Undrain` then restart never resurrects the drain; a drain survives a restart with its original `ExpiresAt`; an expired drain is not restored; and a `State()` call is not blocked while a slow `Save` is in flight.
+2. **Failure-policy tests** with `FaultyBackend`, including the three P1 tests in section 5.
 
-No new dependency, so WI-09 is where the Postgres driver and migrations first appear.
+**WI-08b (control-plane commit path), size M to L, 6 to 9 days**
+3. **Prepare/commit split** of `Router.SwapConfig`, the single commit function under `persistMu`, `State()` made read-only, and the overrides, expiry and boot behaviour in section 4.
+4. **Drain persistence** (section 5) with the drain tests: a failed `Save` applies nothing and returns an error; `Undrain` then restart never resurrects the drain; a drain survives a restart with its original `ExpiresAt`; an expired drain is not restored; and a `State()` call is not blocked while a slow write is in flight.
 
-**Revised size: M (4 to 6 days)**, up from S, because of the adapters, the conformance suite and the commit reorder. The call-site changes themselves remain small.
+No new dependency, so WI-09 is where the Postgres driver and migrations first appear. Together WI-08 and WI-08b are larger than first estimated (which was S, then M, then 7 to 10 days) because reading the call sites showed the Manager's lock and commit structure had to change, not just the store interfaces.
 
 ## 10. Open questions
 
@@ -171,6 +209,6 @@ An independent review of this PR found these design problems. Each was confirmed
 
 - **R1. Reload must go through the Manager** (WI-02). The control plane builds every effective config from its own startup copy (`m.baseCfg`) plus the overrides (`internal/control/manager.go`). A reload that swaps the router directly drops live overrides, and the next override, rollback or expiry rebuilds from the old base and undoes the reload. Rollback history stores only override sets. *Suggested:* replace `baseCfg` under `m.mu`, re-apply the overrides, store the base config per version, and define the outcome for an override that names a virtual model the new file removed.
 - ~~**R2. The drain writer can race a removal.**~~ **Resolved:** drains are persisted synchronously through the Manager, before the breaker is touched (see "Drain persistence" in section 5). The per-target map and periodic full write were dropped.
-- **R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.** `State()` also calls `purgeExpiredOverridesLocked`, and a timer does too, so a plain state read could do a database write, and the expiry path has no admin caller to return an error to. `catalog.ApplyConfig` runs before `SwapConfig` and is never undone if the swap fails, and the compensating `Replace(previous)` can itself fail. *Suggested:* state a lock and I/O budget for `Replace`; give expiry its own policy (apply in memory, persist asynchronously with retry); restore the catalog too; say what happens when the compensating write fails.
+- **R3. The proposed commit order puts database I/O under the Manager mutex and misses the expiry path.** **Proposed resolution in section 4**, awaiting your confirmation of three choices: prepare/commit split of `SwapConfig` so the in-memory commit cannot fail; persistence under a separate `persistMu` with `m.mu` never held across I/O; expiry applied in memory first with best-effort persistence; `State()` read-only; stale overrides dropped at boot.
 - **R4. Versions and audit are not durable together.** At boot `m.version` comes from the router snapshot and history starts empty, so a persisted audit log would repeat version numbers, and a client holding a pre-restart `expected_version` could match a different state. Nothing says how persisted overrides are re-applied at boot. *Suggested:* an audit and version backend, a persisted version counter, and a boot step (build the effective config, `SwapConfig`, schedule expiry).
 - **R5. Backends do not see LRU evictions or expiry.** Sessions (10,000) and response states (50,000) are capped by LRU and TTL in memory, but no backend operation deletes expired rows, so Postgres grows without bound and holds entries nothing can read. *Suggested:* a TTL purge in the backend contract, and boot loads only the most recent N entries.
