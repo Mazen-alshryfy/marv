@@ -19,19 +19,20 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | WI-01 | Same-target retries | 1 | M | none |
 | WI-02 | Config reload, phase 1 (everything but the provider set) | 2 | M | none |
 | WI-02b | Live provider reconciliation | 2 | L (unscheduled) | WI-02, WI-04 |
-| WI-03 | TLS on the listeners | 4 | S | WI-02 for certificate reload |
+| WI-03 | TLS on the listeners | 4 | S | none (reload by file modification time) |
 | WI-04 | Upstream TLS settings | 4 | M | none |
-| WI-05 | Attempt and fallback response headers | 5 | S | WI-01 |
+| WI-05a | Always-on attempt tracking | 5, 21 | S | none |
+| WI-05 | Attempt and fallback response headers | 5 | S | WI-05a (WI-01 for retry counts) |
 | WI-06 | GenAI-convention metrics | 5 | M | none |
 | WI-07 | Body fields in CEL rules | 6 | S | a rule that needs one (unscheduled) |
-| WI-08 | Store interface hardening | 15(a) | M (was S) | none |
+| WI-08 | Store interface hardening | 15(a) | M to L, 7 to 10 days (was S) | none |
 | WI-09 | Postgres backend | 15(b) | L | WI-08 |
-| WI-10 | Usage accounting and RPM/TPM limits | 3 | M | WI-08 helps; WI-09 not required |
+| WI-10 | Usage accounting and RPM/TPM limits | 3 | M | none (limits are in memory by design) |
 | WI-11 | Price schema and cost | 3, 5, 10 | S | none |
 | WI-12 | `group` label on keys | 3 | S | none |
 | WI-13 | Budgets and durable ledger | 3 | L | WI-09, WI-10, WI-11 |
 
-Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly **37 to 80 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
+Totals: 5 S, 5 M, 1 M to L (WI-08), 2 L (WI-07 and WI-02b excluded as unscheduled) give roughly **43 to 85 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
 
 ---
 
@@ -47,6 +48,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 - A `Retry-After` from the upstream is honoured up to the existing clamp, and a retry does not pick a key that is in cooldown.
 - Under `:local-only` or `force_local_only`, a retry only ever goes to the same already-permitted target. A test proves no retry can reach a non-local target.
 - Client disconnect cancels pending retries and waiting backoff.
+- Total time spent waiting on retries per request is capped (suggested default 10 s, configurable) regardless of `Retry-After`; beyond the cap the request falls back instead of waiting up to the 5-minute clamp. A provider with a single key whose only key is cooling down is not retried.
 - A `marv_retries_total{provider,reason}` counter with config-bounded labels, and each retry appears as a `marv.upstream` attempt span.
 - Tests use a fake upstream that fails N times: success after retries, exhaustion followed by fallback, and cancellation during backoff.
 
@@ -67,12 +69,14 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 **Acceptance criteria**
 - `SIGHUP` and `POST /admin/v1/reload` run the same path as `-validate` (with the real environment, not `-allow-missing-env`), then call `SwapConfig` and `Catalog.ApplyConfig`.
 - On any error, the old config stays active, the HTTP call returns the validation error, and the audit log records a rejected reload.
-- A successful reload becomes a new version in the control plane's history, visible in `GET /admin/v1/state`, and can be rolled back with the existing rollback endpoint.
+- A successful reload becomes a new version in the control plane's history, visible in `GET /admin/v1/state`. *Rolling it back through the existing rollback endpoint is not possible today*, because version records store only override sets (review finding R1, awaiting decision, below).
 - Sticky sessions, response-state pins, drains and route overrides survive a reload; a test reloads while a request is streaming and the stream completes.
 - **Phase 1 reloads** `virtual_keys`, `routing`, `virtual_providers` (simple and complex models, classifiers, classes) and other sections the router snapshot compiles from. Before swapping, reload compares the `providers` section with the running one. **If it differs in any way, the reload is rejected** with a message naming the changed providers and saying a restart is required; nothing is partly applied.
 - Settings that cannot change live (listen addresses, TLS certificate paths, proxy transport settings, the provider set) are listed in the response as "requires restart", never silently ignored. `SwapConfig` documents that transports, mux and catalog are not rebuilt, so this list is explicit and tested section by section (`telemetry`, `circuit_breakers` and `server` are not yet classified; the first task is a test that reloads a change in each and records which take effect).
 - Mixed-state key checks (roadmap 12) hook in here later, so the reload path validates through a single function.
 - Documented in `docs/admin.md`.
+
+**Known issue from review (R1, awaiting decision).** The control plane builds every effective config from its own startup copy (`baseCfg`) plus the live overrides (`internal/control/manager.go`). A reload that calls `SwapConfig` directly would drop the overrides from the router while `OverrideStore` still holds them, and the next override, rollback or expiry would rebuild from the old base and undo the reload. Suggested fix: run reload through the Manager (replace `baseCfg` under its lock, re-apply overrides, store the base config in each version record) and define what happens to an override that names a virtual model the new file removed. This puts WI-02 at the top of M.
 
 **Risks.** The section-by-section classification above is the main unknown; `circuit_breakers` in particular may be read from the live snapshot or captured at startup. Rejecting any provider change is deliberately conservative: adding a new local box then needs a restart until WI-02b.
 
@@ -94,7 +98,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 
 **Acceptance criteria**
 - `server.tls` and `server.admin_tls` with `cert_file` and `key_file`; unset means plain HTTP as today.
-- Certificate and key are re-read on SIGHUP (WI-02) or by file modification time, without dropping existing connections, via `tls.Config.GetCertificate`.
+- Certificate and key are re-read by file modification time, and on SIGHUP once WI-02 exists, without dropping existing connections, via `tls.Config.GetCertificate`.
 - Validation fails on an unreadable or mismatched pair. TLS 1.2 minimum.
 - The dashboard's cookie and base-URL logic (which today depends on `X-Forwarded-Proto` and `base_url`) is checked and still correct when marv terminates TLS itself.
 - Tests use a generated certificate with an `httptest` client.
@@ -108,6 +112,8 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 
 **Scope.** Per-provider `endpoint.tls` with a custom CA file and an optional client certificate and key, so local servers behind an internal CA work. Today upstream calls use the system trust store only.
 
+**Motivation caveat (from review).** All four providers in `configs/real-world.yaml` use plain `http://`, so nobody in the current audience needs an internal CA yet. Confirm demand before starting.
+
 **Why M.** Four upstream-facing HTTP clients must share the setting: the proxy's stream and non-stream transports (`internal/proxy/proxy.go`), the catalog probes (`internal/catalog/catalog.go`) and the classifier client (`internal/router/classifier.go`). One per-provider transport builder, used by all four, is the design.
 
 **Acceptance criteria**
@@ -119,6 +125,18 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 
 ---
 
+## WI-05a. Always-on attempt tracking (roadmap 5 and 21). Size S
+
+**Scope.** `UpstreamAttempt` records exist but are collected only when OTLP export is on and the request is sampled (`tracingAttempts` in `internal/telemetry/attempts.go`). Count attempts, the fallback index and the fallback reason for every request, independent of tracing, with span export unchanged.
+
+**Acceptance criteria**
+- Attempt count, fallback index and reason are available on the decision record for untraced requests.
+- No change to exported spans for traced requests.
+- A benchmark shows no meaningful per-request allocation increase on the untraced path (no hard threshold until measured).
+- Item 21's outcome aggregation and WI-05's headers both read from it.
+
+---
+
 ## WI-05. Attempt and fallback response headers (roadmap 5). Size S
 
 **Scope.** Expose the attempt data that already exists (`UpstreamAttempt` in `internal/telemetry/attempts.go`) in response headers.
@@ -127,7 +145,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 - `X-Marv-Attempts` (total upstream attempts) and `X-Marv-Fallback-Index` (position of the serving target in the plan) on every inference response, alongside the existing `X-Marv-Model`, `X-Marv-Route` and `X-Marv-Request-ID`.
 - Headers carry no content and no upstream error text; values are integers only.
 - Present on streaming responses (set before the first byte) and on error responses.
-- Honours the existing setting that controls whether routing headers are emitted.
+- No new setting: like the existing `X-Marv-*` headers (`setMarvHeaders` in `internal/proxy/proxy.go`), they are always set.
 - Test covers: first-try success, success after retry (WI-01), success after fallback.
 
 ---
@@ -157,11 +175,11 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 
 ---
 
-## WI-08. Store interface hardening (roadmap 15(a)). Size M (revised from S; 4 to 6 days)
+## WI-08. Store interface hardening (roadmap 15(a)). Size M to L (revised from S; 7 to 10 days after review)
 
 **Scope (revised after reading the call sites; full reasoning in [design/store-interfaces.md](design/store-interfaces.md)).** Prepare `internal/store` for durable and shared backends without changing behaviour. The original plan, a context and error return on all four interfaces, would put I/O under the circuit breaker's mutex (`DrainStore` is called inside the admission check) and push error handling into about 20 call sites. Instead: hot-path interfaces stay error-free and gain a context, a separate `Backend` interface (context and errors) is what Postgres and Valkey implement, and one adapter per store owns timeouts, error-to-miss conversion and metrics. `DrainStore` is unchanged, with persistence added asynchronously around it.
 
-**Why M.** The call-site changes are small (about ten, and the breaker needs none), but the adapters, a shared conformance suite and a reorder of the control plane's commit sequence are new work.
+**Why M to L.** The call-site changes are small (about ten, and the breaker needs none), but the adapters, a shared conformance suite and a reorder of the control plane's commit sequence are new work.
 
 **Acceptance criteria**
 - `SessionStore` and `ResponseStateStore` gain a context and `Approx()` (replacing `Len()`); `OverrideStore.Replace` takes a context and returns an error; `DrainStore` is unchanged. `Backend` interfaces and per-store adapters exist; the memory implementations remain and behave identically, and `NewMemory` still builds a pure-memory store.
@@ -171,6 +189,8 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 - The control plane commits overrides durably **before** applying them to the router and catalog, and restores the previous set if the swap then fails (design section 4).
 - Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
 - The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.
+- Asynchronous writes use a context detached from the request, with their own timeout, so a client disconnect cannot cancel a persistence write (`rememberResponsesState` runs after the response is relayed and does a get-then-set).
+- A benchmark shows the adapters add no meaningful overhead on the memory-only path (no hard threshold until measured).
 - No new dependency.
 
 **Why first.** It gates WI-09, WI-10 (durably), and WI-13.
@@ -184,7 +204,8 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 **Acceptance criteria**
 - `state.postgres` config with a DSN from `${env.VAR}`, pool settings, and a `local: true|false` declaration (store locality rule, roadmap 15). Content is never written to a store not declared local; this work only writes metadata.
 - Migrations embedded in the binary and applied with a version table; a `marv -migrate` mode and a startup check that refuses to run against a newer schema.
-- Overrides, drains and audit entries persist across restart; **with Postgres configured but unreachable at boot, marv fails closed:** it retries for `state.connect_timeout` (default 30 s), then exits non-zero with an error naming the host, and never starts with empty stores. No degrade mode in v1. A deployment with no `state.postgres` is unchanged. After boot, an outage does not stop marv and `/readyz` keeps returning ready (decided); `marv_store_up{store}`, a `store_degraded` field in the `/readyz` body and a log line on each transition report it.
+- Overrides, drains and audit entries persist across restart. **Boot policy (decided):** with `state.postgres` configured but Postgres unreachable, marv retries for `state.connect_timeout` (default 30 s) and then **fails closed only for drains, overrides and database-mode keys**, exiting non-zero with an error naming the host. Sessions, response states and the ledger do not block startup: they start empty or in memory and catch up when the database returns. A deployment with no `state.postgres` is unchanged. After boot, an outage does not stop marv and `/readyz` keeps returning ready (decided); `marv_store_up{store}`, a `store_degraded` field in the admin listener's `/readyz` body and a log line on each transition report it.
+- Operational requirements: retention settings for ledger and audit rows, backup and restore notes, a migration-rollback policy (what happens when an older binary meets a newer schema), and a hot-path benchmark showing the adapters add no meaningful overhead on the request path.
 - Counters and other hot data are never written on the request path; writes are batched and asynchronous.
 - A Postgres service container in CI (the current workflows in `.github/workflows` have none) running the store tests against a real database, in addition to the memory tests.
 - Helm chart: optional external DSN secret; no bundled database.
@@ -204,7 +225,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 - Per-key usage is **not** a Prometheus label (key IDs are unbounded in database mode). Usage is exposed through the control plane and dashboard; Prometheus gets only config-bounded labels.
 - A count of usage-less responses per key and model, mirroring `marv_token_usage_missing_total`.
 - Limits apply to `:local-only` traffic too and never make a local-only request leave the network.
-- Limiter state is per replica; documented as such. Counters are behind the WI-08 interfaces so WI-13 can persist them.
+- Limiter state is per replica and in memory; short-window limits reset on restart, and the docs say so. Durable counters and the ledger are WI-13 and get their own backend interface there and in WI-09; WI-08 covers only the four existing stores.
 - Tests for window rollover, concurrency, and streaming responses whose usage arrives only at the end (count when the usage arrives; document that a stream can overshoot a TPM limit by its own size).
 
 ---
@@ -243,7 +264,7 @@ Totals: 4 S, 6 M, 2 L (WI-07 and WI-02b excluded as unscheduled) gives roughly *
 - The ledger records per key, model and time bucket: requests, reported tokens, estimated tokens (separate), cost, and the number of usage-less responses. Rows hold no prompt or response content.
 - Counters stay in memory and flush in batches; a crash loses at most the last flush interval, which is documented and configurable.
 - After restart, budget state is rebuilt from the ledger. A test restarts a replica mid-window and the budget is enforced against the persisted total.
-- Behaviour when Postgres is down is configurable (fail open or closed per budget); the default for a key with `force_local_only` is irrelevant to budgets and unchanged.
+- Behaviour when Postgres is unavailable is configurable per budget (fail open or fail closed). Budgets are enforced identically for `force_local_only` keys, with no softer treatment. At boot the ledger does not block startup (see WI-09): counters run in memory and flush when the database returns.
 - The control plane can read usage and budget state; writing budgets is part of roadmap item 12 (database mode) and is not required here.
 
 **Needs** WI-09 (Postgres and CI service), WI-10 (counters) and WI-11 (prices).
@@ -271,3 +292,4 @@ WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unschedule
 - WI-04: whether upstream TLS settings can be rebuilt live, or stay restart-required.
 - WI-09: migration tool and Postgres driver choice, (`/readyz` during an outage is decided: it stays ready).
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
+- Design findings R1 to R5 from the independent review are open and affect WI-02, WI-08 and WI-09; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings-awaiting-decision).
