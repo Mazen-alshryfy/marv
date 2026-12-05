@@ -37,7 +37,7 @@ One row per item. Item numbers are stable IDs. "Work items" refers to [work-item
 | 4 | TLS on the listeners and upstream TLS settings | Now | WI-03 (S), WI-04 (M) | Scoped |
 | 5 | Attempt headers, GenAI-convention metrics | Now | WI-05a (S), WI-05 (S), WI-06 (M) | Scoped |
 | 6 | Request-body fields in CEL rules | Now (trigger-based) | WI-07 (S) | Unscheduled |
-| 15 | State backends: store interfaces, Postgres, then Valkey | Now (a, b), Next (c) | WI-08 (M), WI-08b (M to L), WI-09 (L); design done | Scoped, designed |
+| 15 | State backends: store interfaces, Postgres, then Valkey | Now (a, b), Next (c) | WI-08 (M), WI-08b (L), WI-09 (L); design done | Scoped, designed |
 | 7 | `/v1/embeddings` and `/v1/rerank` | Next | none yet | Verified, not scoped |
 | 8 | Opt-in exact-match response cache | Next | none yet | Verified, not scoped |
 | 9 | Sensitivity-based routing (local detectors) | Next | none yet | Verified, not scoped |
@@ -139,8 +139,10 @@ Item numbers are IDs, not an order. This is the order they have to land in. The 
 
 | Item | Needs first | Notes |
 |---|---|---|
-| 1 retries, 2 reload, 4 TLS, 5 observability, 6 CEL metadata | nothing | Independent; can run in parallel with item 15(a). |
-| 15(a) interface hardening (WI-08, then WI-08b) | nothing | The gate for everything that stores state. Pure refactor behind the memory implementations, so it ships without changing behaviour. |
+| 1 retries, 4 TLS, 5 observability, 6 CEL metadata | nothing | Independent; can run in parallel with item 15(a). |
+| 2 reload | 15(a) (WI-08b) | Reload is a client of the control plane's commit function. |
+| 15(a) interface hardening: WI-08 | nothing | The gate for everything that stores state. A pure refactor behind the memory implementations, so it ships without changing behaviour. |
+| 15(a) control-plane commit path: WI-08b | WI-08 | **Changes behaviour**: `State()` becomes read-only, the Manager's version becomes the single authority, boot drops stale overrides. Needed before the Postgres backend and before reload. |
 | 15(b) Postgres backend | 15(a) | Includes the store-locality rule (P1). |
 | 3 usage accounting, limits, budgets | 15(a), 15(b) | Counting and limits can start in memory on 15(a); budgets that survive restarts need 15(b). |
 | 12 key management (database mode), `marv keys import/export` | 15(b), 2 | File mode needs nothing. The mixed-state check must also run on reload, so it builds on item 2. |
@@ -200,7 +202,7 @@ No decision either way. Revisit when the open questions below are answered.
 
 1. ~~Who is the audience?~~ **Decided:** scenario B, a small shared group (see [Audience](#audience)).
 2. ~~Is single-replica a permanent position?~~ **Decided for now:** yes. Item 16 is parked, and per-replica accounting is the design. Revisit only if B's users hit a single-replica limit. Keeping a pluggable state interface (the `internal/store` interface already exists) leaves the door open.
-3. ~~Postgres first, or Valkey first?~~ **Treated as decided:** Postgres first (WI-09), Valkey when multi-replica or cache volume needs it (15(c)). Marv fails closed at boot if a configured Postgres is unreachable. Say so if you want the order reversed.
+3. ~~Postgres first, or Valkey first?~~ **Treated as decided:** Postgres first (WI-09), Valkey when multi-replica or cache volume needs it (15(c)). At boot, marv fails closed only for drains, overrides and database-mode keys when a configured Postgres is unreachable. Say so if you want the order reversed.
 4. ~~How much is cloud-provider breadth worth?~~ **Parked:** item 14 waits until someone in the audience needs Bedrock or Vertex.
 5. **Adaptive routing** *(answer when item 21 starts)*: what counts as an outcome, and is a reporting-only first step enough?
 6. ~~Teams: group label or a scope above keys?~~ **Settled by placement:** the label is Now (item 3), a real team scope is Next (item 22).
@@ -208,4 +210,4 @@ No decision either way. Revisit when the open questions below are answered.
 8. **MCP gateway** *(answer when item 19 starts)*: proxy only, or REST-to-MCP conversion as well? Current plan is proxy only.
 9. ~~Key ownership: clobber or error?~~ **Decided:** a mixed state (keys in the file and keys in the database) is a validation error, and booting with keys in the file disables live key editing. Still open: whether anything beyond keys, groups, budgets and teams is database-owned.
 10. ~~Reload and database-mode keys.~~ **Settled by the above:** reload never overwrites database keys; a reload that would create a mixed state is rejected and the running config stays. Open detail: the import/export command in item 12.
-11. **Review findings (R1 to R5, all resolved).** An independent review of this PR found five design problems: a reload must go through the control-plane Manager (R1, resolved in section 4G); the drain persistence design could race a removal (R2, resolved: drains are now persisted synchronously through the Manager); the proposed commit order put database I/O under the Manager mutex and missed the expiry path (R3, resolved: prepare/commit split of `SwapConfig` and a `persistMu`); control-plane versions and the audit log are not durable together (R4, resolved in section 4H); and evictions and expiry never reach the backend (R5, resolved in the design's retention section). All five are resolved. They are listed with suggested fixes in [design/store-interfaces.md](design/store-interfaces.md#11-review-findings).
+11. **Review findings (R1 to R5, all resolved).** An independent review of this PR found five design problems: a reload must go through the control-plane Manager (R1, resolved in section 4G); the drain persistence design could race a removal (R2, resolved: drains are now persisted synchronously through the Manager); the proposed commit order put database I/O under the Manager mutex and missed the expiry path (R3, resolved: prepare/commit split of `SwapConfig` and a `persistMu`); control-plane versions and the audit log are not durable together (R4, resolved in section 4H); and evictions and expiry never reach the backend (R5, resolved in the design's retention section). All five are resolved. They are recorded, with their resolutions, in [design/store-interfaces.md](design/store-interfaces.md#11-review-findings). A second review of the reworked design found further problems in how those resolutions interact (version drift, conflict recovery, expiry); they are proposed in section 4I of the same file and are awaiting your decision.

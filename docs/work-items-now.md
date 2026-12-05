@@ -26,14 +26,14 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | WI-06 | GenAI-convention metrics | 5 | M | none |
 | WI-07 | Body fields in CEL rules | 6 | S | a rule that needs one (unscheduled) |
 | WI-08 | Store interface hardening | 15(a) | M (was S) | none |
-| WI-08b | Durable commit path in the control plane | 15(a) | M to L | WI-08 |
+| WI-08b | Durable commit path in the control plane | 15(a) | L (9 to 13 days) | WI-08 |
 | WI-09 | Postgres backend | 15(b) | L | WI-08, WI-08b |
 | WI-10 | Usage accounting and RPM/TPM limits | 3 | M | none (limits are in memory by design) |
 | WI-11 | Price schema and cost | 3, 5, 10 | S | none |
 | WI-12 | `group` label on keys | 3 | S | none |
 | WI-13 | Budgets and durable ledger | 3 | L | WI-09, WI-10, WI-11 |
 
-Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b excluded as unscheduled) give roughly **45 to 91 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
+Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b excluded as unscheduled) give roughly **48 to 95 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
 
 ---
 
@@ -63,7 +63,7 @@ Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b exc
 
 **Already in the code.** `Router.SwapConfig` validates, compiles and atomically swaps the routing snapshot; the control plane already uses versioned, rolled-back mutations with an audit log. The new work is the file loader, the wiring, a provider-change check, and recording a reload as a version in that history.
 
-**What `Catalog.ApplyConfig` and `SyncConfig` actually do (read in `internal/catalog/catalog.go`).** Both update only each provider's *set of referenced models* and the virtual-model listings, then store the new config and rebuild entries. They iterate `c.providers`, a map built once in `New` and never changed afterwards (it is read without a lock, so it is treated as immutable). Consequences: a config that **adds** a provider leaves the catalog without it (`HasProvider` is false, so routing to it fails); one that **removes** a provider leaves a stale runtime still probing and listed; and one that **changes** a provider's endpoint, keys, `local` flag, discovery, aliases, passthrough or capability overrides is not applied, because those live in per-provider runtime state built at startup (for example per-key cooldown slices sized to the key list). `SyncConfig`, which also refreshes newly referenced models, has no caller outside the catalog; only `ApplyConfig` is used, by the control plane for route overrides, where the provider set never changes.
+**What `Catalog.ApplyConfig` and `SyncConfig` actually do (read in `internal/catalog/catalog.go`).** Both update only each provider's *set of referenced models* and the virtual-model listings, then store the new config and rebuild entries. They iterate `c.providers`, a map built once in `New` and never changed afterwards (it is read without a lock, so it is treated as immutable). Consequences: a config that **adds** a provider leaves the catalog without it (it has no catalog entry, so routing to it fails; `HasProvider` has no non-test caller); one that **removes** a provider leaves a stale runtime still probing and listed; and one that **changes** a provider's endpoint, keys, `local` flag, discovery, aliases, passthrough or capability overrides is not applied, because those live in per-provider runtime state built at startup (for example per-key cooldown slices sized to the key list). `SyncConfig`, which also refreshes newly referenced models, has no caller outside the catalog; only `ApplyConfig` is used, by the control plane for route overrides, where the provider set never changes.
 
 **Decision: reload in two phases.** Phase 1 (this item) reloads everything except the provider set. Phase 2 (WI-02b) reconciles providers live.
 
@@ -189,6 +189,7 @@ Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b exc
 - Session and response-state backend errors become misses and dropped writes; both use a bounded drop-oldest writer. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
 - Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
 - The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.
+- `CommitSessionPin` (`internal/router/router.go:694`, three callers in `proxy/proxy.go`) takes a context, a signature change rather than a mechanical edit. The response-state back-fill for the previous response uses a new `SetIfAbsent` (proposed, design 4I).
 - Asynchronous writes use a context detached from the request, with their own timeout, so a client disconnect cannot cancel a persistence write (`rememberResponsesState` runs after the response is relayed and does a get-then-set).
 - A benchmark shows the adapters add no meaningful overhead on the memory-only path (no hard threshold until measured).
 - No new dependency.
@@ -199,23 +200,25 @@ Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b exc
 
 ---
 
-## WI-08b. Durable commit path in the control plane (roadmap 15(a)). Size M to L (6 to 9 days)
+## WI-08b. Durable commit path in the control plane (roadmap 15(a)). Size L (9 to 13 days; raised after the second review)
 
 **Scope.** Restructure `internal/control/manager.go` so every durable mutation commits through one function, writes the backend without holding `m.mu`, and cannot leave memory and the backend disagreeing. Design in [design/store-interfaces.md](design/store-interfaces.md), sections 4 and 5. Behaviour with the memory backend is unchanged, apart from `State()` no longer mutating.
 
 **Acceptance criteria**
-- `Router.SwapConfig` is split into `PrepareConfig` (validate and compile, no side effects) and `CommitConfig(prepared, version)` (publish under the Manager's version; cannot fail); `SwapConfig` remains as both. `Catalog.ApplyConfig` and the in-memory override replace stay infallible. The Manager's `m.version` is the single version authority and `bumpVersionFromRouterLocked` is removed (design 4H, decided).
+- `Router.SwapConfig` is split into `PrepareConfig` (validate and compile, no side effects) and `CommitConfig(prepared, version)` (publish under the Manager's version; cannot fail); `SwapConfig` remains only as a test helper, so no production code computes `prev.Version + 1` outside the Manager. `Catalog.ApplyConfig` and the in-memory override replace stay infallible. The Manager's `m.version` is the single version authority and `bumpVersionFromRouterLocked` is removed (design 4H, decided).
 - `UpdateRoute`, `Rollback`, the expiry purge, `Drain` and `Undrain` all commit through one function under `persistMu`. Lock order is `persistMu`, then `m.mu`; `m.mu` is never held across I/O; for `UpdateRoute`, `persistMu` is taken only after the unlocked upstream verification.
 - **Versions, history and audit (design 4H, decided):** every state change is one `ControlBackend.Commit` carrying the new version, a history row and the audit entry, with compare-and-set on the persisted version; at boot the persisted version, history and audit are restored, so version numbers never repeat across restarts; dry-run and rejected entries use best-effort `AppendAudit`; `state.audit_retention` (default 90 days) is enforced by `Prune`. Tests: version numbers continue across a restart; a stale `expected_version` from before the restart never matches a different state; two instances on one database cannot both commit (`ErrVersionConflict`); rollback to a pre-restart version works; a state change with no audit row, or the reverse, cannot be observed after a crash.
 - **Overrides:** the backend write comes after prepare and before any in-memory change. A failed write returns an error with nothing applied, and a fault-injection test proves memory, catalog and router are all unchanged. No compensating write exists.
-- **Drains** (section 5 of the design): `Drain`, `Undrain` and rollback's `ClearDrains` commit through `ControlBackend` before applying to the breaker. At boot, unexpired drains are reinstated by a new `CircuitBreaker.RestoreDrain` that keeps their original timestamps, before the listeners start. `ControlBackend.Prune` runs at boot and hourly. Tests: a failed `Save` applies nothing; undrain then restart never resurrects the drain; a drain survives restart with its original expiry; an expired drain is not restored.
+- **Drains** (section 5 of the design): `Drain`, `Undrain` and rollback's `ClearDrains` commit through `ControlBackend` before applying to the breaker. A new `CircuitBreaker.InstallDrain(DrainEntry)` installs a finished entry, used both live (the Manager computes the timestamps before the write) and at boot, so persisted timestamps are kept; at boot unexpired drains are installed before the listeners start. `ControlBackend.Prune` runs at boot and hourly. Tests: a failed `Commit` applies nothing; undrain then restart never resurrects the drain; a drain survives restart with its original expiry; an expired drain is not restored.
 - **Expiry:** applied in memory first, then persisted best-effort with a latest-wins retry; an expired override is never kept live because a write failed, and boot ignores expired rows.
 - **`State()` is read-only:** it filters expired overrides from its view and never purges or writes. A test with a hung backend shows `State()` returns promptly while a mutation is stuck on a slow write.
 - **Boot:** overrides load from the backend, expired and no-longer-applicable ones are dropped with an audit entry and `marv_overrides_dropped_total{reason}`, the rest are applied through prepare and commit, and the cleaned set is written back.
-- **Rollback with `clear_drains`:** each durable step is applied in memory right after its own write succeeds; a later failure returns an error that states what was and was not applied, and memory and backend agree at every point.
+- **Rollback with `clear_drains`:** the override set and the drain removals travel in one `Commit`, so they succeed or fail together and memory and backend agree at every point.
 - `-race` tests run concurrent `UpdateRoute`, `Drain`, `Rollback` and expiry against a `FaultyBackend`.
+- **A `ControlBackend` conformance suite and a transactional fake.** The memory `ControlBackend` makes `Commit` a no-op, which cannot test compare-and-set, atomicity or version continuity, so this item adds a `ControlBackend` suite in `internal/store/storetest` and a compare-and-set-enforcing in-memory fake that models one transaction and a persisted version. The same suite runs against Postgres in WI-09. Tests: two instances on one fake produce a conflict for one; version numbers continue across a simulated restart; a state change without its audit row, or the reverse, is never observable after a simulated crash.
+- **Proposed in design section 4I (awaiting your decision):** a version exists only once committed, so expiry applies in memory without bumping the version and then commits with retry, and every reload commits; ambiguous commits are resolved with `ControlBackend.ReadVersion`; a conflict returns a distinct `ErrBackendConflict` as HTTP 503 and re-loads and reconciles; the response-state back-fill uses `SetIfAbsent`; a failed boot commit refuses to start. Reload calls out any `force_local_only` change.
 
-**Decided in design section 4:** expiry applies in memory first and persists best-effort; `State()` is read-only; stale overrides are dropped at boot with an audit entry. Review finding R1 (reload through the Manager) uses the same commit function and should be designed with this item; it is not included here.
+**Decided in design section 4:** expiry applies in memory first and persists best-effort; `State()` is read-only; stale overrides are dropped at boot with an audit entry. Reload (review finding R1) is designed in section 4G as a client of the same commit function and is implemented in WI-02, which depends on this item.
 
 ---
 
@@ -226,13 +229,13 @@ Totals: 5 S, 6 M (including WI-08), 1 M to L (WI-08b), 2 L (WI-07 and WI-02b exc
 **Acceptance criteria**
 - `state.postgres` config with a DSN from `${env.VAR}`, pool settings, and a `local: true|false` declaration (store locality rule, roadmap 15). Content is never written to a store not declared local; this work only writes metadata.
 - Response-state tables (and session tables, created only when enabled) with `updated_at` and `expires_at` indexes; `Prune` at boot and every 10 minutes with `marv_store_pruned_total{store,reason}` and `marv_store_rows{store}`; default row caps of 500,000 response states and 100,000 sessions; boot loads only the newest N rows per store (N equal to the memory cap). Sessions persist only with `state.stores.sessions: postgres` (decided).
-- A `ControlBackend` implementation whose `Commit` is one transaction (version, history row, audit entry, and the override or drain change) with compare-and-set on the stored version, passing the shared conformance suite from WI-08, plus a test that two connections committing concurrently produce `ErrVersionConflict` for one of them.
+- A `ControlBackend` implementation whose `Commit` is one transaction (version, history row, audit entry, and the override or drain change) with compare-and-set on the stored version, passing the `ControlBackend` conformance suite from WI-08b, plus a test that two connections committing concurrently produce `ErrVersionConflict` for one of them.
 - Migrations embedded in the binary and applied with a version table; a `marv -migrate` mode and a startup check that refuses to run against a newer schema.
 - Overrides, drains and audit entries persist across restart. **Boot policy (decided):** with `state.postgres` configured but Postgres unreachable, marv retries for `state.connect_timeout` (default 30 s) and then **fails closed only for drains, overrides and database-mode keys**, exiting non-zero with an error naming the host. Sessions, response states and the ledger do not block startup: they start empty or in memory and catch up when the database returns. A deployment with no `state.postgres` is unchanged. After boot, an outage does not stop marv and `/readyz` keeps returning ready (decided); `marv_store_up{store}`, a `store_degraded` field in the admin listener's `/readyz` body and a log line on each transition report it.
 - Operational requirements: retention settings for ledger and audit rows, backup and restore notes, a migration-rollback policy (what happens when an older binary meets a newer schema), and a hot-path benchmark showing the adapters add no meaningful overhead on the request path.
 - Counters and other hot data are never written on the request path; writes are batched and asynchronous.
 - A Postgres service container in CI (the current workflows in `.github/workflows` have none) running the store tests against a real database, in addition to the memory tests.
-- Helm chart: optional external DSN secret; no bundled database.
+- Helm chart: optional external DSN secret; no bundled database; `strategy: Recreate` for the single-replica deployment so two pods never overlap on one database (design 4I, proposed).
 - New dependency (a pgx-class driver) reviewed against the repository's dependency and licence rules (`renovate.json`, audit workflows).
 
 **Risks.** Migration tooling choice, connection failure behaviour and the CI service are the main unknowns. The ledger tables arrive with WI-13, and key tables with roadmap item 12, not here.
@@ -302,7 +305,7 @@ Four lanes can run in parallel; the order inside a lane matters.
 | Lane | Order | Notes |
 |---|---|---|
 | Reliability | WI-01, then WI-05 | WI-05 is only meaningful once retries exist. |
-| Operations | WI-03 and WI-04 first; WI-02 after WI-08b | WI-03 reloads certificates by file modification time and does not need WI-02. WI-02 needs WI-08b's commit function (proposed; see design section 4G). |
+| Operations | WI-03 and WI-04 first; WI-02 after WI-08b | WI-03 reloads certificates by file modification time and does not need WI-02. WI-02 needs WI-08b's commit function (decided; see design section 4G). |
 | State | WI-08, then WI-08b, then WI-09, then WI-13 | WI-08 is the gate for everything durable; WI-08b changes how the control plane commits and must land before the Postgres backend is used. |
 | Accounting | WI-11 and WI-12 first (S each), then WI-10, then WI-13 | WI-10 only needs memory, so it can start before WI-09 lands. |
 
@@ -316,4 +319,4 @@ WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unschedule
 - WI-04: whether upstream TLS settings can be rebuilt live, or stay restart-required.
 - WI-09: migration tool and Postgres driver choice, (`/readyz` during an outage is decided: it stays ready).
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
-- All five design findings from the independent review (R1 to R5) are resolved; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings). see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings).
+- All five design findings from the independent review (R1 to R5) are resolved; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings). A second review's findings are proposed in design section 4I.
