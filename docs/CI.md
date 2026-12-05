@@ -76,7 +76,25 @@ Ruleset behaviour worth knowing (observed on the `mwpastore/homelab`
 (PR onto PR onto `main`) is evaluated against `main`'s rules, so PRs whose
 base is a stack branch show `mergeable_state=blocked`; and the API supports
 bypass-merging only the bottom PR of a stack, never the whole stack at once
-(`merge-async` with `bypass_rules`).
+(`merge-async` with `bypass_rules`). That is one reason `pull_request` has no
+`branches` filter: a stacked PR runs CI against its own base, so the required
+`CI` check reports on it instead of never arriving.
+
+Two caveats for stacked PRs:
+
+- **A retargeted PR keeps its old check.** The path filter diffs a stacked PR
+  against its feature-branch base, and retargeting it to `main` sends
+  `pull_request: edited`, which `ci.yaml` deliberately does not run on (it
+  would also run on every title or description edit). So a stacked PR that
+  only touched `docs/` on top of a code-changing base has a green `CI` that
+  skipped `build-test`, and keeps it after being retargeted to `main` (or
+  after its base was squash-merged) until the next push. When the `main`
+  ruleset is turned on, also enable **Require branches to be up to date
+  before merging**, or that stale check satisfies the rule.
+- **A merge into a feature branch cancels nothing.** `cancel-superseded` runs
+  only on a push to `main`. If a stacked PR is merged into its feature-branch
+  base while its own run is in flight, that run finishes alongside the base
+  PR's new one, each holding a runner slot.
 
 ## Images & chart
 
@@ -233,8 +251,9 @@ of `library/golang`'s tag list, and digest lookups succeed under that cap.
 
 ## Future work
 
-- Ruleset on `main`: require the `CI` check; admin-update-only to match
-  homelab.
+- Ruleset on `main`: require the `CI` check and require branches to be up to
+  date before merging (see the stacked-PR caveats under "The required
+  check"); admin-update-only to match homelab.
 - The marv `RenovateJob` in mwpastore/homelab, so `renovate.json` actually gets
   read (see Dependency updates).
 - A `version` var in `cmd/marv` + Dockerfile `ARG APP_VERSION` ldflags stamp
