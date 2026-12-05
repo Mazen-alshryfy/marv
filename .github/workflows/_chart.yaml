@@ -173,7 +173,7 @@ jobs:
       # because no checksum lives in the repo any more for a bump to
       # outlive.
       #
-      # amd64 only, matching the repo's platform policy.
+      # Runners and tool installers are amd64-only (see docs/CI.md).
       # ------------------------------------------------------------------
       - name: Install helm
         # bash, explicitly: the step's version check uses `[[ =~ ]]`, and
@@ -203,7 +203,7 @@ jobs:
             x86_64)
               arch=amd64 ;;
             *)
-              echo "::error::No verified helm tarball for architecture $(uname -m) (this repo is amd64-only)"
+              echo "::error::No verified helm tarball for architecture $(uname -m) (runners and tool installers are amd64-only)"
               exit 1 ;;
           esac
           tarball="helm-v${HELM_VERSION}-linux-${arch}.tar.gz"
