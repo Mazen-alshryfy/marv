@@ -19,6 +19,12 @@ These are marv's differentiators from the survey. A feature that costs one of th
 - **P3. Fail-open capabilities.** Prune on *known* mismatch only.
 - **P4. Local-aware routing.** Slots, queues and zero-cost health checks stay the centre of gravity.
 
+## Audience
+
+**Target: scenario B, a small shared group** (a household or a few collaborators, several humans plus their automated workloads) on a single replica. Scenario A, one operator with many workloads, is the base case and what the repo's [real-world config](../configs/real-world.yaml) shows: five virtual keys, all workloads, a homelab with four local engines behind TLS and three cloud providers, and no Bedrock or Vertex. B adds per-person keys, shared budgets and some self-service. Scenario C, an organization gateway with SSO, HA and audit, is **not** targeted.
+
+What B changes against A: writable key management (12), team scope (22) and the identity header (25) stay in Next instead of being demoted; persistence (15) moves up because budgets must survive restarts; orgs/SSO/SCIM (24), multi-replica (16) and Bedrock/Vertex (14) are parked.
+
 ## What the competitors have that marv lacks, by frequency
 
 | Gap | Products with it (of 11) | Fits P1-P4? |
@@ -55,24 +61,25 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
 9. **Sensitivity-based routing instead of a guardrail suite.** The on-brand version of PII handling is *route* rather than *block*: detect sensitive content (built-in patterns first, then an optional local classifier model) and force the request to behave as `:local-only`. vLLM-SR does something similar but needs a model runtime. No built-in vendor moderation integrations (Lakera, Azure, AWS, Alibaba). Under `:local-only` they would send prompts off-network, contradicting P1. A user who wants one for cloud-bound traffic can wire it through the external hook (item 20), which refuses non-local endpoints for local-only requests.
 10. **Cost- and latency-aware selection.** Let a route order candidates by configured cost or measured TTFT (power-of-two or EWMA, as Helicone does), alongside weights. Local-server saturation spillover already exists, so this extends it to cloud targets.
 11. **Breaker tuning.** Failure-percentage thresholds with a minimum request count, and configurable failure status codes (Portkey). Cloud targets benefit most.
-12. **Writable key management.** Create, rotate and revoke virtual keys through the control plane, store them hashed, add expiry. Needs a decision on where keys live without a database (see open questions).
+12. **Writable key management.** *(Priority for audience B: people need keys of their own.)* Create, rotate and revoke virtual keys through the control plane, store them hashed, add expiry. Needs a decision on where keys live without a database (see open questions).
 20. **External HTTP hook (extension mechanism, first slice).** A synchronous call to a configured URL before routing and/or after the response, with a timeout and a per-hook fail-open or fail-closed setting. Rules: under `:local-only` or `force_local_only` the hook endpoint must itself be `local: true`, otherwise the request fails closed (P1); hooks see the request but cannot override a privacy constraint. This is the escape hatch for custom guardrails and auth without a plugin runtime, so it may reduce the need for a built-in guardrail suite (item 9) or alternative auth schemes (item 12). In-process Wasm is not planned unless this proves insufficient.
 21. **Adaptive routing, reporting-only first step.** Record per-class and per-target outcomes in memory using signals marv already has (fallback taken, escalation, retry, first-token timeout, an optional caller-supplied feedback header) and surface them on the dashboard, in metrics and through the control plane: which class escalates most, which target fails most. No change to live routing. Depends on items 3 and 5. This tells you whether the live version (item 23) is worth building.
 25. **Trusted identity header.** Accept an identity header (user, group) from a named fronting proxy and map it to a virtual key or group, so per-key policy (`force_local_only`, `allowed_models`, limits, budgets) applies to users authenticated by JWT or OIDC upstream. Only honoured from configured source addresses, so clients cannot forge it. Build alongside item 22. This is the narrow answer to "marv should do OIDC": marv does not validate tokens itself.
 22. **Team scope above keys.** Teams as a shared allow-list, limit and budget over several keys, defined in YAML. Builds on the `group` label from item 3 and on writable keys (item 12). No SSO, SCIM or billing.
 13. **Azure OpenAI and OpenRouter-style aggregator polish.** Azure is nearly OpenAI-compatible and the cheapest step in provider breadth.
 
+15. **Persistence for usage counts, sticky sessions and Responses-API state.** *(Promoted from Later for audience B.)* A file or `bbolt` snapshot, optional and off by default (P2). With several people sharing the gateway, budgets and limits that reset on every restart or reload stop being a real control, so this is now a dependency of item 3's budgets rather than a nicety. The spec defers it "if ever needed"; for audience B it is needed. Settles open question 3 in favour of a snapshot file.
+19. **MCP tool gateway, proxy-only first slice.** *(Promoted from Later: agents remain marv's main clients.)* ** Proxy and multiplex third-party MCP servers over Streamable HTTP, with per-key tool filtering and allow-lists. Marv already has an MCP server for its own control plane, so the transport exists, but this adds a security surface (tool authorization, upstream credentials) and tool calls that leave the network need a `:local-only` rule (P1): a tool server must be `local: true` to be reachable from a local-only key. Do after items 3 and 20, since both supply the key scoping and hook model it needs. REST-to-MCP conversion (Kong, Higress, APISIX) is not planned.
+
 ## Later (large, or needs a decision first)
 
-14. **Cloud-native provider auth: Bedrock (SigV4) and Vertex (GCP identity).** Nine products cover these, and they are the largest provider gap. They are also the most work and the least aligned with marv's local-first user. Do it if the audience includes teams already on those clouds.
-15. **Optional persistence.** A file or `bbolt` snapshot for sticky sessions, Responses-API state and overrides, so a restart does not drop them. The spec already defers this "if ever needed". Keep it optional (P2).
-16. **Optional shared state and multi-replica.** Redis-backed sessions, limits and breaker state. Eight products offer HA, but every free-tier implementation needs a database. Only worth doing if single-replica proves to be the blocker for real users, and only as opt-in.
+14. **Cloud-native provider auth: Bedrock (SigV4) and Vertex (GCP identity).** *(Parked: no one in the target audience uses them yet.)* Nine products cover these, and they are the largest provider gap. They are also the most work and the least aligned with marv's local-first user. Do it if the audience includes teams already on those clouds.
+16. **Optional shared state and multi-replica.** *(Parked: single-replica stays for audience B.)* Redis-backed sessions, limits and breaker state. Eight products offer HA, but every free-tier implementation needs a database. Only worth doing if single-replica proves to be the blocker for real users, and only as opt-in.
 17. **Semantic cache and embedding-based routing.** Kong, APISIX, Higress, Bifrost and vLLM-SR all need a vector store or embedding service. Marv's LLM classifier already covers routing, so this is low priority.
 18. **Read/write dashboard.** Only after keys and reload exist. Until then the REST/MCP control plane is the write path.
 26. **Audio endpoints (speech-to-text and text-to-speech) via a generic passthrough.** A passthrough that routes on the model name and enforces `:local-only`, with no translation and no capability pruning, so adding an endpoint is cheap. Transcription is among the most privacy-sensitive workloads, which makes this the on-brand case for extra endpoints. Needs multipart parsing, because `model` is a form field. Before building, confirm which of the configured local engines actually serve these paths; the comparison pages do not say.
-19. **MCP tool gateway, proxy-only first slice.** Proxy and multiplex third-party MCP servers over Streamable HTTP, with per-key tool filtering and allow-lists. Marv already has an MCP server for its own control plane, so the transport exists, but this adds a security surface (tool authorization, upstream credentials) and tool calls that leave the network need a `:local-only` rule (P1): a tool server must be `local: true` to be reachable from a local-only key. Do after items 3 and 20, since both supply the key scoping and hook model it needs. REST-to-MCP conversion (Kong, Higress, APISIX) is not planned.
 23. **Adaptive routing, live.** Let observed outcomes adjust classifier or target selection. Only after item 21 shows a signal worth acting on, and it needs a decision on where outcome data lives (open question 3). Must never override `:local-only`, capability pruning or an explicit rule.
-24. **Orgs, SSO and SCIM.** Full tenant identity. Only if the audience is a multi-team organisation (open question 1). Billing stays out.
+24. **Orgs, SSO and SCIM.** *(Parked: out of scope for audience B.)* Full tenant identity, needed only for a multi-team organisation. Billing stays out.
 
 ## Reopened items: where they landed
 
@@ -114,9 +121,9 @@ No decision either way. Revisit when the open questions below are answered.
 
 ## Open questions (these reorder the list)
 
-1. **Who is the audience?** A single homelab user needs reload, retries and TLS. A shared team gateway needs items 3 and 12 first, and possibly 14 and 16.
-2. **Is single-replica a permanent position?** If yes, drop 16 and keep per-replica accounting. If "optional Redis" is acceptable, items 3, 8 and 15 should be designed with a pluggable state interface now (the `internal/store` interface already exists).
-3. **Where do accounting and keys persist without a database?** Options are reset-on-restart (simplest), a snapshot file, or Prometheus as the source of truth.
+1. ~~Who is the audience?~~ **Decided:** scenario B, a small shared group (see [Audience](#audience)).
+2. ~~Is single-replica a permanent position?~~ **Decided for now:** yes. Item 16 is parked, and per-replica accounting is the design. Revisit only if B's users hit a single-replica limit. Keeping a pluggable state interface (the `internal/store` interface already exists) leaves the door open.
+3. **Where do accounting and keys persist without a database?** *Proposed, not yet confirmed:* an optional snapshot file (item 15). Reset-on-restart is acceptable only for sticky sessions.
 4. **How much is cloud-provider breadth worth?** It is the biggest single item and is only justified if users actually need Bedrock or Vertex.
 5. **Adaptive routing:** what counts as an outcome, and is a reporting-only first step enough?
 6. **Teams:** keys with a group label, or a real scope above keys?
