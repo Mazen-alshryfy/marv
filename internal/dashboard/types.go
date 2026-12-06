@@ -78,9 +78,8 @@ type VirtualKeyView struct {
 
 type ProviderView struct {
 	ID               string      `json:"id"`
-	Type             string      `json:"type"`
-	Dialect          string      `json:"dialect"`
-	Dialects         []string    `json:"dialects,omitempty"`
+	Engine           string      `json:"engine,omitempty"`
+	Dialects         []string    `json:"dialects"`
 	Local            bool        `json:"local"`
 	Discover         bool        `json:"discover"`
 	BaseURL          string      `json:"base_url"`
@@ -130,7 +129,10 @@ type ModelView struct {
 	// LocalCapable is virtual-model only: a `:local-only` request to this model
 	// still has a local candidate. It does not mean requests stay local by
 	// default — real local models carry Local instead.
-	LocalCapable bool                 `json:"local_capable,omitempty"`
+	LocalCapable bool `json:"local_capable,omitempty"`
+	// Dialects is virtual-model only: the client dialects it serves (see
+	// VirtualModelView.Dialects).
+	Dialects     []string             `json:"dialects,omitempty"`
 	Status       string               `json:"status"`
 	StatusReason string               `json:"status_reason,omitempty"`
 	LastChecked  *time.Time           `json:"last_checked,omitempty"`
@@ -159,6 +161,9 @@ type VirtualModelView struct {
 	Type              string `json:"type"` // "simple" | "complex"
 	ResponseModelMode string `json:"response_model_mode,omitempty"`
 	LocalCapable      bool   `json:"local_capable"`
+	// Dialects lists the client dialects the virtual model serves, declared or implied
+	// by its targets: "openai" and/or "anthropic", or "typesafe" alone.
+	Dialects []string `json:"dialects"`
 	// CapabilitiesFrom is the resolved canonical `<provider>/<model>` target
 	// from which this virtual model inherits capabilities (same semantics as
 	// ModelView.CapabilitiesFrom; empty when no target is inherited).
@@ -244,7 +249,7 @@ type OverrideInfo struct {
 type ModelCapabilityGap struct {
 	ID           string    `json:"id"`
 	Provider     string    `json:"provider"`
-	ProviderType string    `json:"provider_type"`
+	Engine       string    `json:"engine,omitempty"`
 	MissingAttrs []AttrGap `json:"missing_attrs"`
 	// TableAttrs are attributes known only because marv's embedded capability
 	// table filled them: nothing in config or discovery set them.

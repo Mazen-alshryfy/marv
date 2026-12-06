@@ -8,8 +8,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Circuit-breaker and slot gauges are computed from live state at scrape time by
-// StateCollector instead of being pushed from the request path, so:
+// Circuit-breaker, slot, queue and Responses-state-map gauges are computed from live state
+// at scrape time by StateCollector instead of being pushed from the request path, so:
 //   - the request path takes no lock it did not take before (the collector only
 //     reads CircuitBreaker.Snapshot, the same read path the dashboard uses, plus
 //     the per-provider slot counters under the same mutex, each held just long
@@ -60,7 +60,7 @@ var (
 	)
 	providerQueueDesc = prometheus.NewDesc(
 		"marv_provider_queue_requests",
-		"Requests the provider reported on its last /metrics poll, by state: waiting (vllm:num_requests_waiting) or running (vllm:num_requests_running), including work marv did not send. Only providers whose queue depth marv polls (local vLLM) have this series.",
+		"Requests the provider reported on its last /metrics poll, by state: waiting (vllm:num_requests_waiting; ollaya_requests_queued) or running (vllm:num_requests_running; ollaya_requests_in_flight minus queued), including work marv did not send. Only providers whose queue depth marv polls (engine: vllm or ollaya) have this series.",
 		[]string{"provider", "state"}, nil,
 	)
 	providerQueuePollDesc = prometheus.NewDesc(
@@ -77,6 +77,11 @@ var (
 		"marv_provider_queue_depth_threshold",
 		"Waiting requests at which the provider's queue is marked saturated (threshold=open) and released again (threshold=close), after gpu_pool policy overrides. Absent while the queue signal is disabled (queue_depth_open 0).",
 		[]string{"provider", "threshold"}, nil,
+	)
+	responseStatesDesc = prometheus.NewDesc(
+		"marv_response_states",
+		"Entries in the map from Responses API state (stored responses and conversations, per virtual key) to the target and provider key holding it. Expired entries are removed only when looked up, so the count includes them and tends toward the map's bound; it is not a measure of live state.",
+		nil, nil,
 	)
 )
 
@@ -104,8 +109,9 @@ func (cb *CircuitBreaker) ProviderSlotSnapshot() []ProviderSlotStatus {
 	return out
 }
 
-// StateCollector is a prometheus.Collector exporting circuit-breaker state and
-// per-provider slot utilization, read from the router's live state at scrape time.
+// StateCollector is a prometheus.Collector exporting circuit-breaker state,
+// per-provider slot utilization and queue depth, and the size of the Responses API
+// state map, read from the router's live state at scrape time.
 type StateCollector struct {
 	r *Router
 }
@@ -129,10 +135,14 @@ func (c *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- providerQueuePollDesc
 	ch <- providerQueueSaturatedDesc
 	ch <- providerQueueThresholdDesc
+	ch <- responseStatesDesc
 }
 
 // Collect implements prometheus.Collector.
 func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
+	if states := c.r.ResponseStates(); states != nil {
+		ch <- prometheus.MustNewConstMetric(responseStatesDesc, prometheus.GaugeValue, float64(states.Len()))
+	}
 	cfg := c.r.Snapshot().Cfg
 	cb := c.r.Breaker()
 	if cfg == nil || cb == nil {
@@ -252,7 +262,7 @@ func (c *StateCollector) collectProviders(ch chan<- prometheus.Metric, cfg *conf
 	}
 }
 
-// collectQueue exports the provider's polled request-queue depth (vLLM /metrics), when the
+// collectQueue exports the provider's polled request-queue depth (vLLM or Ollaya /metrics), when the
 // catalog has a reading for it.
 func (c *StateCollector) collectQueue(ch chan<- prometheus.Metric, cb *CircuitBreaker, id string, pCfg *config.ProviderConfig, ps ProviderSlotStatus) {
 	q, ok := c.r.catalog.ProviderQueue(id)

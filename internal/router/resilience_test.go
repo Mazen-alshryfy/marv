@@ -118,7 +118,7 @@ func TestStickySessionLocalOnlyNeverLeaksCloudPin(t *testing.T) {
 
 func TestStickyHitPreservesFallbacksRulesRouteUpdatesAndResponseModelMode(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   response_model_mode: requested
@@ -126,10 +126,10 @@ sessions:
   enabled: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: false
-    base_url: http://127.0.0.1:1
     keys: ["k"]
     passthrough: ["a", "b", "c"]
 routing:
@@ -442,16 +442,17 @@ func TestCircuitBreakerScopingCloudVsPhysicalNeutral429AndClientAbort(t *testing
 func TestCircuitBreakerSlotSaturationNoDoubleCountAndStalePollGuard(t *testing.T) {
 	now := time.Now()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   llama:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:1
     discover: false
     discover_interval: 30s
 `
@@ -499,21 +500,23 @@ providers:
 func TestDrainStopsClassifierTraffic(t *testing.T) {
 	clf := &stubClassifier{returnClass: "fast"}
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   clfbox:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     discover: false
   worker:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
-    base_url: http://127.0.0.1:2
     discover: false
 virtual_providers:
   virtual:
@@ -595,7 +598,7 @@ func TestClassifierUnparseableAnd4xxDoNotTripLocalProviderBreaker(t *testing.T) 
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
@@ -604,10 +607,11 @@ circuit_breakers:
     cooldown: 30s
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: true
-    base_url: ` + srv.URL + `
     discover: true
 virtual_providers:
   virtual:
@@ -688,22 +692,24 @@ virtual_providers:
 func TestCircuitBreakerGPUPoolSlotsArePerProvider(t *testing.T) {
 	now := time.Now()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   la:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:1
   lb:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:2
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
 	if err != nil {

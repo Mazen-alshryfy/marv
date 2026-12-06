@@ -28,12 +28,13 @@ if ! command -v shellcheck >/dev/null; then
     exit 1
 fi
 
-refs="$(grep -rhE '^[[:space:]]*(image:|FROM)[[:space:]]+golang:' Dockerfile .github/workflows \
+golang_ref_re='^[[:space:]]*(image:|FROM([[:space:]]+--platform=[^[:space:]]+)?)[[:space:]]+golang:'
+refs="$(grep -rhE "${golang_ref_re}" Dockerfile .github/workflows \
     | grep -oE 'golang:[^[:space:]]+' | sort -u)"
 if [ "$(grep -c . <<<"${refs}")" -ne 1 ] || [[ "${refs}" != *@sha256:* ]]; then
     echo "The golang toolchain image must be ONE digest-pinned reference everywhere; found:"
     echo "${refs:-<none>}"
-    grep -rnE '^[[:space:]]*(image:|FROM)[[:space:]]+golang:' Dockerfile .github/workflows || true
+    grep -rnE "${golang_ref_re}" Dockerfile .github/workflows || true
     exit 1
 fi
 echo "golang image lockstep: ${refs}"

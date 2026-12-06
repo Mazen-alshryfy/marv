@@ -16,13 +16,13 @@ func TestCapabilityRejectionFromTableInErrorAndDecisionRecord(t *testing.T) {
 		t.Errorf("a rejected request reached the upstream: %s", r.URL.Path)
 	})
 	srv, tel := newReviewTestServer(t, `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   oai:
-    type: openai
-    base_url: `+oai.URL+`
+    endpoint:
+      base_url: `+oai.URL+`
     passthrough: ["gpt-5.4-mini"]
 `)
 	resp, body := postJSON(t, srv.URL+"/v1/chat/completions",

@@ -1,0 +1,29 @@
+# Two cloud providers behind one name: Claude first, Qwen via OpenRouter if it fails.
+# Clients call `virtual/smart`, or a passed-through model directly
+# (`anthropic/claude-opus-5-5`, `openrouter/qwen/qwen3.8-27b`). With no
+# routing.catch_all, any other model name gets a 404.
+version: 2
+
+providers:
+  anthropic:
+    keys: ["${env.ANTHROPIC_API_KEY}"]
+    passthrough: ["claude-*-5-5"]
+  openrouter:
+    keys: ["${env.OPENROUTER_API_KEY}"]
+    passthrough: ["qwen/qwen3.8-27b"]
+
+virtual_keys:
+  me:
+    name: Me
+    key: ${env.MARV_KEY}
+
+virtual_providers:
+  virtual:
+    models:
+      smart:
+        type: simple
+        route:
+          target: anthropic/claude-opus-5-5
+          fallbacks:
+            - target: openrouter/qwen/qwen3.8-27b
+              weight: 100

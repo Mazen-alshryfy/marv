@@ -154,10 +154,16 @@ func translatorTokenUsage(tr dialect.StreamTranslator) *telemetry.TokenUsage {
 type sseUsageTracker struct {
 	pending [][]byte
 	acc     usageFields
+	// state, when set, is shown every line too (see responsesStateObserver).
+	state *responsesStateObserver
 }
 
 func (t *sseUsageTracker) note(line []byte) {
-	if t == nil || !bytes.Contains(line, usageKey) {
+	if t == nil {
+		return
+	}
+	t.state.noteLine(line)
+	if !bytes.Contains(line, usageKey) {
 		return
 	}
 	trimmed := bytes.TrimSpace(line)

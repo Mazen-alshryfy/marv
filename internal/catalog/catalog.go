@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -65,6 +67,11 @@ type ModelEntry struct {
 	// virtual model inherits capabilities (empty for real models). Operator-facing
 	// only: never serialize it to /v1/models clients.
 	CapabilitiesFrom string `json:"capabilities_from,omitempty"`
+
+	// Description and ReleaseDate are what the provider's own model list says about
+	// the model, when it says anything (TypeSafe's does). They are relayed as given.
+	Description string `json:"description,omitempty"`
+	ReleaseDate string `json:"release_date,omitempty"`
 }
 
 // SlotStats captures live slot utilization for local servers (e.g. llama.cpp /slots).
@@ -81,7 +88,7 @@ func (s SlotStats) Utilization() float64 {
 	return float64(s.Busy) / float64(s.Total)
 }
 
-// QueueStats captures live request queue depth for local servers (e.g. vLLM /metrics).
+// QueueStats captures live request queue depth for local servers (vLLM or Ollaya /metrics).
 type QueueStats struct {
 	Waiting   int
 	Running   int
@@ -130,6 +137,9 @@ type compiledAlias struct {
 type discoveredModel struct {
 	upstreamID   string
 	capabilities *config.Capabilities
+	// description and releaseDate are what a TypeSafe model list says about the model.
+	description string
+	releaseDate string
 }
 
 // Catalog manages model discovery, aliasing, zero-cost health checks, and capability state.
@@ -574,7 +584,7 @@ func (c *Catalog) ProbeTimeout() time.Duration {
 	return c.client.Timeout
 }
 
-// ProviderQueue returns the latest polled queue depth for a local provider (e.g. vLLM /metrics), if known.
+// ProviderQueue returns the latest polled queue depth for a provider (vLLM or Ollaya /metrics), if known.
 func (c *Catalog) ProviderQueue(providerID string) (QueueStats, bool) {
 	pr, ok := c.providers[providerID]
 	if !ok {
@@ -640,6 +650,34 @@ func (c *Catalog) SelectKeyWithIndex(providerID string) (string, int) {
 		}
 	}
 	return pr.cfg.Keys[bestIdx], bestIdx
+}
+
+// KeyFingerprint identifies an upstream API key without revealing it, so state can
+// remember which key was used across a config reload that reorders the key list. Empty
+// for the empty key of a keyless provider.
+func KeyFingerprint(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
+}
+
+// SelectKeyByFingerprint returns the provider's key with the given fingerprint and its
+// index, whatever its cooldown or quarantine state: the caller needs that key and no
+// other. ok is false when the provider no longer has such a key. It does not advance
+// the round-robin cursor.
+func (c *Catalog) SelectKeyByFingerprint(providerID, fingerprint string) (key string, idx int, ok bool) {
+	pr, found := c.providers[providerID]
+	if !found || fingerprint == "" {
+		return "", -1, false
+	}
+	for i, k := range pr.cfg.Keys {
+		if KeyFingerprint(k) == fingerprint {
+			return k, i, true
+		}
+	}
+	return "", -1, false
 }
 
 // RecordPassiveFailure updates model-scoped and key-scoped health from live traffic signals
@@ -809,7 +847,7 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	}
 	pr.mu.RUnlock()
 
-	if pr.cfg.BaseURL == "" {
+	if pr.cfg.Endpoint.BaseURL == "" {
 		pr.mu.Lock()
 		pr.status = StatusUnhealthy
 		pr.statusReason = "missing base_url"
@@ -836,9 +874,9 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 		return
 	}
 
-	// Optional zero-cost local metadata probes for llama.cpp / strata.
+	// Optional zero-cost metadata and slot probes for llama.cpp (and compatible forks).
 	var slots SlotStats
-	if pr.cfg.Local && (pr.cfg.Type == "llamacpp" || pr.cfg.Type == "strata") {
+	if pr.cfg.Endpoint.Engine == config.EngineLlamaCpp {
 		if propsCaps, totalSlots := c.probeLlamaProps(ctx, pr); propsCaps != nil {
 			for _, dm := range discovered {
 				dm.capabilities = dm.capabilities.Merge(propsCaps)
@@ -869,12 +907,13 @@ func (c *Catalog) refreshProvider(ctx context.Context, pr *providerRuntime) {
 	pr.mu.Unlock()
 }
 
-// refreshQueue polls live queue depth for local vLLM providers. It runs after the
+// refreshQueue polls live queue depth for vLLM and Ollaya providers. It runs after the
 // provider's discovery result has been published (see StartPolling and RefreshAll), so a
 // slow or hanging /metrics never delays a /v1/models status change. It is skipped while
 // the provider is unhealthy or backing off from a rate-limited probe.
 func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
-	if !pr.cfg.Local || pr.cfg.Type != "vllm" || pr.cfg.BaseURL == "" {
+	parse := queueMetricsParser(pr.cfg.Endpoint.Engine)
+	if parse == nil || pr.cfg.Endpoint.BaseURL == "" {
 		return
 	}
 	pr.mu.RLock()
@@ -883,7 +922,7 @@ func (c *Catalog) refreshQueue(ctx context.Context, pr *providerRuntime) {
 	if skip {
 		return
 	}
-	if q, ok := c.probeVLLMMetrics(ctx, pr); ok {
+	if q, ok := c.probeQueueMetrics(ctx, pr, parse); ok {
 		pr.mu.Lock()
 		pr.queue = q
 		pr.hasQueue = true
@@ -919,8 +958,9 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 	usedKeyIdx := -1
 
 	for page := 0; page < maxModelPages; page++ {
-		modelsURL := pr.cfg.BaseURL + "/v1/models"
-		if pr.cfg.Dialect == "anthropic" {
+		primaryDialect := pr.cfg.PrimaryDialect()
+		modelsURL := pr.cfg.Endpoint.BaseURL + "/v1/models"
+		if primaryDialect == "anthropic" {
 			q := url.Values{}
 			q.Set("limit", "1000")
 			if afterID != "" {
@@ -935,7 +975,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		}
 		if key, idx := c.SelectKeyWithIndex(pr.id); key != "" {
 			usedKeyIdx = idx
-			if pr.cfg.Dialect == "anthropic" {
+			if primaryDialect == "anthropic" {
 				req.Header.Set("x-api-key", key)
 				req.Header.Set("anthropic-version", "2023-06-01")
 			} else {
@@ -969,7 +1009,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		}
 
 		parse := parseModelsResponse
-		if pr.cfg.Dialect == config.DialectTypeSafe {
+		if primaryDialect == config.DialectTypeSafe {
 			parse = parseTypeSafeModelsResponse
 		}
 		pageModels, hasMore, lastID, err := parse(body)
@@ -980,7 +1020,7 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 			all[k] = v
 		}
 
-		if pr.cfg.Dialect != "anthropic" || !hasMore || lastID == "" || lastID == afterID {
+		if primaryDialect != "anthropic" || !hasMore || lastID == "" || lastID == afterID {
 			break
 		}
 		afterID = lastID
@@ -999,7 +1039,7 @@ func (c *Catalog) markProbeError(pr *providerRuntime, now time.Time, reason stri
 }
 
 func (c *Catalog) probeLlamaProps(ctx context.Context, pr *providerRuntime) (*config.Capabilities, int) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/props", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.Endpoint.BaseURL+"/props", nil)
 	if err != nil {
 		return nil, 0
 	}
@@ -1041,7 +1081,7 @@ func (c *Catalog) probeLlamaProps(ctx context.Context, pr *providerRuntime) (*co
 }
 
 func (c *Catalog) probeLlamaSlots(ctx context.Context, pr *providerRuntime) (SlotStats, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/slots", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.Endpoint.BaseURL+"/slots", nil)
 	if err != nil {
 		return SlotStats{}, false
 	}
@@ -1072,11 +1112,25 @@ func (c *Catalog) probeLlamaSlots(ctx context.Context, pr *providerRuntime) (Slo
 	return SlotStats{Total: len(rawSlots), Busy: busy, UpdatedAt: time.Now()}, len(rawSlots) > 0
 }
 
-// probeVLLMMetrics polls vLLM's zero-cost Prometheus /metrics endpoint for live queue depth
-// (`vllm:num_requests_waiting` and `vllm:num_requests_running`). Failures are ignored cleanly
-// so vLLM deployments that do not expose /metrics keep working without degradation.
-func (c *Catalog) probeVLLMMetrics(ctx context.Context, pr *providerRuntime) (QueueStats, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.BaseURL+"/metrics", nil)
+// queueMetricsParser returns the parser for the engine's Prometheus queue-depth gauges, or
+// nil when marv polls no queue depth for the engine.
+func queueMetricsParser(engine string) func(body []byte) (waiting int, running int, ok bool) {
+	switch engine {
+	case config.EngineVLLM:
+		return parseVLLMMetrics
+	case config.EngineOllaya:
+		return parseOllayaMetrics
+	default:
+		return nil
+	}
+}
+
+// probeQueueMetrics polls the provider's zero-cost Prometheus /metrics endpoint for live
+// queue depth (vLLM `vllm:num_requests_waiting` and `vllm:num_requests_running`; Ollaya
+// `ollaya_requests_queued` and `ollaya_requests_in_flight`). Failures are ignored cleanly
+// so deployments that do not expose /metrics keep working without degradation.
+func (c *Catalog) probeQueueMetrics(ctx context.Context, pr *providerRuntime, parse func([]byte) (int, int, bool)) (QueueStats, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.cfg.Endpoint.BaseURL+"/metrics", nil)
 	if err != nil {
 		return QueueStats{}, false
 	}
@@ -1096,7 +1150,7 @@ func (c *Catalog) probeVLLMMetrics(ctx context.Context, pr *providerRuntime) (Qu
 	if err != nil {
 		return QueueStats{}, false
 	}
-	waiting, running, ok := parseVLLMMetrics(body)
+	waiting, running, ok := parse(body)
 	if !ok {
 		return QueueStats{}, false
 	}
@@ -1135,6 +1189,45 @@ func parseVLLMMetrics(body []byte) (waiting int, running int, ok bool) {
 		return 0, 0, false
 	}
 	return int(math.Round(waitingSum)), int(math.Round(runningSum)), true
+}
+
+// parseOllayaMetrics extracts queue depth from Ollaya's Prometheus text exposition.
+// `ollaya_requests_queued{model}` counts the requests waiting (for a load, a slot or the
+// forward pass ahead of them) and `ollaya_requests_in_flight{model}` counts waiting plus
+// running, so running is the difference. Both are summed over models. Ollaya emits a
+// model's samples only once the model has been requested, so on an idle server the
+// family's `# TYPE` line is the only sign of it and reads as an empty queue.
+func parseOllayaMetrics(body []byte) (waiting int, running int, ok bool) {
+	var queuedSum, inFlightSum float64
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if line[0] == '#' {
+			if f := strings.Fields(line); len(f) >= 3 && f[1] == "TYPE" && f[2] == "ollaya_requests_queued" {
+				ok = true
+			}
+			continue
+		}
+		name, val, parsed := parsePromSampleLine(line)
+		if !parsed || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+			continue
+		}
+		switch name {
+		case "ollaya_requests_queued":
+			queuedSum += val
+			ok = true
+		case "ollaya_requests_in_flight":
+			inFlightSum += val
+		}
+	}
+	if !ok {
+		return 0, 0, false
+	}
+	return int(math.Round(queuedSum)), int(math.Round(math.Max(inFlightSum-queuedSum, 0))), true
 }
 
 func parsePromSampleLine(line string) (name string, val float64, ok bool) {
@@ -1190,14 +1283,16 @@ func parsePromSampleLine(line string) (name string, val float64, ok bool) {
 	return name, f, true
 }
 
+// parseModelsResponse decodes a /v1/models-shaped list from any upstream marv
+// polls. The entry union and the lenient, per-field decoding rules live in
+// vendor_model_lists.go (issue #34): optional vendor metadata may never fail
+// discovery, so a foreign shape under these keys degrades one field, not the
+// provider. vLLM's max_model_len keeps its original strictly typed decode.
 func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {
 	var envelope struct {
-		Data []struct {
-			ID          string `json:"id"`
-			MaxModelLen int    `json:"max_model_len"` // vLLM field
-		} `json:"data"`
-		HasMore bool   `json:"has_more"`
-		LastID  string `json:"last_id"`
+		Data    []modelListEntry `json:"data"`
+		HasMore bool             `json:"has_more"`
+		LastID  string           `json:"last_id"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, false, "", err
@@ -1207,14 +1302,9 @@ func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMo
 		if item.ID == "" {
 			continue
 		}
-		var caps *config.Capabilities
-		if item.MaxModelLen > 0 {
-			n := item.MaxModelLen
-			caps = &config.Capabilities{ContextWindow: &n, MaxInputTokens: &n}
-		}
 		out[item.ID] = &discoveredModel{
 			upstreamID:   item.ID,
-			capabilities: caps,
+			capabilities: vendorEntryCaps(item),
 		}
 		lastID = item.ID
 	}
@@ -1509,6 +1599,17 @@ func (c *Catalog) rebuildEntries() {
 		}
 		for refModel := range refModels {
 			ensureTracked(refModel, false)
+		}
+
+		// Carry over what the provider's list says about each model. Entries behind
+		// an alias are left out: their upstream identity is not shown downstream.
+		for canon, e := range next {
+			if e.Provider != id || canon != id+"/"+e.UpstreamID {
+				continue
+			}
+			if dm := discovered[e.UpstreamID]; dm != nil {
+				e.Description, e.ReleaseDate = dm.description, dm.releaseDate
+			}
 		}
 	}
 
@@ -1870,4 +1971,10 @@ type RequestCapabilities struct {
 	HasStructuredOutput  bool
 	EstimatedInputTokens int
 	RequestedMaxOutput   int
+	// ResponsesAPI is set for a request that arrived on POST /v1/responses and
+	// can only be served by a model reachable through that endpoint.
+	ResponsesAPI bool
+	// HostedTools lists the Responses API built-in tool types the request
+	// uses (set only together with ResponsesAPI).
+	HostedTools []string
 }

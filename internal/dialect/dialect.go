@@ -54,6 +54,10 @@ const (
 	Anthropic = "anthropic"
 )
 
+// Responses names the OpenAI Responses API request and response shape in messages and
+// records. It is not a provider dialect: providers that serve it speak OpenAI.
+const Responses = "openai-responses"
+
 // CanTranslate reports whether marv can translate inference requests and responses
 // between fromDialect and toDialect. Same-dialect pairs return true (though callers
 // should always prefer lossless passthrough when the upstream speaks the client dialect).
@@ -62,7 +66,9 @@ func CanTranslate(fromDialect, toDialect string) bool {
 		return true
 	}
 	return (fromDialect == OpenAI && toDialect == Anthropic) ||
-		(fromDialect == Anthropic && toDialect == OpenAI)
+		(fromDialect == Anthropic && toDialect == OpenAI) ||
+		// One way only: a chat model can answer TypeSafe questions, not the reverse.
+		(fromDialect == TypeSafe && (toDialect == OpenAI || toDialect == Anthropic))
 }
 
 func isSupported(d string) bool {
@@ -93,6 +99,69 @@ type RequestOptions struct {
 	// whenever translation maps a requested thinking level to a different
 	// supported level (e.g. xhigh -> high on a model that does not accept it).
 	OnThinkingAdjustment func(requested, effective string)
+	// ThinkingForm, SamplingParams and OutputLimitField are the target model's
+	// declared request forms (config.Capabilities fields of the same names).
+	// Each overrides the rule otherwise derived from the upstream model name;
+	// the zero value keeps that rule.
+	//
+	// ThinkingForm is "adaptive", "manual" or "none" for an Anthropic upstream.
+	ThinkingForm string
+	// SamplingParams says whether the upstream accepts non-default temperature
+	// and top_p. False drops both in either direction; true keeps them; nil
+	// leaves an Anthropic upstream to the model-name rule and passes them
+	// through to an OpenAI upstream.
+	SamplingParams *bool
+	// OutputLimitField is "max_tokens" or "max_completion_tokens" for an
+	// OpenAI upstream.
+	OutputLimitField string
+	// StructuredOutputs says whether the upstream model enforces a JSON schema on
+	// its answer. Only a translated TypeSafe request reads it: true sends the
+	// schema; false and nil (unknown) leave it out and rely on the prompt.
+	StructuredOutputs *bool
+}
+
+// Declared request forms, spelled as config.Capabilities spells them.
+const (
+	thinkingFormAdaptive = "adaptive"
+	thinkingFormManual   = "manual"
+	thinkingFormNone     = "none"
+
+	outputLimitMaxTokens           = "max_tokens"
+	outputLimitMaxCompletionTokens = "max_completion_tokens"
+)
+
+// thinkingFormFor resolves the thinking form for an Anthropic upstream model:
+// the declared form when there is one, otherwise the model-name rule.
+func (o *RequestOptions) thinkingFormFor(model string) string {
+	switch o.ThinkingForm {
+	case thinkingFormAdaptive, thinkingFormManual, thinkingFormNone:
+		return o.ThinkingForm
+	}
+	if usesAdaptiveThinking(model) {
+		return thinkingFormAdaptive
+	}
+	return thinkingFormManual
+}
+
+// dropsSamplingParams reports whether temperature and top_p must be left out
+// of a request to an Anthropic upstream model.
+func (o *RequestOptions) dropsSamplingParams(model string) bool {
+	if o.SamplingParams != nil {
+		return !*o.SamplingParams
+	}
+	return rejectsSamplingParams(model)
+}
+
+// takesMaxCompletionTokens reports whether an OpenAI upstream model takes
+// max_completion_tokens instead of max_tokens.
+func (o *RequestOptions) takesMaxCompletionTokens(model string) bool {
+	switch o.OutputLimitField {
+	case outputLimitMaxCompletionTokens:
+		return true
+	case outputLimitMaxTokens:
+		return false
+	}
+	return usesMaxCompletionTokens(model)
 }
 
 func (o *RequestOptions) orEmpty() *RequestOptions {
@@ -104,13 +173,21 @@ func (o *RequestOptions) orEmpty() *RequestOptions {
 
 // TranslateRequest translates an inference request JSON body from fromDialect into
 // toDialect, setting the upstream model name. opts supplies the target model's
-// declared thinking levels (see RequestOptions); nil uses defaults.
+// declared thinking levels and request forms (see RequestOptions); nil uses defaults.
 func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel string, opts *RequestOptions) ([]byte, error) {
 	switch {
 	case fromDialect == OpenAI && toDialect == Anthropic:
 		return openAIToAnthropicRequest(body, upstreamModel, opts.orEmpty())
 	case fromDialect == Anthropic && toDialect == OpenAI:
 		return anthropicToOpenAIRequest(body, upstreamModel, opts.orEmpty())
+	case fromDialect == TypeSafe && toDialect == OpenAI:
+		return typeSafeToOpenAIRequest(body, upstreamModel, opts.orEmpty())
+	case fromDialect == TypeSafe && toDialect == Anthropic:
+		chat, err := typeSafeToOpenAIRequest(body, upstreamModel, opts.orEmpty())
+		if err != nil {
+			return nil, err
+		}
+		return openAIToAnthropicRequest(chat, upstreamModel, opts.orEmpty())
 	default:
 		return nil, fmt.Errorf("unsupported request translation %q -> %q", fromDialect, toDialect)
 	}

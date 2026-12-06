@@ -51,10 +51,14 @@ run_tests() {
     fi
 }
 
-# Validate the reference config with placeholder env vars: a config that will
-# not load here will not load in the cluster.
+# Validate the reference config and the README's example configs with
+# placeholder env vars: a config that will not load here will not load in the
+# cluster, and a README example that does not load is worse than none.
 config() {
-    go run ./cmd/marv -validate -allow-missing-env -config configs/real-world.yaml
+    local f
+    for f in configs/real-world.yaml configs/examples/*.yaml; do
+        go run ./cmd/marv -validate -allow-missing-env -config "${f}"
+    done
 }
 
 [ "$#" -gt 0 ] || set -- fmt vet test config

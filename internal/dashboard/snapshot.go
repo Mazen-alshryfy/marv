@@ -79,14 +79,18 @@ func (d *Dashboard) buildState() *StateView {
 	pidx := buildProviderIndex(cfg, d.catalog)
 	providers := buildProviders(cfg, pidx)
 	virtualModels, vmLocalCapable := buildVirtualModels(snap, overridden)
-	models := buildModels(cfg, d.catalog, referenced, metricsIdx, pidx, vmLocalCapable)
+	vmDialects := make(map[string][]string, len(virtualModels))
+	for _, vm := range virtualModels {
+		vmDialects[vm.ID] = vm.Dialects
+	}
+	models := buildModels(cfg, d.catalog, referenced, metricsIdx, pidx, vmLocalCapable, vmDialects)
 
 	// Capability gaps: real models with unknown (nil) capability attributes.
 	gaps := make([]ModelCapabilityGap, 0)
-	provTypeByID := make(map[string]string, len(cfg.Providers))
+	provEngineByID := make(map[string]string, len(cfg.Providers))
 	for id, p := range cfg.Providers {
 		if p != nil {
-			provTypeByID[id] = p.Type
+			provEngineByID[id] = p.Endpoint.Engine
 		}
 	}
 	for i := range models {
@@ -101,7 +105,7 @@ func (d *Dashboard) buildState() *StateView {
 		gaps = append(gaps, ModelCapabilityGap{
 			ID:           m.ID,
 			Provider:     m.Provider,
-			ProviderType: provTypeByID[m.Provider],
+			Engine:       provEngineByID[m.Provider],
 			MissingAttrs: m.MissingAttrs,
 			TableAttrs:   tableAttrs,
 		})
@@ -276,12 +280,11 @@ func buildProviders(cfg *config.Config, pidx map[string]*providerIndex) []Provid
 		}
 		view := ProviderView{
 			ID:               id,
-			Type:             p.Type,
-			Dialect:          p.Dialect,
-			Dialects:         append([]string(nil), p.Dialects...),
+			Engine:           p.Endpoint.Engine,
+			Dialects:         append([]string{}, p.Endpoint.Dialects...),
 			Local:            p.Local,
 			Discover:         p.Discover,
-			BaseURL:          sanitizeURLForView(p.BaseURL),
+			BaseURL:          sanitizeURLForView(p.Endpoint.BaseURL),
 			DiscoverInterval: p.DiscoverInterval.Duration.String(),
 			Keys:             len(p.Keys),
 			Passthrough:      p.Passthrough,
@@ -341,6 +344,7 @@ func buildModels(
 	metricsIdx *metricsIndex,
 	pidx map[string]*providerIndex,
 	vmLocalCapable map[string]bool,
+	vmDialects map[string][]string,
 ) []ModelView {
 	entries := cat.ListAll()
 	byID := make(map[string]*ModelView, len(entries))
@@ -353,7 +357,7 @@ func buildModels(
 		mv := modelViewFromEntry(e, referenced, pi)
 		if pi != nil {
 			if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
-				mv.MissingAttrs = missingCapabilities(p.Type, e.Capabilities)
+				mv.MissingAttrs = missingCapabilities(p.Endpoint.Engine, e.Capabilities)
 			}
 			modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
 			if mv.Aliased {
@@ -384,6 +388,7 @@ func buildModels(
 		mv := modelViewFromEntry(e, nil, nil)
 		mv.Aliased = false
 		mv.LocalCapable = vmLocalCapable[e.ID]
+		mv.Dialects = vmDialects[e.ID]
 		byID[e.ID] = &mv
 	}
 
@@ -565,6 +570,7 @@ func buildVirtualModels(snap *router.Snapshot, overridden map[string]bool) ([]Vi
 			Type:              k.vm.Type,
 			ResponseModelMode: k.vm.ResponseModelMode,
 			LocalCapable:      lc,
+			Dialects:          append([]string{}, snap.VirtualModelDialects(k.id)...),
 			CapabilitiesFrom:  k.vm.ResolveCapabilitiesTarget(),
 			Summary:           make([]string, 0),
 		}

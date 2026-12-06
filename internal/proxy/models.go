@@ -3,12 +3,14 @@ package proxy
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/dialect"
 	"github.com/mwpastore/marv/internal/router"
 )
 
@@ -71,16 +73,68 @@ type modelObject struct {
 	MarvLocal        bool                 `json:"marv_local"`
 	MarvVirtual      bool                 `json:"marv_virtual"`
 	MarvCapabilities *config.Capabilities `json:"marv_capabilities,omitempty"`
+	// MarvDialects lists the client dialects that can use the model. A chat model
+	// serves "openai", "anthropic" and "typesafe" (marv translates between the chat
+	// dialects, and a POST /v1/systemone request for a chat model); a TypeSafe model
+	// serves "typesafe" alone; a virtual model serves what its targets all can, narrowed
+	// by its `dialects`.
+	MarvDialects []string `json:"marv_dialects,omitempty"`
+
+	// declaresTypeSafe is set for a virtual model whose `dialects` lists typesafe.
+	declaresTypeSafe bool
+
+	// TypeSafe's own model fields, set from the upstream's model list where it has
+	// them. They are also what the list's `models` array carries.
+	description string
+	releaseDate string
 }
 
-// modelList is the GET /v1/models envelope: the OpenAI list shape
-// (object, data) plus the Anthropic page fields (has_more, first_id, last_id).
+// typeSafeModel is one entry of the `models` array of GET /v1/models: the TypeSafe API's
+// model object.
+type typeSafeModel struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	ReleaseDate string `json:"release_date"`
+}
+
+// listedForChat reports whether the model belongs in `data`, the list chat clients read:
+// it can serve a chat dialect. (A model whose dialects are unknown is kept there.)
+func (m modelObject) listedForChat() bool {
+	return len(m.MarvDialects) == 0 || slices.Contains(m.MarvDialects, dialect.OpenAI) || slices.Contains(m.MarvDialects, dialect.Anthropic)
+}
+
+// listedForTypeSafe reports whether the model belongs in `models`, the list TypeSafe
+// clients read: it is meant for POST /v1/systemone, either because it serves nothing
+// else or because it is a virtual model that declares typesafe. Every other chat model
+// can be named on that endpoint too (the request is translated), but listing them all
+// there would bury the models that are for it.
+func (m modelObject) listedForTypeSafe() bool {
+	return m.declaresTypeSafe || (len(m.MarvDialects) == 1 && m.MarvDialects[0] == config.DialectTypeSafe)
+}
+
+func (m modelObject) typeSafeModel() typeSafeModel {
+	out := typeSafeModel{Name: m.ID, Description: m.description, ReleaseDate: m.releaseDate}
+	if out.ReleaseDate == "" {
+		out.ReleaseDate = modelCreatedRFC3339
+	}
+	return out
+}
+
+// modelList is the GET /v1/models envelope. It is three APIs' list shapes at once, so
+// no client has to say which it is: the OpenAI shape (object, data), the Anthropic page
+// fields (has_more, first_id, last_id), and the TypeSafe shape (models).
+//
+// `data` holds the models chat clients can use. `models` holds the ones meant for POST
+// /v1/systemone (see listedForTypeSafe); a virtual model that declares typesafe next to
+// a chat dialect is in both. `models` is not paginated (the TypeSafe API has no
+// pagination), so every page carries all of it.
 type modelList struct {
-	Object  string        `json:"object"`
-	Data    []modelObject `json:"data"`
-	HasMore bool          `json:"has_more"`
-	FirstID *string       `json:"first_id"`
-	LastID  *string       `json:"last_id"`
+	Object  string          `json:"object"`
+	Data    []modelObject   `json:"data"`
+	HasMore bool            `json:"has_more"`
+	FirstID *string         `json:"first_id"`
+	LastID  *string         `json:"last_id"`
+	Models  []typeSafeModel `json:"models"`
 }
 
 // anthropicTokenLimits maps marv capabilities onto Anthropic's
@@ -99,9 +153,13 @@ func anthropicTokenLimits(c *config.Capabilities) (maxInput, maxOutput *int) {
 	return maxInput, c.MaxOutputTokens
 }
 
-func newModelObject(e *catalog.ModelEntry) modelObject {
+func newModelObject(e *catalog.ModelEntry, snap *router.Snapshot) modelObject {
 	maxInput, maxOutput := anthropicTokenLimits(e.Capabilities)
 	return modelObject{
+		MarvDialects:     snap.ModelDialects(e.ID),
+		declaresTypeSafe: e.Virtual && snap.VirtualModelDeclaresDialect(e.ID, config.DialectTypeSafe),
+		description:      e.Description,
+		releaseDate:      e.ReleaseDate,
 		ID:               e.ID,
 		Object:           "model",
 		Created:          modelCreatedUnix,
@@ -122,7 +180,7 @@ func newModelObject(e *catalog.ModelEntry) modelObject {
 }
 
 func modelObjectForKey(e *catalog.ModelEntry, auth *router.AuthResult) modelObject {
-	obj := newModelObject(e)
+	obj := newModelObject(e, auth.Snapshot())
 	// Never hand a key a link to a base model it may not itself see (or to a
 	// suppressed literal `:local-only` catalog entry): the variant annotation
 	// must not reveal IDs absent from this key's own listing.
@@ -132,8 +190,8 @@ func modelObjectForKey(e *catalog.ModelEntry, auth *router.AuthResult) modelObje
 	return obj
 }
 
-func newLocalOnlyModelObject(e *catalog.ModelEntry) modelObject {
-	obj := newModelObject(e)
+func newLocalOnlyModelObject(e *catalog.ModelEntry, snap *router.Snapshot) modelObject {
+	obj := newModelObject(e, snap)
 	obj.ID = e.ID + localOnlySuffix
 	obj.DisplayName = obj.ID
 	obj.MarvVariantOf = e.ID
@@ -189,7 +247,7 @@ func (s *Server) visibleModels(auth *router.AuthResult, healthyOnly bool) []mode
 		data = append(data, modelObjectForKey(e, auth))
 
 		if isLocalOnlyEligible(e, snap) {
-			data = append(data, newLocalOnlyModelObject(e))
+			data = append(data, newLocalOnlyModelObject(e, snap))
 		}
 	}
 
@@ -209,7 +267,7 @@ func (s *Server) visibleModel(auth *router.AuthResult, id string) (modelObject, 
 		if !found || !entryVisible(e, auth, false) || !isLocalOnlyEligible(e, auth.Snapshot()) {
 			return modelObject{}, false
 		}
-		return newLocalOnlyModelObject(e), true
+		return newLocalOnlyModelObject(e, auth.Snapshot()), true
 	}
 	e, found := s.catalog.Get(id)
 	if !found || !entryVisible(e, auth, false) {
@@ -244,10 +302,20 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 
 	// Exposure, the key's allow-list and healthy_only are applied before
 	// pagination, so cursors only ever walk the list this key may see.
-	data := s.visibleModels(auth, q.Get("healthy_only") == "true")
+	all := s.visibleModels(auth, q.Get("healthy_only") == "true")
+	data := make([]modelObject, 0, len(all))
+	typeSafe := []typeSafeModel{}
+	for _, m := range all {
+		if m.listedForTypeSafe() {
+			typeSafe = append(typeSafe, m.typeSafeModel())
+		}
+		if m.listedForChat() {
+			data = append(data, m)
+		}
+	}
 	page, hasMore := paginateModels(data, afterID, beforeID, limit)
 
-	out := modelList{Object: "list", Data: page, HasMore: hasMore}
+	out := modelList{Object: "list", Data: page, HasMore: hasMore, Models: typeSafe}
 	if len(page) > 0 {
 		first, last := page[0].ID, page[len(page)-1].ID
 		out.FirstID, out.LastID = &first, &last

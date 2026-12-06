@@ -71,7 +71,7 @@ func TestOTLPExportCarriesNoPromptTextForLocalOnly(t *testing.T) {
 	defer infB.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 telemetry:
@@ -80,22 +80,25 @@ telemetry:
     endpoint: ` + collector.URL + `
 providers:
   clf:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + clf.URL + `
     local: true
-    base_url: ` + clf.URL + `
     discover: true
   infa:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + infA.URL + `
     local: true
-    base_url: ` + infA.URL + `
     discover: true
   infb:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + infB.URL + `
     local: true
-    base_url: ` + infB.URL + `
     discover: true
 virtual_providers:
   virtual:

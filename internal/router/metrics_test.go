@@ -13,6 +13,7 @@ import (
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 )
@@ -20,7 +21,7 @@ import (
 // metricsTestYAML has one local provider with its own shared scope (la), one
 // provider in a gpu_pool (lb) and one cloud provider with no shared scope.
 const metricsTestYAML = `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
@@ -33,21 +34,23 @@ circuit_breakers:
       slot_utilization_close: 0.5
 providers:
   la:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
   lb:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:2
     passthrough: ["m2"]
   cloud:
-    type: openrouter
-    dialect: openai
-    base_url: http://127.0.0.1:3
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:3
 virtual_providers:
   v:
     models:
@@ -303,11 +306,12 @@ func TestStateCollectorDropsSeriesAfterReload(t *testing.T) {
 	// providers it was built with, so lb/m2 (a passthrough model) is still in it:
 	// the effective config, not the catalog, decides what a live provider is.
 	reloaded := strings.Replace(metricsTestYAML, `  lb:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: true
     gpu_pool: gpu0
-    base_url: http://127.0.0.1:2
     passthrough: ["m2"]
 `, "", 1)
 	reloaded = strings.Replace(reloaded, `            - target: lb/m2
@@ -354,15 +358,18 @@ func TestStateCollectorQueueFromFakeVLLM(t *testing.T) {
 	defer vllm.Close()
 
 	yaml := strings.Replace(metricsTestYAML, `  cloud:
-    type: openrouter`, `  vq:
-    type: vllm
-    dialect: openai
+    endpoint:
+      dialects: [openai]`, `  vq:
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: `+vllm.URL+`
     local: true
     discover: true
     gpu_pool: gpu1
-    base_url: `+vllm.URL+`
   cloud:
-    type: openrouter`, 1)
+    endpoint:
+      dialects: [openai]`, 1)
 	yaml = strings.Replace(yaml, `  pools:
 `, `  pools:
     gpu1:
@@ -416,5 +423,24 @@ func TestStateCollectorQueueFromFakeVLLM(t *testing.T) {
 	if got[providerKey("marv_provider_queue_requests", "vq", "state", "waiting")] != 1 || got[providerKey("marv_provider_queue_saturated", "vq")] != 0 {
 		t.Errorf("after release: waiting=%v saturated=%v, want 1 and 0",
 			got[providerKey("marv_provider_queue_requests", "vq", "state", "waiting")], got[providerKey("marv_provider_queue_saturated", "vq")])
+	}
+}
+
+func TestStateCollectorResponseStates(t *testing.T) {
+	rt, _, _ := newMetricsTestRouter(t, metricsTestYAML)
+	key := seriesKey("marv_response_states", nil)
+
+	if v, ok := gather(t, rt)[key]; !ok || v != 0 {
+		t.Fatalf("empty map: %s = %v (present %v), want 0", key, v, ok)
+	}
+
+	states := rt.ResponseStates()
+	st := store.ResponseState{TargetID: "cloud/m3", ProviderID: "cloud"}
+	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st)
+	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateConversation, ID: "conv_1"}, st)
+	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st) // update, not a new entry
+
+	if got := gather(t, rt); got[key] != 2 {
+		t.Errorf("%s = %v, want 2", key, got[key])
 	}
 }

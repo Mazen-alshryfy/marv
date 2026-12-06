@@ -80,6 +80,53 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 		t.Fatalf("unexpected review decision: %+v %+v", dec, dec.Candidates)
 	}
 
+	// Verify word-boundary semantics (\b) on every regex routing rule in real-world.yaml
+	// (positive matches at start-of-string and after non-word separators, plus negative
+	// cases where letters precede the suffix or follow it).
+	wordBoundaryCases := []struct {
+		model    string
+		wantRule string // "" means must NOT match any rule (falls through to catch_all)
+	}{
+		// route-reviewer: r"\breview$"
+		{model: "review", wantRule: "route-reviewer"},
+		{model: "code-review", wantRule: "route-reviewer"},
+		{model: "team/review", wantRule: "route-reviewer"},
+		{model: "preview", wantRule: ""},
+		{model: "codereview", wantRule: ""},
+		{model: "review-v2", wantRule: ""},
+		// route-small: r"\bsm(?:al|o)l$"
+		{model: "small", wantRule: "route-small"},
+		{model: "smol", wantRule: "route-small"},
+		{model: "my-small", wantRule: "route-small"},
+		{model: "my/smol", wantRule: "route-small"},
+		{model: "xsmall", wantRule: ""},
+		{model: "verysmol", wantRule: ""},
+		{model: "small-v2", wantRule: ""},
+		// route-system-one: r"\bs(?:ystem)?-?(?:1|one)$"
+		{model: "s1", wantRule: "route-system-one"},
+		{model: "system-1", wantRule: "route-system-one"},
+		{model: "system-one", wantRule: "route-system-one"},
+		{model: "my/systemone", wantRule: "route-system-one"},
+		{model: "foo-s-one", wantRule: "route-system-one"},
+		{model: "xs1", wantRule: ""},
+		{model: "mysystem1", wantRule: ""},
+		{model: "system-1-fast", wantRule: ""},
+	}
+	for _, tc := range wordBoundaryCases {
+		t.Run("word-boundary/"+tc.model, func(t *testing.T) {
+			got, err := rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: tc.model})
+			if err != nil {
+				t.Fatalf("route %q: %v", tc.model, err)
+			}
+			if got.MatchedRule != tc.wantRule {
+				t.Fatalf("model %q: MatchedRule = %q, want %q (UsedTopCatchAll=%v)", tc.model, got.MatchedRule, tc.wantRule, got.UsedTopCatchAll)
+			}
+			if tc.wantRule == "" && !got.UsedTopCatchAll {
+				t.Fatalf("model %q: expected fallthrough to catch_all, got %+v", tc.model, got)
+			}
+		})
+	}
+
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "anthropic/claude-sonnet-5-5"})
 	if err != nil {
 		t.Fatalf("route direct anthropic: %v", err)
@@ -92,19 +139,25 @@ func TestRealWorldRoutingRulesAndCatchAllPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("route auto: %v", err)
 	}
-	if !dec.UsedTopCatchAll || dec.ClassifierModel != "typesafe/jev-latest" || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen3.8-flash-next" {
+	if !dec.UsedTopCatchAll || dec.ClassifierModel != "ollaya[yoshi]/jevk5:latest" || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen4" {
 		t.Fatalf("unexpected auto decision: %+v %+v", dec, dec.Candidates)
 	}
 
-	// virtual/coder's classifier and its fallback are both remote and it declares no
-	// local_fallback, so `:local-only` fails closed: no classifier call, no candidates.
+	// virtual/coder's primary classifier (ollaya[yoshi]/jevk5:latest) is local, so
+	// `:local-only` classifies locally and prunes remote candidates.
+	if !rt.Snapshot().VirtualModelLocalCapable("virtual/coder") {
+		t.Fatalf("expected virtual/coder to be local-capable")
+	}
 	clf.called = 0
 	dec, err = rt.Route(context.Background(), Request{VirtualKeySecret: key, RequestedModel: "virtual/coder:local-only"})
-	if !errors.Is(err, ErrLocalOnlyViolation) {
-		t.Fatalf("expected virtual/coder:local-only to fail closed, got dec=%+v err=%v", dec, err)
+	if err != nil {
+		t.Fatalf("route virtual/coder:local-only: %v", err)
 	}
-	if clf.called != 0 {
-		t.Fatalf("a refused local-only request must not call the classifier, got %d call(s)", clf.called)
+	if clf.called != 1 || dec.ClassifierModel != "ollaya[yoshi]/jevk5:latest" || !clf.lastLocal {
+		t.Fatalf("expected local classifier with localOnly=true, got called=%d model=%q local=%v", clf.called, dec.ClassifierModel, clf.lastLocal)
+	}
+	if len(dec.Candidates) != 1 || !dec.Candidates[0].Local || dec.Candidates[0].CanonicalID != "strata[yoshi]/qwen4" {
+		t.Fatalf("expected only local candidate under :local-only, got %+v", dec.Candidates)
 	}
 }
 
@@ -155,17 +208,19 @@ func TestTypoedLocalOnlyModifiersFailClosedBeforeCatchAll(t *testing.T) {
 
 func TestServingTierVariantsRouteAsFirstClassModels(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   aggregator:
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: https://aggregator.example.com
     local: false
-    base_url: https://aggregator.example.com
   localgg:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:9090
     local: true
-    base_url: http://127.0.0.1:9090
 virtual_keys:
   k1: { name: k1, key: s1 }
 `
@@ -222,12 +277,13 @@ virtual_keys:
 
 func TestVirtualModelRoutesToVariantTarget(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   aggregator:
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: https://aggregator.example.com
     local: false
-    base_url: https://aggregator.example.com
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -267,13 +323,14 @@ virtual_providers:
 
 func TestLazyComplexVirtualFallbackResolution(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -366,13 +423,14 @@ virtual_providers:
 
 func TestClassifierErrorSanitizedAndFallbackCandidatesTried(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -445,7 +503,7 @@ virtual_providers:
 	_, err = httpClf.Classify(context.Background(), ResolvedTarget{
 		CanonicalID: "cloud/clf",
 		Local:       false,
-		ProviderCfg: &config.ProviderConfig{Local: false, BaseURL: "http://127.0.0.1:1"},
+		ProviderCfg: &config.ProviderConfig{Local: false, Endpoint: config.ProviderEndpoint{BaseURL: "http://127.0.0.1:1"}},
 	}, true, "secret", cfg.VirtualProviders["virtual"].Models["cx"].Classes)
 	if !errors.Is(err, ErrLocalOnlyViolation) {
 		t.Fatalf("expected HTTPClassifier pre-egress ErrLocalOnlyViolation, got %v", err)
@@ -454,13 +512,14 @@ virtual_providers:
 
 func TestLocalFallbackPriorityAndDeduplication(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 virtual_keys:
   k1: { name: k1, key: s1 }
 virtual_providers:
@@ -615,17 +674,18 @@ func (s *slowClassifier) Classify(ctx context.Context, _ ResolvedTarget, _ bool,
 
 func TestClassifierSharedTimeoutBudgetAndCELWarnResetOnSwap(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
     classifier: 120ms
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
 routing:
   rules:
     - name: hdr-rule
@@ -697,8 +757,8 @@ func TestSnapshotVirtualModelLocalCapable(t *testing.T) {
 	}
 
 	providers := map[string]*config.ProviderConfig{
-		"local": {Type: "llamacpp", Dialect: "openai", Local: true, BaseURL: "http://127.0.0.1:8081"},
-		"cloud": {Type: "openai", Dialect: "openai", Local: false, BaseURL: "https://api.openai.com"},
+		"local": {Endpoint: config.ProviderEndpoint{Engine: config.EngineLlamaCpp, Dialects: []string{"openai"}, BaseURL: "http://127.0.0.1:8081"}, Local: true},
+		"cloud": {Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}, BaseURL: "https://api.openai.com"}, Local: false},
 	}
 
 	makeSnap := func(maxDepth int, vms map[string]*config.VirtualModel) *Snapshot {

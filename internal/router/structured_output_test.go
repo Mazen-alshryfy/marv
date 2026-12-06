@@ -16,14 +16,14 @@ import (
 // capability is unknown is still used (fail open), and catch_all is never capability-blocked.
 func TestAnthropicStructuredOutputPruning(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 providers:
   local:
-    type: llamacpp
-    dialect: openai
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: http://127.0.0.1:8081
     local: true
-    base_url: http://127.0.0.1:8081
     discover: true
     models:
       nostruct:

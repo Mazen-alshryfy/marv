@@ -4,17 +4,18 @@
 # middle class (mid), so every kind of escalation trigger on a mid pin leaves
 # lite eligible: high_water_mark must prune it, reclassify_on_trigger may pick it.
 
-version: 1
+version: 2
 
 server:
   allow_anonymous: false
 
 providers:
   local:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
     discover: true
     models:
       lite-vision-64k:
@@ -40,8 +41,9 @@ providers:
           max_output_tokens: 4096
 
   cloud:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
+      base_url: https://api.anthropic.com
     local: false
     keys:
       - test-key

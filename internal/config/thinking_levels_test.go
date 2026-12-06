@@ -9,13 +9,13 @@ import (
 
 func thinkingLevelsCfg(levels string) []byte {
 	return []byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   p:
-    type: openai
-    base_url: http://127.0.0.1:1
+    endpoint:
+      base_url: http://127.0.0.1:1
     keys: ["k"]
     passthrough: ["m"]
     default_capabilities:

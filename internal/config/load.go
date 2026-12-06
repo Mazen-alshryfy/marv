@@ -178,45 +178,41 @@ func applyDefaults(cfg *Config) {
 		cfg.Sessions.EscalationPolicy = "high_water_mark"
 	}
 
-	for _, p := range cfg.Providers {
+	for id, p := range cfg.Providers {
 		if p == nil {
 			continue
 		}
-		// Canonicalise the dialect declarations so later comparisons are exact: names are
-		// trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
-		for i, d := range p.Dialects {
-			p.Dialects[i] = normalizeDialectName(d)
+		// Canonicalise endpoint engine and dialect declarations so later comparisons are exact:
+		// names are trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
+		p.Endpoint.Engine = normalizeDialectName(p.Endpoint.Engine)
+		for i, d := range p.Endpoint.Dialects {
+			p.Endpoint.Dialects[i] = normalizeDialectName(d)
 		}
-		p.DialectBaseURLs = normalizeDialectMap(p.DialectBaseURLs, NormalizeBaseURL)
-		p.DialectAuth = normalizeDialectMap(p.DialectAuth, normalizeDialectName)
-		if p.Dialect == "" {
+		p.Endpoint.DialectBaseURLs = normalizeDialectMap(p.Endpoint.DialectBaseURLs, NormalizeBaseURL)
+		p.Endpoint.DialectAuth = normalizeDialectMap(p.Endpoint.DialectAuth, normalizeDialectName)
+		if p.Endpoint.Dialects == nil {
 			switch {
-			case len(p.Dialects) > 0:
-				p.Dialect = p.Dialects[0]
-			case p.Type == TypeAnthropicCompatible:
-				p.Dialect = "anthropic"
-			case p.Type == TypeTypeSafeCompatible:
-				p.Dialect = DialectTypeSafe
+			case id == "anthropic":
+				p.Endpoint.Dialects = []string{"anthropic"}
+			case id == "typesafe", p.Endpoint.Engine == EngineOllaya:
+				p.Endpoint.Dialects = []string{DialectTypeSafe}
 			default:
-				p.Dialect = "openai"
+				p.Endpoint.Dialects = []string{"openai"}
 			}
 		}
-		if len(p.Dialects) == 0 {
-			p.Dialects = []string{p.Dialect}
-		}
-		if p.BaseURL == "" {
-			switch p.Type {
-			case TypeAnthropicCompatible:
-				p.BaseURL = "https://api.anthropic.com"
+		if p.Endpoint.BaseURL == "" {
+			switch id {
+			case "anthropic":
+				p.Endpoint.BaseURL = "https://api.anthropic.com"
 			case "openai":
-				p.BaseURL = "https://api.openai.com"
+				p.Endpoint.BaseURL = "https://api.openai.com"
 			case "openrouter":
-				p.BaseURL = "https://openrouter.ai/api"
-			case TypeTypeSafeCompatible:
-				p.BaseURL = "https://api.typesafe.ai"
+				p.Endpoint.BaseURL = "https://openrouter.ai/api"
+			case "typesafe":
+				p.Endpoint.BaseURL = "https://api.typesafe.ai"
 			}
 		}
-		p.BaseURL = NormalizeBaseURL(p.BaseURL)
+		p.Endpoint.BaseURL = NormalizeBaseURL(p.Endpoint.BaseURL)
 		if p.DiscoverInterval.Duration == 0 {
 			p.DiscoverInterval.Duration = 30 * time.Second
 		}
@@ -258,7 +254,7 @@ func NormalizeBaseURL(raw string) string {
 	return u
 }
 
-// UnimplementedWarnings reports configured sections that are parsed by the v1
+// UnimplementedWarnings reports configured sections that are parsed by the v2
 // schema but not yet active in this build, so operators are warned at startup.
 // Nothing qualifies at present: OTLP export and sessions.escalation_policy
 // 'reclassify_on_trigger' are both implemented. The hook stays for the next one.

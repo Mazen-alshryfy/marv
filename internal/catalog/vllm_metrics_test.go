@@ -62,16 +62,17 @@ func TestRefreshProviderProbesVLLMMetrics(t *testing.T) {
 	defer vllmSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   "vllm[yoshi]":
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + vllmSrv.URL + `
     local: true
     discover: true
-    base_url: ` + vllmSrv.URL + `
 `
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
 	if err != nil {
@@ -129,17 +130,18 @@ func TestVLLMMetricsProbeRunsAfterPublishWithoutRotatingKeys(t *testing.T) {
 	defer srv.Close()
 
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
   timeouts:
     health_check: 10s
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: `+srv.URL+`
     local: true
-    base_url: `+srv.URL+`
     keys: ["k1", "k2"]
     passthrough: ["m"]
 `), config.LoadOptions{})
@@ -180,5 +182,70 @@ providers:
 	}
 	if _, idx := cat.SelectKeyWithIndex("v1"); idx != 1 {
 		t.Fatalf("expected next inference key index 1 (cursor advanced once per refresh), got %d", idx)
+	}
+}
+
+func TestEngineProbesRunForNonLocalProviders(t *testing.T) {
+	vllmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Write([]byte(`{"data":[{"id":"remote-vllm","max_model_len":32768}]}`))
+		case "/metrics":
+			w.Write([]byte("vllm:num_requests_waiting 4\nvllm:num_requests_running 1\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer vllmSrv.Close()
+
+	llamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Write([]byte(`{"data":[{"id":"remote-llama"}]}`))
+		case "/props":
+			w.Write([]byte(`{"total_slots":4,"default_generation_settings":{"n_ctx":16384},"modalities":{"vision":true}}`))
+		case "/slots":
+			w.Write([]byte(`[{"id":0,"is_processing":true},{"id":1,"is_processing":false},{"id":2,"is_processing":false},{"id":3,"is_processing":false}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer llamaSrv.Close()
+
+	cfg, err := config.Load([]byte(`
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  friend-vllm:
+    endpoint:
+      engine: vllm
+      base_url: `+vllmSrv.URL+`
+    local: false
+    passthrough: ["remote-vllm"]
+  friend-llama:
+    endpoint:
+      engine: llamacpp
+      base_url: `+llamaSrv.URL+`
+    local: false
+    passthrough: ["remote-llama"]
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	if q, ok := cat.ProviderQueue("friend-vllm"); !ok || q.Waiting != 4 || q.Running != 1 {
+		t.Fatalf("expected non-local vllm queue stats (4 waiting, 1 running), got %+v ok=%v", q, ok)
+	}
+	if s, ok := cat.ProviderSlots("friend-llama"); !ok || s.Total != 4 || s.Busy != 1 {
+		t.Fatalf("expected non-local llamacpp slot stats (1/4), got %+v ok=%v", s, ok)
+	}
+	if e, ok := cat.Get("friend-llama/remote-llama"); !ok || e.Capabilities == nil || e.Capabilities.Vision == nil || !*e.Capabilities.Vision || e.Capabilities.ContextWindow == nil || *e.Capabilities.ContextWindow != 16384 {
+		t.Fatalf("expected non-local llamacpp /props capabilities (vision=true, ctx=16384), got %+v", e)
 	}
 }

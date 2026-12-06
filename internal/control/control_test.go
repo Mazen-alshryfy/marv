@@ -25,9 +25,21 @@ func boolPtr(v bool) *bool { return &v }
 
 func setupTestControl(t *testing.T) (*Manager, *router.Router, *config.Config, *telemetry.Collector) {
 	t.Helper()
+	return setupTestControlWith(t, nil)
+}
+
+// setupTestControlWith is setupTestControl with a change made to the loaded config first.
+func setupTestControlWith(t *testing.T, mutate func(*config.Config)) (*Manager, *router.Router, *config.Config, *telemetry.Collector) {
+	t.Helper()
 	cfg, err := config.LoadFile(filepath.Join("..", "..", "configs", "testdata", "valid-full-dsl.yaml"), config.LoadOptions{AllowMissingEnv: true})
 	if err != nil {
 		t.Fatalf("load config: %v", err)
+	}
+	if mutate != nil {
+		mutate(cfg)
+		if err := config.Validate(cfg); err != nil {
+			t.Fatalf("mutated config: %v", err)
+		}
 	}
 	cfg.Server.AdminKey = "test-admin-secret"
 	cfg.ControlPlane.RestEnabled = boolPtr(true)
@@ -143,7 +155,7 @@ func TestControlPlaneRetargetUntrackedModelSyncsCatalogAndRejectsUnknown(t *test
 	defer upSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   admin_key: secret-key
@@ -151,10 +163,10 @@ control_plane:
   rest_enabled: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + upSrv.URL + `
     local: false
-    base_url: ` + upSrv.URL + `
     keys: ["k"]
     passthrough: ["m1"]
 virtual_providers:
@@ -292,7 +304,7 @@ func TestControlPlaneOverrideMergeClearLocalFallbackAndTTL(t *testing.T) {
 func TestControlPlaneToggleAuthCSRFDrainAndRollbackHardening(t *testing.T) {
 	// 1. Both rest_enabled: false and mcp_enabled: false MUST disable BOTH surfaces!
 	bothFalseYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 control_plane:
@@ -300,10 +312,11 @@ control_plane:
   mcp_enabled: false
 providers:
   p:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
 `
 	cfgOff, err := config.Load([]byte(bothFalseYAML), config.LoadOptions{})
 	if err != nil {
@@ -324,7 +337,7 @@ providers:
 
 	// 2. Enabling rest_enabled or mcp_enabled on loopback WITHOUT admin_key MUST fail config validation!
 	noKeyYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   admin_listen: "127.0.0.1:9090"
@@ -332,10 +345,11 @@ control_plane:
   rest_enabled: true
 providers:
   p:
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
 `
 	if _, err := config.Load([]byte(noKeyYAML), config.LoadOptions{}); err == nil {
 		t.Fatalf("expected config.Load to require server.admin_key when control_plane is enabled on loopback")
@@ -443,7 +457,7 @@ func TestControlPlaneDoesNotHoldMutexAcrossSlowUpstreamAndDrainHistory(t *testin
 	defer upSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
   admin_key: secret-key
@@ -451,10 +465,10 @@ control_plane:
   rest_enabled: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + upSrv.URL + `
     local: false
-    base_url: ` + upSrv.URL + `
     keys: ["k"]
     passthrough: ["m1"]
 virtual_providers:

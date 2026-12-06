@@ -79,6 +79,12 @@ input[type=search] { background: var(--panel); border: 1px solid var(--border); 
 .empty { color: var(--muted); padding: 14px; background: var(--panel); border: 1px dashed var(--border);
   border-radius: 8px; text-align: center; }
 .legend { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+.legend ul { list-style: none; margin: 0; padding: 0; }
+/* role="list" on the ul restores list semantics that list-style: none strips
+   in Safari/VoiceOver. Hanging indent: a wrapped entry's continuation lines stay indented so entry
+   boundaries stay visible even when an entry wraps at narrow widths */
+.legend li { padding-left: 1.4em; text-indent: -1.4em; }
+.legend li + li { margin-top: 6px; }
 #status-bar { color: var(--muted); font-size: 12px; }
 #status-bar.error { color: var(--err); }
 .prov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; margin-bottom: 18px; }
@@ -174,6 +180,12 @@ function modelBadges(m) {
   // claim, so they get their own badge and wording.
   if (m.local) b += '<span class="badge local" title="served by a local: true provider; data stays on-prem">LOCAL</span>';
   if (m.local_capable) b += '<span class="badge localcap" title="a :local-only request to this model still has a local candidate; without :local-only it routes to its configured primary, which may be remote">LOCAL-CAPABLE</span>';
+  // A virtual model that does not serve both chat dialects says which it serves.
+  const served = (m.virtual && m.dialects && m.dialects.length) ? m.dialects.map(esc) : [];
+  if (served.length && !(served.includes("openai") && served.includes("anthropic"))) {
+    const title = (served.length === 1 && served[0] === "typesafe") ? "serves POST /v1/systemone only; not listed for chat clients" : "serves only the " + served.join(", ") + " dialect";
+    b += '<span class="badge meta" title="' + title + '">' + served.join("+").toUpperCase() + ' ONLY</span>';
+  }
   b += statusBadge(m.status);
   if (m.aliased) b += '<span class="badge meta">ALIASED</span>';
   if (m.passthrough) b += '<span class="badge meta">PASSTHROUGH</span>';
@@ -223,6 +235,11 @@ function capsCompact(c, src) {
   if (c.context_window) add("context_window", "ctx " + c.context_window.toLocaleString());
   if (c.max_input_tokens) add("max_input_tokens", "maxin " + c.max_input_tokens.toLocaleString());
   if (c.max_output_tokens) add("max_output_tokens", "maxout " + c.max_output_tokens.toLocaleString());
+  if (c.thinking_form) add("thinking_form", "thinking " + c.thinking_form);
+  if (c.sampling_params != null) add("sampling_params", c.sampling_params ? "sampling" : "no sampling");
+  if (c.output_limit_field) add("output_limit_field", "limit " + c.output_limit_field);
+  if (c.responses_api != null) add("responses_api", c.responses_api ? "responses" : "no responses");
+  if (Array.isArray(c.hosted_tools)) add("hosted_tools", c.hosted_tools.length ? "hosted " + c.hosted_tools.join(", ") : "no hosted tools");
   return items.length ? '<span class="reason">' + items.join(" · ") + "</span>" : '<span class="reason">unknown</span>';
 }
 
@@ -358,10 +375,9 @@ function renderModels() {
   html += '<div class="prov-grid">';
   for (const p of (STATE.providers || [])) {
     html += '<div class="prov"><div class="id"><code>' + esc(p.id) + "</code> " + statusBadge(p.status) + "</div>";
-    const dialectLabel = p.dialects && p.dialects.length > 1
-      ? "dialects " + p.dialects.map(esc).join(", ")
-      : "dialect " + esc(p.dialect);
-    html += '<div class="kv">' + esc(p.type) + " · " + dialectLabel +
+    const dialectLabel = (p.dialects && p.dialects.length > 1 ? "dialects " : "dialect ") +
+      (p.dialects ? p.dialects.map(esc).join(", ") : "");
+    html += '<div class="kv">' + (p.engine ? esc(p.engine) + " · " : "") + dialectLabel +
       (p.local ? " · <span style='color:var(--ok)'>local</span>" : "") +
       (p.discover ? " · discover" : "") + " · " + p.discovered_count + " discovered</div>";
     html += '<div class="kv">keys: ' + p.keys + (p.slots ? " · slots " + p.slots.busy + "/" + p.slots.total : "") +
@@ -419,11 +435,15 @@ function renderModels() {
     }
   }
   html += "</table>";
-  html += '<div class="legend"><b>LOCAL</b> = served by a <code>local: true</code> provider, data stays on-prem · ' +
-    '<b>LOCAL-CAPABLE</b> = a virtual model that still has a local candidate when the request carries <code>:local-only</code>; ' +
-    "without that modifier it routes to its configured primary, which may be remote · " +
-    'VIRTUAL = composable virtual model · ALIASED / PASSTHROUGH / HEALTH-CHECKED = why the model is listed · ' +
-    "<b>†</b> = capability value from marv's embedded capability table (hover a value for its source) · click a virtual model to expand its rendered routing rules.</div>";
+  html += '<div class="legend"><ul role="list">' +
+    "<li><b>LOCAL</b> = served by a <code>local: true</code> provider, data stays on-prem.</li>" +
+    '<li><b>LOCAL-CAPABLE</b> = a virtual model that still has a local candidate when the request carries <code>:local-only</code>; ' +
+    "without that modifier it routes to its configured primary, which may be remote.</li>" +
+    "<li><b>VIRTUAL</b> = composable virtual model.</li>" +
+    "<li><b>ALIASED</b> / <b>PASSTHROUGH</b> / <b>HEALTH-CHECKED</b> = why the model is listed.</li>" +
+    "<li><b>†</b> = capability value from marv's embedded capability table (hover a value for its source).</li>" +
+    "<li>Click a virtual model to expand its rendered routing rules.</li>" +
+    "</ul></div>";
   return html;
 }
 
@@ -482,9 +502,9 @@ function renderGaps() {
     "Table values count as known and can reject a request; if one is wrong for this deployment, override it or set <code>embedded_capabilities: false</code> on the provider. " +
     "Define values in <code>providers.&lt;id&gt;.default_capabilities</code> or per-model under <code>providers.&lt;id&gt;.models</code>.</p>";
   if (!g.length) return html + '<div class="empty">no unknown or table-filled attributes on any listed model</div>';
-  html += '<table><tr><th>Model</th><th>Provider type</th><th>Unknown attributes</th><th>From embedded table</th></tr>';
+  html += '<table><tr><th>Model</th><th>Engine</th><th>Unknown attributes</th><th>From embedded table</th></tr>';
   for (const m of g) {
-    html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + esc(m.provider_type) + "</td><td>";
+    html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + (m.engine ? esc(m.engine) : "—") + "</td><td>";
     for (const a of (m.missing_attrs || [])) {
       html += a.discoverable
         ? '<span class="badge meta" title="marv auto-discovers this when the server reports it">' + esc(a.name) + " auto*</span> "
@@ -500,10 +520,13 @@ function renderGaps() {
     html += "</td></tr>";
   }
   html += "</table>";
-  html += '<div class="legend"><b>manual</b> = never auto-discovered — only config. <b>auto*</b> = marv discovers it from ' +
-    "this server type when the server reports it (llama.cpp/strata <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
-    "if still unknown the server likely does not report it, so define it manually. <b>from table</b> = value filled by the embedded " +
-    "capability table rule shown (nothing in config or discovery set it). Virtual models are not listed (they route fail-open).</div>";
+  html += '<div class="legend"><ul role="list">' +
+    "<li><b>manual</b> = never auto-discovered — only config.</li>" +
+    "<li><b>auto*</b> = marv discovers it from this engine when the server reports it (llama.cpp <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
+    "if still unknown the server likely does not report it, so define it manually.</li>" +
+    "<li><b>from table</b> = value filled by the embedded capability table rule shown (nothing in config or discovery set it).</li>" +
+    "<li>Virtual models are not listed (they route fail-open).</li>" +
+    "</ul></div>";
   return html;
 }
 

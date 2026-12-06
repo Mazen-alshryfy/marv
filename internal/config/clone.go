@@ -48,19 +48,19 @@ func (c *Config) Clone() *Config {
 			if p.Keys != nil {
 				pc.Keys = append([]string(nil), p.Keys...)
 			}
-			if p.Dialects != nil {
-				pc.Dialects = append([]string(nil), p.Dialects...)
+			if p.Endpoint.Dialects != nil {
+				pc.Endpoint.Dialects = append([]string(nil), p.Endpoint.Dialects...)
 			}
-			if p.DialectAuth != nil {
-				pc.DialectAuth = make(map[string]string, len(p.DialectAuth))
-				for dk, dv := range p.DialectAuth {
-					pc.DialectAuth[dk] = dv
+			if p.Endpoint.DialectAuth != nil {
+				pc.Endpoint.DialectAuth = make(map[string]string, len(p.Endpoint.DialectAuth))
+				for dk, dv := range p.Endpoint.DialectAuth {
+					pc.Endpoint.DialectAuth[dk] = dv
 				}
 			}
-			if p.DialectBaseURLs != nil {
-				pc.DialectBaseURLs = make(map[string]string, len(p.DialectBaseURLs))
-				for dk, dv := range p.DialectBaseURLs {
-					pc.DialectBaseURLs[dk] = dv
+			if p.Endpoint.DialectBaseURLs != nil {
+				pc.Endpoint.DialectBaseURLs = make(map[string]string, len(p.Endpoint.DialectBaseURLs))
+				for dk, dv := range p.Endpoint.DialectBaseURLs {
+					pc.Endpoint.DialectBaseURLs[dk] = dv
 				}
 			}
 			if p.Passthrough != nil {
@@ -124,6 +124,9 @@ func (c *Config) Clone() *Config {
 				continue
 			}
 			vpc := &VirtualProvider{}
+			if vp.Dialects != nil {
+				vpc.Dialects = append([]string(nil), vp.Dialects...)
+			}
 			if vp.Models != nil {
 				vpc.Models = make(map[string]*VirtualModel, len(vp.Models))
 				for mName, vm := range vp.Models {
@@ -174,6 +177,11 @@ func cloneCapabilities(c *Capabilities) *Capabilities {
 		ContextWindow:     cloneIntPtr(c.ContextWindow),
 		MaxInputTokens:    cloneIntPtr(c.MaxInputTokens),
 		MaxOutputTokens:   cloneIntPtr(c.MaxOutputTokens),
+		ThinkingForm:      c.ThinkingForm,
+		SamplingParams:    cloneBoolPtr(c.SamplingParams),
+		OutputLimitField:  c.OutputLimitField,
+		ResponsesAPI:      cloneBoolPtr(c.ResponsesAPI),
+		HostedTools:       cloneStringsPtr(c.HostedTools),
 	}
 }
 
@@ -193,6 +201,9 @@ func cloneVirtualModel(vm *VirtualModel) *VirtualModel {
 		return nil
 	}
 	vc := *vm
+	if vm.Dialects != nil {
+		vc.Dialects = append([]string(nil), vm.Dialects...)
+	}
 	vc.Capabilities = cloneCapabilities(vm.Capabilities)
 	vc.Route = cloneRouteSpec(vm.Route)
 	vc.Classifier = cloneRouteSpec(vm.Classifier)

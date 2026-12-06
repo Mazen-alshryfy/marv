@@ -52,9 +52,16 @@ maintainer reviews it and pushes it to a branch here. A new job that runs on
 `runs-on:` is always a literal, never an input default: Renovate's
 `github-actions` manager only reads `jobs.<id>.runs-on`.
 
-**Platform: linux/amd64 only** (repo policy, 2026-12). Builds pin
-`platforms: linux/amd64`; the `helm`/`shellcheck` installers verify amd64
-tarballs and fail loudly on another arch.
+**Platforms:** CI runners (`shire`) and their tool installers (`helm`,
+`shellcheck`) are **linux/amd64 only** — the installers verify amd64
+tarballs and fail loudly on another arch. The container image ships
+multi-arch (**`linux/amd64,linux/arm64`**), cross-compiled natively by Go
+(`FROM --platform=$BUILDPLATFORM`, `CGO_ENABLED=0`) on the amd64
+`buildkitd` with no QEMU or arm64 builder needed. Before pushing,
+`_container.yaml` exports each platform's final stage and asserts that
+`/usr/local/bin/marv`'s ELF `e_machine` header matches the target arch
+(catching regressions such as adding defaults to `ARG TARGETOS`/`TARGETARCH`,
+which would otherwise silently ship an amd64 binary in the arm64 image).
 
 Multi-line `run:` blocks inside container jobs must declare `shell: bash`:
 the ARC container-job default resolves to dash, which has no `pipefail`
@@ -76,7 +83,25 @@ Ruleset behaviour worth knowing (observed on the `mwpastore/homelab`
 (PR onto PR onto `main`) is evaluated against `main`'s rules, so PRs whose
 base is a stack branch show `mergeable_state=blocked`; and the API supports
 bypass-merging only the bottom PR of a stack, never the whole stack at once
-(`merge-async` with `bypass_rules`).
+(`merge-async` with `bypass_rules`). That is one reason `pull_request` has no
+`branches` filter: a stacked PR runs CI against its own base, so the required
+`CI` check reports on it instead of never arriving.
+
+Two caveats for stacked PRs:
+
+- **A retargeted PR keeps its old check.** The path filter diffs a stacked PR
+  against its feature-branch base, and retargeting it to `main` sends
+  `pull_request: edited`, which `ci.yaml` deliberately does not run on (it
+  would also run on every title or description edit). So a stacked PR that
+  only touched `docs/` on top of a code-changing base has a green `CI` that
+  skipped `build-test`, and keeps it after being retargeted to `main` (or
+  after its base was squash-merged) until the next push. When the `main`
+  ruleset is turned on, also enable **Require branches to be up to date
+  before merging**, or that stale check satisfies the rule.
+- **A merge into a feature branch cancels nothing.** `cancel-superseded` runs
+  only on a push to `main`. If a stacked PR is merged into its feature-branch
+  base while its own run is in flight, that run finishes alongside the base
+  PR's new one, each holding a runner slot.
 
 ## Images & chart
 
@@ -148,8 +173,10 @@ unless `mise.toml`'s shellcheck matches the `lint` job's `SHELLCHECK_VERSION`.
 version-pinned in the scripts CI calls; govulncheck additionally
 pins an x/tools bump because x/vuln v1.1.4's bundled one panics on go1.27
 stdlib — rationale in the script, verification via the Go module checksum
-database. No arm64 pins exist — adding them is a deliberate change, not an
-accident. `go` is exact in both places it is a version rather than an image:
+database. No arm64 runner-tool pins exist — adding them is a deliberate
+change, not an accident (the `shire` runners are amd64; the shipped
+container image cross-compiles `linux/arm64` from amd64). `go` is exact in
+both places it is a version rather than an image:
 go.mod's directive and `mise.toml`'s tool pin, so a workstation cannot build
 with a toolchain no CI job runs — and `scripts/lint.sh` checks that, since
 the image reference (`1.27-bookworm@sha256:…`) does not show its patch release.
@@ -233,8 +260,9 @@ of `library/golang`'s tag list, and digest lookups succeed under that cap.
 
 ## Future work
 
-- Ruleset on `main`: require the `CI` check; admin-update-only to match
-  homelab.
+- Ruleset on `main`: require the `CI` check and require branches to be up to
+  date before merging (see the stacked-PR caveats under "The required
+  check"); admin-update-only to match homelab.
 - The marv `RenovateJob` in mwpastore/homelab, so `renovate.json` actually gets
   read (see Dependency updates).
 - A `version` var in `cmd/marv` + Dockerfile `ARG APP_VERSION` ldflags stamp

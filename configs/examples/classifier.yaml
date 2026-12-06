@@ -1,0 +1,58 @@
+# A complex virtual model: a small local model classifies each prompt, easy
+# ones stay local, hard ones go to Claude. Model names ending in the word
+# "review" (`review`, `code-review`, not `codereview`) are routed straight to
+# Claude by a rule; anything marv does not know falls into
+# `virtual/auto`.
+version: 2
+
+providers:
+  "llamacpp[box]":
+    local: true
+    discover: true
+    endpoint:
+      engine: llamacpp
+      base_url: http://box.lan:8095
+  anthropic:
+    keys: ["${env.ANTHROPIC_API_KEY}"]
+
+virtual_keys:
+  me:
+    name: Me
+    key: ${env.MARV_KEY}
+
+routing:
+  rules:
+    - name: review
+      scope: all
+      when: 'model.matches(r"\breview$")'
+      target: virtual/reviewer
+  catch_all: virtual/auto
+
+virtual_providers:
+  virtual:
+    models:
+      reviewer:
+        type: simple
+        route:
+          target: anthropic/claude-opus-5-5
+
+      auto:
+        type: complex
+        classifier:
+          target: "llamacpp[box]/qwen3.8-27b"
+        catch_all:
+          target: "llamacpp[box]/qwen3.8-27b"
+        classes:
+          - name: quick
+            signals: ["One-line shell or git questions", "Trivial edits"]
+            examples: ["What flag makes rsync skip existing files?"]
+            route:
+              target: "llamacpp[box]/qwen3.8-27b"
+          - name: hard
+            signals: ["Multi-file refactors", "Subtle concurrency bugs"]
+            examples: ["Find the race in this worker pool"]
+            route:
+              target: anthropic/claude-opus-5-5
+              fallbacks:
+                - target: "llamacpp[box]/qwen3.8-27b"
+                  weight: 100

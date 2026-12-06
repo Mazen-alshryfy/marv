@@ -13,7 +13,7 @@ import (
 func TestVLLMQueueDepthHysteresisStalenessAndSpillover(t *testing.T) {
 	now := time.Now()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
@@ -22,17 +22,18 @@ circuit_breakers:
     queue_depth_close: 2
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     discover_interval: 20s
     passthrough: ["m"]
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: false
-    base_url: http://127.0.0.1:2
     keys: ["k"]
     passthrough: ["m"]
 virtual_providers:
@@ -131,16 +132,17 @@ virtual_providers:
 func newQueueTestBreaker(t *testing.T, breakersYAML, providerExtra string) (*catalog.Catalog, *CircuitBreaker, *config.ProviderConfig, *time.Time) {
 	t.Helper()
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 ` + breakersYAML + `
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     passthrough: ["m"]
 ` + providerExtra
 	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
@@ -251,16 +253,17 @@ func TestConfigValidatesEffectiveQueueDepthThresholds(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 circuit_breakers:
 ` + tc.breakers + `providers:
   p1:
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:8000
     local: true
-    base_url: http://127.0.0.1:8000
 `
 			_, err := config.Load([]byte(raw), config.LoadOptions{})
 			if (err != nil) != tc.wantErr {
@@ -274,23 +277,24 @@ circuit_breakers:
 // to the fallback while keeping the saturated target as a last resort.
 func TestQueueSaturatedStickyPinEscalates(t *testing.T) {
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 sessions:
   enabled: true
 providers:
   v1:
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
     local: true
-    base_url: http://127.0.0.1:1
     passthrough: ["m"]
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: http://127.0.0.1:2
     local: false
-    base_url: http://127.0.0.1:2
     keys: ["k"]
     passthrough: ["m"]
 virtual_providers:

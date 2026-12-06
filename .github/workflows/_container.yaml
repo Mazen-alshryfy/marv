@@ -11,9 +11,10 @@
 # that is the trigger to hoist -- until then a matrix job would cost a runner
 # slot per run to emit a one-element list.
 #
-# amd64 only, everywhere: the build is pinned to linux/amd64 rather than
-# inheriting a platform list. The cluster's buildkitd builder is amd64-only
-# and nothing arm64 is shipped (repo policy, 2026-12).
+# Multi-arch image (linux/amd64, linux/arm64) built on the cluster's amd64
+# buildkitd: Dockerfile runs its builder stage on $BUILDPLATFORM and
+# cross-compiles with CGO_ENABLED=0 GOARCH=${TARGETARCH}, and the final
+# distroless stage has no RUN steps, so no QEMU or arm64 builder is needed.
 #
 # PERMISSIONS ARE SUPPLIED BY THE CALLER, ON PURPOSE.
 # This workflow declares no `permissions:` of its own. Per GitHub's reusable
@@ -88,6 +89,8 @@ jobs:
     # bumped. Same reasoning as every other job in this suite.
     runs-on: shire
     timeout-minutes: 30
+    env:
+      PLATFORMS: linux/amd64,linux/arm64
     outputs:
       image: ${{ steps.image.outputs.image }}
       digest: ${{ steps.build.outputs.digest }}
@@ -149,6 +152,7 @@ jobs:
           done
 
       - name: Set up Buildx
+        id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver: remote
@@ -168,6 +172,10 @@ jobs:
 
       - name: Derive tags and OCI labels
         id: meta
+        env:
+          # Pushed builds are OCI image indexes (multi-arch + provenance/SBOM),
+          # and GHCR reads index-level annotations for the package page.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.image.outputs.image }}
@@ -183,13 +191,68 @@ jobs:
             org.opencontainers.image.title=${{ inputs.image-name }}
             org.opencontainers.image.description=${{ inputs.description }}
 
+      # Cross-compilation under --platform=$BUILDPLATFORM will silently ship an
+      # amd64 binary inside the arm64 image if Dockerfile ever regresses on bare
+      # `ARG TARGETOS` / `ARG TARGETARCH`. Export each platform's final stage
+      # and verify the binary's ELF e_machine header BEFORE pushing anything to
+      # GHCR; buildkitd caches the layers so the push step below reuses them.
+      #
+      # The binary path (/usr/local/bin/marv) and `target == ''` gate assume
+      # this repo's single image; if a second image is added, replace both with
+      # a `verify-binary` input (path inside the image, empty to skip).
+      - name: Verify binary architectures
+        if: inputs.target == ''
+        shell: bash
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          IFS=',' read -r -a platform_list <<< "${PLATFORMS}"
+          for platform in "${platform_list[@]}"; do
+            arch="${platform#*/}"
+            out="${tmp}/${arch}"
+            docker buildx build \
+              --builder "${BUILDER}" \
+              --platform "${platform}" \
+              --file "${DOCKERFILE}" \
+              --output "type=local,dest=${out}" \
+              "${CONTEXT}"
+            bin="${out}/usr/local/bin/marv"
+            if [ ! -f "${bin}" ]; then
+              echo "::error::Expected /usr/local/bin/marv in ${platform} image, not found"
+              exit 1
+            fi
+            magic="$(od -An -tx1 -N4 "${bin}" | tr -d '[:space:]')"
+            if [ "${magic}" != "7f454c46" ]; then
+              echo "::error::/usr/local/bin/marv for ${platform} is not an ELF binary (magic=${magic})"
+              exit 1
+            fi
+            machine="$(od -An -tx1 -j18 -N2 "${bin}" | tr -d '[:space:]')"
+            case "${arch}" in
+              amd64) want="3e00" ;;  # EM_X86_64 (62, little-endian)
+              arm64) want="b700" ;;  # EM_AARCH64 (183, little-endian)
+              *)
+                echo "::error::No ELF e_machine assertion defined for ${platform}"
+                exit 1 ;;
+            esac
+            if [ "${machine}" != "${want}" ]; then
+              echo "::error::Binary architecture mismatch for ${platform}: ELF e_machine=${machine}, expected ${want}"
+              exit 1
+            fi
+            echo "Verified ${platform}: ELF e_machine=${machine}"
+          done
+
       # No cache-from/cache-to: the cluster builder's own store is the cache
       # (see "Set up Buildx" above). A GitHub Actions layer cache has been
       # measured to cost more than it returns on these runners.
       #
-      # platform is explicit rather than defaulted so a future arm64 node in
-      # the cluster cannot quietly make this a multi-platform build that the
-      # amd64-only builder cannot serve.
+      # Platforms are explicit: Dockerfile cross-compiles on $BUILDPLATFORM
+      # (CGO_ENABLED=0) into a multi-arch distroless index, so the amd64
+      # buildkitd serves both platforms without QEMU.
       - name: Build${{ inputs.push && ' and push' || '' }}
         id: build
         env:
@@ -202,7 +265,7 @@ jobs:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           target: ${{ inputs.target }}
-          platforms: linux/amd64
+          platforms: ${{ env.PLATFORMS }}
           push: ${{ inputs.push }}
           load: false
           tags: ${{ steps.meta.outputs.tags }}
@@ -243,6 +306,7 @@ jobs:
         env:
           IMAGE_NAME: ${{ inputs.image-name }}
           PUSHED: ${{ inputs.push }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
           DIGEST: ${{ steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
           ATTEST_INPUT: ${{ inputs.attest }}
@@ -255,9 +319,15 @@ jobs:
             skipped) attest="skipped (attest=${ATTEST_INPUT}, repository is ${VISIBILITY:-unknown}); in-image BuildKit provenance is unaffected" ;;
             *)       attest="${ATTEST_OUTCOME}" ;;
           esac
+          if [ "${BUILD_OUTCOME:-}" = "success" ]; then
+            built_platforms="${PLATFORMS}"
+          else
+            built_platforms="n/a"
+          fi
           {
             echo "### ${IMAGE_NAME}"
             echo
+            echo "- platforms: \`${built_platforms}\`"
             echo "- pushed: \`${PUSHED}\`"
             echo "- digest: \`${DIGEST:-n/a}\`"
             echo "- attestation: ${attest}"

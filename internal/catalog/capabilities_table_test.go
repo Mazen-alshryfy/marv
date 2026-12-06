@@ -76,16 +76,17 @@ func TestResolveCapsPrecedenceWithEmbeddedTable(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   local_vllm:
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: true
     discover: true
-    base_url: ` + srv.URL + `
     aliases:
       - match: "meta-llama/Llama-3.3-70B*"
         as: "my-llama"
@@ -332,13 +333,14 @@ func TestResolveCapsLocalProviderTakesNoTableLimits(t *testing.T) {
 
 func TestResolveCapsEmbeddedCapabilitiesOptOut(t *testing.T) {
 	cfg, err := config.Load([]byte(`
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   cloud:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
+      base_url: https://api.anthropic.com
     keys: [sk-test]
     embedded_capabilities: false
 `), config.LoadOptions{})

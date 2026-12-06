@@ -4,15 +4,15 @@
 #   - 1 surviving class   -> 2-way classify (sole class vs bail_out -> catch_all)
 #   - Primary-only capability pruning + healthy-and-capable fallback liveness check
 
-version: 1
+version: 2
 
 providers:
   local:
-    type: llamacpp
-    dialect: openai
-    dialects: [openai, anthropic]
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: http://local.lan:8095
     local: true
-    base_url: http://local.lan:8095
     discover: true
     models:
       tiny-16k:
@@ -45,8 +45,9 @@ providers:
           max_output_tokens: 4096
 
   cloud:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
+      base_url: https://api.anthropic.com
     local: false
     keys:
       - ${env.ANTHROPIC_API_KEY}

@@ -56,29 +56,31 @@ func TestCatalogDiscoveryAliasingCapabilitiesAnd429(t *testing.T) {
 	defer cloudSrv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   "llamacpp[yoshi]":
-    type: llamacpp
-    dialect: openai
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: ` + llamaSrv.URL + `
     local: true
-    base_url: ` + llamaSrv.URL + `
     discover: true
     aliases:
       - match: "qwen3.8-flash-next*"
         as: "qwen3.8-flash-next"
   "vllm[yoshi]":
-    type: vllm
-    dialect: openai
+    endpoint:
+      engine: vllm
+      dialects: [openai]
+      base_url: ` + vllmSrv.URL + `
     local: true
-    base_url: ` + vllmSrv.URL + `
     keys: ["vllm-secret"]
     discover: true
   anthropic:
-    type: anthropic-compatible
-    dialect: anthropic
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + cloudSrv.URL + `
     local: false
-    base_url: ` + cloudSrv.URL + `
     keys: ["ant-secret"]
     passthrough:
       - "claude-*-5-5"
@@ -156,15 +158,15 @@ func TestPassiveHealthScopedToModelAndKeyAndCapped(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: false
-    base_url: ` + srv.URL + `
     keys: ["key-a", "key-b"]
     passthrough: ["m-limited", "m-fine"]
 `
@@ -264,15 +266,15 @@ func TestConsistentAliasExposureAcrossAvailability(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 server:
   allow_anonymous: true
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: false
-    base_url: ` + srv.URL + `
     aliases:
       - match: "qwen-*"
         as: "qwen-internal"
@@ -345,12 +347,13 @@ func TestServingTierVariantExposureAndAnnotation(t *testing.T) {
 	defer srv.Close()
 
 	rawYAML := `
-version: 1
+version: 2
 providers:
   aggregator:
-    dialect: openai
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
     local: false
-    base_url: ` + srv.URL + `
     passthrough:
       - "*-2.5-pro"
       - "exact/team-model"
@@ -545,4 +548,51 @@ func containsRef(refs []config.ModelRef, want string) bool {
 		}
 	}
 	return false
+}
+
+// A key is found again by its fingerprint whatever its position or cooldown, and looking
+// it up does not move the rotation.
+func TestSelectKeyByFingerprint(t *testing.T) {
+	cfg, err := config.Load([]byte(`
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  cloud:
+    endpoint:
+      base_url: http://127.0.0.1:1
+    keys: ["key-a", "key-b", "key-c"]
+    passthrough: ["m"]
+  keyless:
+    endpoint:
+      base_url: http://127.0.0.1:1
+    local: true
+    passthrough: ["m"]
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	fp := KeyFingerprint("key-b")
+	if fp == "" || fp == KeyFingerprint("key-a") || KeyFingerprint("") != "" {
+		t.Fatalf("fingerprint %q", fp)
+	}
+	// Quarantined and cooling down: still the key that is asked for.
+	cat.RecordPassiveFailure("cloud", "m", 1, http.StatusUnauthorized, 0)
+	for i := 0; i < 3; i++ {
+		if k, idx, ok := cat.SelectKeyByFingerprint("cloud", fp); !ok || k != "key-b" || idx != 1 {
+			t.Fatalf("by fingerprint: %q idx=%d ok=%v", k, idx, ok)
+		}
+	}
+	if k, _ := cat.SelectKeyWithIndex("cloud"); k != "key-a" {
+		t.Fatalf("fingerprint lookups moved the rotation: next key %q", k)
+	}
+	for _, tc := range [][2]string{{"cloud", KeyFingerprint("key-z")}, {"cloud", ""}, {"keyless", ""}, {"nope", fp}} {
+		if k, idx, ok := cat.SelectKeyByFingerprint(tc[0], tc[1]); ok || k != "" || idx != -1 {
+			t.Errorf("%v: got %q idx=%d ok=%v, want no key", tc, k, idx, ok)
+		}
+	}
 }

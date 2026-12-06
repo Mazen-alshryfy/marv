@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/infinigence/tokenestimate"
@@ -53,11 +54,27 @@ type ResponsesFeatures struct {
 	// item. Such state lives with one provider (and one account/project), and its size is
 	// invisible here, so EstimatedInputTokens is a lower bound only.
 	Stateful bool
+	// PreviousResponseID and ConversationID are the stored response and conversation
+	// the request continues, "" when it names none. (`conversation` may be the ID
+	// itself or an object carrying it.)
+	PreviousResponseID string
+	ConversationID     string
 	// Background is set for `background: true`, which needs GET/cancel endpoints marv does not serve.
 	Background bool
 	// NetworkTools lists hosted tool types that make the upstream itself contact the network
 	// (web search, remote MCP servers).
 	NetworkTools []string
+	// HostedTools lists the distinct built-in tool types the request uses: every tool
+	// `type` other than "function" and "custom", which the client executes itself. The
+	// upstream model has to support each one.
+	HostedTools []string
+	// CustomTools is set when the request declares a `custom` tool. The client runs
+	// those itself, so they are not hosted tools, but only the Responses API has them.
+	CustomTools bool
+	// StoreRequested is set for an explicit `store: true`: the client asked for the
+	// response to be kept by the server, which only a Responses API server can do.
+	// Leaving `store` out (the API then defaults to storing) does not set it.
+	StoreRequested bool
 }
 
 // Estimator wraps infinigence/tokenestimate (zero-alloc linear regression over character classes,
@@ -127,7 +144,12 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	ins.Capabilities.HasStructuredOutput = needsStructuredOutput(top, tools)
 	ins.Responses.Background = jsonTrue(top["background"])
 	ins.Responses.NetworkTools = networkHostedTools(tools)
+	ins.Responses.HostedTools = hostedToolTypes(tools)
+	ins.Responses.CustomTools = hasToolType(tools, "custom")
+	ins.Responses.StoreRequested = jsonTrue(top["store"])
 	ins.Responses.Stateful = nonEmptyJSONValue(top["previous_response_id"]) || nonEmptyJSONValue(top["conversation"])
+	ins.Responses.PreviousResponseID = jsonStringOrID(top["previous_response_id"])
+	ins.Responses.ConversationID = jsonStringOrID(top["conversation"])
 
 	imageCount := 0
 	estTokens := 0
@@ -155,6 +177,21 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 	}
 	for _, f := range functions {
 		estTokens += e.estimateRawWithoutBase64(f)
+	}
+
+	// TypeSafe's /v1/systemone carries its input as `state` (the content, a string) and
+	// `questions` (what to answer about it). Only a body with `questions` is read this
+	// way, so a chat body that happens to have a `state` field is not counted twice.
+	if rawQuestions, ok := top["questions"]; ok && isNonNullJSON(rawQuestions) {
+		estTokens += e.estimateRawWithoutBase64(rawQuestions)
+		if rawState, ok := top["state"]; ok && isNonNullJSON(rawState) {
+			var state string
+			if json.Unmarshal(rawState, &state) == nil {
+				estTokens += e.EstimateText(state)
+			} else {
+				estTokens += e.estimateRawWithoutBase64(rawState)
+			}
+		}
 	}
 
 	var messages []json.RawMessage
@@ -572,6 +609,25 @@ func nonEmptyJSONValue(raw json.RawMessage) bool {
 	return true
 }
 
+// jsonStringOrID returns raw when it is a JSON string, or its `id` member when it is an
+// object with a string `id`; "" otherwise. Surrounding whitespace is dropped.
+func jsonStringOrID(raw json.RawMessage) string {
+	if !isNonNullJSON(raw) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(obj.ID)
+	}
+	return ""
+}
+
 // isItemReference reports whether a Responses input item is an `item_reference`, which
 // points at an item stored by the upstream.
 func isItemReference(raw json.RawMessage) bool {
@@ -597,6 +653,41 @@ func networkHostedTools(tools []json.RawMessage) []string {
 			continue
 		}
 		if typ == "mcp" || strings.HasPrefix(typ, "web_search") {
+			out = append(out, typ)
+		}
+	}
+	return out
+}
+
+// hasToolType reports whether tools has an entry of the given type.
+func hasToolType(tools []json.RawMessage, want string) bool {
+	for _, t := range tools {
+		tool := jsonObject(t)
+		if tool == nil {
+			continue
+		}
+		var typ string
+		if json.Unmarshal(tool["type"], &typ) == nil && typ == want {
+			return true
+		}
+	}
+	return false
+}
+
+// hostedToolTypes returns the distinct built-in tool types in tools, in first-use order:
+// every non-empty `type` other than "function" and "custom".
+func hostedToolTypes(tools []json.RawMessage) []string {
+	var out []string
+	for _, t := range tools {
+		tool := jsonObject(t)
+		if tool == nil {
+			continue
+		}
+		var typ string
+		if json.Unmarshal(tool["type"], &typ) != nil || typ == "" || typ == "function" || typ == "custom" {
+			continue
+		}
+		if !slices.Contains(out, typ) {
 			out = append(out, typ)
 		}
 	}

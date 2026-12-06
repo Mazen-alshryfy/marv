@@ -393,8 +393,9 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOp
 		out.Temperature = &one
 	}
 	// Claude Opus 4.7 and later reject any non-default sampling parameter (and
-	// temperature together with top_p) on every request.
-	if rejectsSamplingParams(upstreamModel) {
+	// temperature together with top_p) on every request. A declared sampling_params
+	// overrides the model-name rule.
+	if opts.dropsSamplingParams(upstreamModel) {
 		out.Temperature = nil
 		out.TopP = nil
 	}
@@ -468,8 +469,11 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOp
 		}
 		explicitBudget = in.Reasoning.MaxTokens
 	}
-	if budget := thinkingBudgetForEffort(effort, explicitBudget); budget > 0 {
-		if usesAdaptiveThinking(upstreamModel) {
+	// A declared thinking_form overrides the model-name rule; "none" sends no thinking
+	// configuration at all.
+	thinkingForm := opts.thinkingFormFor(upstreamModel)
+	if budget := thinkingBudgetForEffort(effort, explicitBudget); budget > 0 && thinkingForm != thinkingFormNone {
+		if thinkingForm == thinkingFormAdaptive {
 			// Claude 4.6+ takes adaptive thinking steered by output_config.effort; manual
 			// budgets are deprecated on 4.6 and a 400 on 4.7 and later. Adaptive mode allows
 			// forced tool use and assistant turns without a leading thinking block.

@@ -1,11 +1,11 @@
 # Mock Config 6: Non-Local Provider Used as local_fallback (INVALID — must be rejected)
 
-version: 1
+version: 2
 
 providers:
   cloud:
-    type: openai
-    dialect: openai
+    endpoint:
+      dialects: [openai]
     local: false
     keys:
       - ${env.OPENAI_API_KEY}

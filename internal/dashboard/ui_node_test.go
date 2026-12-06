@@ -39,7 +39,7 @@ func TestDashboardStateJSONContract(t *testing.T) {
 		MaxOutputTokens:   &maxOut,
 	}
 	cfg := &config.Config{
-		Version: 1,
+		Version: 2,
 		Server: config.ServerConfig{
 			Listen: ":8080", MaxNestingDepth: 3, ResponseModelMode: "requested",
 			AllowAnonymous: true,
@@ -47,8 +47,8 @@ func TestDashboardStateJSONContract(t *testing.T) {
 		},
 		Providers: map[string]*config.ProviderConfig{
 			"local": {
-				Type: "llamacpp", Dialect: "openai", Dialects: []string{"openai"},
-				Local: true, Discover: true, BaseURL: srv.URL,
+				Endpoint: config.ProviderEndpoint{Engine: config.EngineLlamaCpp, Dialects: []string{"openai"}, BaseURL: srv.URL},
+				Local:    true, Discover: true,
 				DefaultCapabilities: fullCaps,
 			},
 		},
@@ -394,6 +394,10 @@ assert.ok(modelsHTML.includes("from per-model config"), "config value title must
 // claude-opus-5-5 declares thinking_levels [low, medium, high] in the fixture;
 // capsCompact must render the ordered set (the separator is HTML-escaped).
 assert.ok(modelsHTML.includes("levels low &lt; medium &lt; high"), "capsCompact must render thinking_levels: " + modelsHTML);
+// The same fixture model declares the request forms and Responses API fields.
+for (const want of ["thinking adaptive", "no sampling", "limit max_tokens", "no responses", "no hosted tools"]) {
+  assert.ok(modelsHTML.includes(want), "capsCompact must render " + JSON.stringify(want) + ": " + modelsHTML);
+}
 // Virtual models display inherited capabilities and their source target.
 assert.ok(modelsHTML.includes("from <code>anthropic/claude-opus-5-5</code>"), "virtual model must render capabilities_from: " + modelsHTML);
 assert.ok(modelsHTML.includes("capabilities_from: anthropic/claude-opus-5-5"), "expanded virtual model detail must include capabilities_from: " + modelsHTML);
@@ -401,6 +405,17 @@ const gapsHTML = renderGaps();
 assert.ok(gapsHTML.includes("max_output_tokens from table"), "gaps view must mark table-filled attributes: " + gapsHTML);
 assert.ok(gapsHTML.includes('href="https://platform.claude.com/docs/en/models/sonnet-5-5/overview"'), "gaps view must link the rule source: " + gapsHTML);
 assert.equal(sourceLink("javascript:alert(1)"), "", "sourceLink must only link https URLs");
+
+// Issue #54: legends are per-entry lists, not run-on lines. Pin the structure
+// so a legend cannot regress to '·'-joined definitions or anonymous divs.
+function legendEntries(html, label) {
+  const m = html.match(/<div class="legend"><ul role="list">([\s\S]*?)<\/ul><\/div>/);
+  assert.ok(m, label + " legend must be a ul inside div.legend");
+  assert.ok(!m[1].includes("·"), label + " legend must not join entries with '·': " + m[1]);
+  return (m[1].match(/<li>/g) || []).length;
+}
+assert.equal(legendEntries(modelsHTML, "models"), 6, "models legend must have six entries (LOCAL, LOCAL-CAPABLE, VIRTUAL, ALIASED/PASSTHROUGH/HEALTH-CHECKED, †, click hint)");
+assert.equal(legendEntries(gapsHTML, "gaps"), 4, "gaps legend must have four entries (manual, auto*, from table, virtual note)");
 
 // reRenderPaused must only pause for expanded rows when on the models tab.
 expanded.clear();
