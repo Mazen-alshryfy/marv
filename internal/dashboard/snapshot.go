@@ -153,7 +153,7 @@ func (d *Dashboard) buildState() *StateView {
 
 	marvVer := d.buildVersion
 	if marvVer == "" {
-		marvVer = "(devel)"
+		marvVer = develBuildVersion
 	}
 	ov := Overview{
 		Version:          version,

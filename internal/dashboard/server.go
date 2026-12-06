@@ -37,16 +37,19 @@ type Dashboard struct {
 	logger       *slog.Logger
 }
 
+const develBuildVersion = "(devel)"
+
 func defaultBuildVersion() string {
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		if v := strings.TrimSpace(bi.Main.Version); v != "" {
 			return v
 		}
 	}
-	return "(devel)"
+	return develBuildVersion
 }
 
 // SetBuildVersion overrides the reported marv binary version (e.g. from -ldflags).
+// It must be called before the dashboard serves requests.
 func (d *Dashboard) SetBuildVersion(v string) {
 	if trimmed := strings.TrimSpace(v); trimmed != "" {
 		d.buildVersion = trimmed

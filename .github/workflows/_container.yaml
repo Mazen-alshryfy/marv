@@ -105,11 +105,22 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
           NAME: ${{ inputs.image-name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           image="ghcr.io/$(echo "${OWNER}/${NAME}" | tr '[:upper:]' '[:lower:]')"
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
-          echo "Image: ${image}"
+          if [ "${REF_TYPE}" = "tag" ] && [ -n "${REF_NAME}" ]; then
+            version="${REF_NAME}"
+          else
+            version="sha-${SHA}"
+          fi
+          {
+            echo "image=${image}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Image: ${image} (${version})"
 
       # ------------------------------------------------------------------
       # The build runs on the cluster's persistent buildkitd
@@ -197,6 +208,8 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: |
+            VERSION=${{ steps.image.outputs.version }}
           # In-image SLSA provenance and SBOM only make sense once there is a
           # registry to write them to. These need no GitHub plan entitlement
           # and are independent of the `attest` input below.
