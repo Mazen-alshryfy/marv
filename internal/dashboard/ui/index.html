@@ -591,7 +591,8 @@ function reRenderPaused() {
 
 function formatMarvVersion(v) {
   if (!v) return "marv (devel)";
-  return "marv " + (/^\d/.test(v) ? "v" + v : v);
+  const trimmed = /^sha-[0-9a-f]{13,}$/i.test(v) ? v.slice(0, 16) : v;
+  return "marv " + (/^\d/.test(trimmed) ? "v" + trimmed : trimmed);
 }
 
 function statusText() {

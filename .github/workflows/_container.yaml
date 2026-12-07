@@ -207,6 +207,7 @@ jobs:
           BUILDER: ${{ steps.buildx.outputs.name }}
           CONTEXT: ${{ inputs.context }}
           DOCKERFILE: ${{ inputs.dockerfile }}
+          VERSION: ${{ steps.image.outputs.version }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -219,6 +220,7 @@ jobs:
               --builder "${BUILDER}" \
               --platform "${platform}" \
               --file "${DOCKERFILE}" \
+              --build-arg "VERSION=${VERSION}" \
               --output "type=local,dest=${out}" \
               "${CONTEXT}"
             bin="${out}/usr/local/bin/marv"

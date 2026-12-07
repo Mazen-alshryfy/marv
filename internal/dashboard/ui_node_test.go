@@ -468,6 +468,8 @@ assert.ok(bannerPaused.includes("re-render paused (row expanded)"), "paused bann
 expanded.clear();
 STATE = Object.assign({}, degraded, { overview: Object.assign({}, degraded.overview, { marv_version: "(devel)", version: 7 }) });
 assert.ok(statusText().startsWith("marv (devel) · config v7 · updated "), "unexpected devel banner: " + statusText());
+STATE = Object.assign({}, degraded, { overview: Object.assign({}, degraded.overview, { marv_version: "sha-0123456789abcdef0123456789abcdef01234567", version: 7 }) });
+assert.ok(statusText().startsWith("marv sha-0123456789ab · config v7 · updated "), "unexpected sha banner: " + statusText());
 `
 
 	cmd := exec.Command(nodeBin, "-")
